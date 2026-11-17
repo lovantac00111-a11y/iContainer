@@ -1,8 +1,8 @@
 @import UniformTypeIdentifiers;
 #import "LCSharedUtils.h"
 #import "UIKitPrivate.h"
-#import "../LiveContainer/utils.h"
-#import "../LiveContainer/FoundationPrivate.h"
+#import "../iContainer/utils.h"
+#import "../iContainer/FoundationPrivate.h"
 
 BOOL fixFilePicker;
 __attribute__((constructor))
@@ -24,7 +24,7 @@ static void NSFMGuestHooksInit() {
 
 }
 
-@implementation UIDocumentPickerViewController(LiveContainerHook)
+@implementation UIDocumentPickerViewController(iContainerHook)
 
 - (instancetype)hook_initForOpeningContentTypes:(NSArray<UTType *> *)contentTypes asCopy:(BOOL)asCopy {
     
@@ -64,7 +64,7 @@ static void NSFMGuestHooksInit() {
 @end
 
 
-@implementation UIDocumentBrowserViewController(LiveContainerHook)
+@implementation UIDocumentBrowserViewController(iContainerHook)
 
 - (instancetype)hook_initForOpeningContentTypes:(NSArray<UTType *> *)contentTypes {
     NSArray<UTType *> * contentTypesNew = @[UTTypeItem, UTTypeFolder];
@@ -74,7 +74,7 @@ static void NSFMGuestHooksInit() {
 @end
 
 
-@implementation NSURL(LiveContainerHook)
+@implementation NSURL(iContainerHook)
 
 - (BOOL)hook_startAccessingSecurityScopedResource {
     [self hook_startAccessingSecurityScopedResource];
@@ -83,7 +83,7 @@ static void NSFMGuestHooksInit() {
 
 @end
 
-@implementation UTType(LiveContainerHook)
+@implementation UTType(iContainerHook)
 
 +(instancetype)hook_typeWithIdentifier:(NSString*)identifier {
     UTType* ans = [UTType hook_typeWithIdentifier:identifier];
@@ -100,7 +100,7 @@ static void NSFMGuestHooksInit() {
 @end
 
 
-@implementation DOCConfiguration(LiveContainerHook)
+@implementation DOCConfiguration(iContainerHook)
 
 - (void)hook_setHostIdentifier:(NSString *)ignored {
     CFErrorRef error = NULL;

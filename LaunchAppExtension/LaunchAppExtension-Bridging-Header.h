@@ -1,11 +1,11 @@
 //
 //  LaunchAppExtension-Bridging-Header.h
-//  LiveContainer
+//  iContainer
 //
 //  Created by s s on 2026/1/23.
 //
 
-#import "../LiveContainer/LCSharedUtils.h"
-#import "../LiveContainer/FoundationPrivate.h"
-#import "../LiveContainer/UIKitPrivate.h"
+#import "../iContainer/LCSharedUtils.h"
+#import "../iContainer/FoundationPrivate.h"
+#import "../iContainer/UIKitPrivate.h"
 bool lsApplicationWorkspaceCanOpenURL(NSURL* url);

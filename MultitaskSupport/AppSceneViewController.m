@@ -1,13 +1,13 @@
 //
 //  AppSceneView.m
-//  LiveContainer
+//  iContainer
 //
 //  Created by s s on 2025/5/17.
 //
 #import "AppSceneViewController.h"
 #import "DecoratedAppSceneViewController.h"
-#import "LiveContainerSwiftUI-Swift.h"
-#import "../LiveContainerSwiftUI/Utilities/LCUtils.h"
+#import "iContainerSwiftUI-Swift.h"
+#import "../iContainerSwiftUI/Utilities/LCUtils.h"
 #import "PiPManager.h"
 #import "Localization.h"
 #import "LCSharedUtils.h"

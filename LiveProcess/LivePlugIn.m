@@ -9,12 +9,12 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
-#import "../LiveContainer/utils.h"
-#import "../LiveContainer/Tweaks/Tweaks.h"
+#import "../iContainer/utils.h"
+#import "../iContainer/Tweaks/Tweaks.h"
 #import "../SideStoreSupport/XPCServer.h"
-#import "../LiveContainer/LivePlugInSupport/PrivateXPC.h"
-#import "../LiveContainer/LivePlugInSupport/LivePlugInServer.h"
-#import "../LiveContainer/LCSharedUtils.h"
+#import "../iContainer/LivePlugInSupport/PrivateXPC.h"
+#import "../iContainer/LivePlugInSupport/LivePlugInServer.h"
+#import "../iContainer/LCSharedUtils.h"
 
 @interface LivePlugInHandler : NSObject
 
@@ -59,7 +59,7 @@ static xpc_connection_t hostConnection;
     // The pipe retains its own send reference.
     mach_port_deallocate(mach_task_self(), port);
 
-    dispatch_queue_t queue = dispatch_queue_create("com.kdt.livecontainer.liveprocess.launch", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_t queue = dispatch_queue_create("com.kdt.icontainer.liveprocess.launch", DISPATCH_QUEUE_SERIAL);
 //    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, LCLiveProcessLaunchTimeout * NSEC_PER_SEC);
     dispatch_time_t deadline = DISPATCH_TIME_FOREVER;
     dispatch_semaphore_t connected = dispatch_semaphore_create(0);

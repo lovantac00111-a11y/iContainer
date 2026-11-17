@@ -1,6 +1,6 @@
 //
 //  MultitaskManager.swift
-//  LiveContainer
+//  iContainer
 //
 //  Created by s s on 2026/3/20.
 //

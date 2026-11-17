@@ -4,29 +4,29 @@
    
 
 <div align="center">
-  <h1><b>LiveContainer</b></h1>
+  <h1><b>iContainer</b></h1>
   <p><i>An app launcher that runs iOS apps without actually installing them! </i></p>
 </div>
 <h6 align="center">
 
 Crowdin Project: [![Crowdin](https://badges.crowdin.net/livecontainer/localized.svg)](https://crowdin.com/project/livecontainer) &nbsp;| &nbsp; Documentation:[livecontainer.github.io](https://livecontainer.github.io/docs/intro)
 
-# LiveContainer
+# iContainer
 
-- LiveContainer is an app launcher (not emulator or hypervisor) that allows you to run iOS apps inside it.
+- iContainer is an app launcher (not emulator or hypervisor) that allows you to run iOS apps inside it.
 - Allows you to install unlimited apps (3 app/10 app id free developer account limit does not apply here) with only one app & app id. You can also have multiple versions of an app installed with multiple data containers.
-- (Below iOS 26) When JIT is available, codesign is entirely bypassed, no need to sign your apps before installing. Otherwise, your app will be signed with the same certificate used by LiveContainer.
+- (Below iOS 26) When JIT is available, codesign is entirely bypassed, no need to sign your apps before installing. Otherwise, your app will be signed with the same certificate used by iContainer.
 
 > [!CAUTION]
-> **Important Notice Regarding Third-Party Builds of LiveContainer**
+> **Important Notice Regarding Third-Party Builds of iContainer**
 >
-> We have recently noticed the appearance of certain closed-source third-party builds of LiveContainer. Please be aware that all your apps are installed within LiveContainer, which means these third-party builds **have full access to your data, including sensitive information such as keychain items and login credentials**. 
+> We have recently noticed the appearance of certain closed-source third-party builds of LiveContainer. Please be aware that all your apps are installed within iContainer, which means these third-party builds **have full access to your data, including sensitive information such as keychain items and login credentials**. 
 > 
 > Furthermore, please note that we do not provide any support for issues of these third-party builds.
 
 
 # Installation
-**LiveContainer comes with a standalone version and a version with built-in SideStore. [Please read the install guide here](https://livecontainer.github.io/docs/installation)**
+**iContainer comes with a standalone version and a version with built-in SideStore. [Please read the install guide here](https://livecontainer.github.io/docs/installation)**
 
 If you encounter any issue please [read our FAQ here](https://livecontainer.github.io/docs/faq)
 
@@ -42,7 +42,7 @@ Stable
 </a>
 </td>
 <td>
-<a href="https://github.com/LiveContainer/LiveContainer/releases/latest/download/LiveContainer.ipa" target="_blank">
+<a href="https://github.com/LiveContainer/LiveContainer/releases/latest/download/iContainer.ipa" target="_blank">
    <img src="https://raw.githubusercontent.com/StikStore/altdirect/refs/heads/main/assets/png/Download_Blue.png" alt="Download .ipa" width="200"/>
 </a>
 </td>
@@ -57,17 +57,17 @@ Nightly
 </a>
 </td>
 <td>
-<a href="https://github.com/LiveContainer/LiveContainer/releases/download/nightly/LiveContainer.ipa" target="_blank">
+<a href="https://github.com/LiveContainer/LiveContainer/releases/download/nightly/iContainer.ipa" target="_blank">
    <img src="https://raw.githubusercontent.com/StikStore/altdirect/refs/heads/main/assets/png/Download_Blue.png" alt="Download .ipa" width="200"/>
 </a>
 </td>
 </tr>
 </table>
 
-### LiveContainer+SideStore
+### iContainer+SideStore
 |Stable|Nightly|
 |:-:|:-:|
-|<a href="https://github.com/LiveContainer/LiveContainer/releases/latest/download/LiveContainer+SideStore.ipa" target="_blank"><img src="https://raw.githubusercontent.com/StikStore/altdirect/refs/heads/main/assets/png/Download_Blue.png" alt="Download .ipa" width="200" /></a>|<a href="https://github.com/LiveContainer/LiveContainer/releases/download/nightly/LiveContainer+SideStore.ipa" target="_blank"><img src="https://raw.githubusercontent.com/StikStore/altdirect/refs/heads/main/assets/png/Download_Blue.png" alt="Download .ipa" width="200" /></a>|
+|<a href="https://github.com/LiveContainer/LiveContainer/releases/latest/download/iContainer+SideStore.ipa" target="_blank"><img src="https://raw.githubusercontent.com/StikStore/altdirect/refs/heads/main/assets/png/Download_Blue.png" alt="Download .ipa" width="200" /></a>|<a href="https://github.com/LiveContainer/LiveContainer/releases/download/nightly/iContainer+SideStore.ipa" target="_blank"><img src="https://raw.githubusercontent.com/StikStore/altdirect/refs/heads/main/assets/png/Download_Blue.png" alt="Download .ipa" width="200" /></a>|
 
 
 ## Requirements
@@ -80,14 +80,14 @@ Nightly
 # Features & Guides
 
 ### Installing Apps
-- Open LiveContainer, tap the plus icon in the upper right hand corner and select IPA files to install.
+- Open iContainer, tap the plus icon in the upper right hand corner and select IPA files to install.
 - Choose the app you want to open in the next launch.
 - You can long-press the app to manage it.
 
 ### [Add Apps to Home Screen](https://livecontainer.github.io/docs/guides/add-to-home-screen)
 
-### [Multiple LiveContainers](https://livecontainer.github.io/docs/guides/multiple-livecontainers)
-Using multiple LiveContainers allows you to run multiples different apps simultaneously, with *almost* seamless data transfer between the LiveContainers.
+### [Multiple iContainers](https://livecontainer.github.io/docs/guides/multiple-livecontainers)
+Using multiple iContainers allows you to run multiples different apps simultaneously, with *almost* seamless data transfer between the LiveContainers.
 
 ### [Multitasking](https://livecontainer.github.io/docs/guides/multitask)
 You can now launch multiple apps simultaneously in in-app virtual windows. These windows can be resized, scaled, and even displayed using the native Picture-in-Picture (PiP) feature. On iPads, apps can run in native window mode, displaying each app in a separate system window. And if you wish, you can choose to run apps in multitasking mode by default in settings.
@@ -104,27 +104,27 @@ To use multitasking, hold its banner and tap **"Multitask"**. You can also make 
 ### [Hiding Apps](https://livecontainer.github.io/docs/guides/lock-app)
 
 ### Fix File Picker & Local Notification
-Some apps may experience issues with their file pickers or not be able to apply for notification permission in LiveContainer. To resolve this, enable "Fix File Picker" & "Fix Local Notifications" accordingly in the app-specific settings.
+Some apps may experience issues with their file pickers or not be able to apply for notification permission in iContainer. To resolve this, enable "Fix File Picker" & "Fix Local Notifications" accordingly in the app-specific settings.
 
 ### "Open In App" Support
-- You can simply share a URL or a file to app simply by using iOS's native share sheet. In share sheet, select LiveContainer, and LiveContainer will ask you which app you'd like to open that URL/file in.
-- What's more, you also can tap the link icon in the top-right corner of the "Apps" tab and input the URL. LiveContainer will detect the appropriate app and ask if you want to launch it.
+- You can simply share a URL or a file to app simply by using iOS's native share sheet. In share sheet, select LiveContainer, and iContainer will ask you which app you'd like to open that URL/file in.
+- What's more, you also can tap the link icon in the top-right corner of the "Apps" tab and input the URL. iContainer will detect the appropriate app and ask if you want to launch it.
 
 ## Compatibility
-Unfortunately, not all apps work in LiveContainer, so we have a [compatibility list](https://github.com/LiveContainer/LiveContainer/labels/compatibility) to tell if there is apps that have issues. If they aren't on this list, then it's likely going run. However, if it doesn't work, please make an [issue](https://github.com/LiveContainer/LiveContainer/issues/new/choose) about it.
+Unfortunately, not all apps work in iContainer, so we have a [compatibility list](https://github.com/LiveContainer/LiveContainer/labels/compatibility) to tell if there is apps that have issues. If they aren't on this list, then it's likely going run. However, if it doesn't work, please make an [issue](https://github.com/LiveContainer/LiveContainer/issues/new/choose) about it.
 
 ## Building
 Open Xcode, edit `DEVELOPMENT_TEAM[config=Debug]` in `xcconfigs/Global.xcconfig` to your team id and compile.
 
 ## Project structure
 ### Main executable
-- Core of LiveContainer
+- Core of iContainer
 - Contains the logic of setting up guest environment and loading guest app.
-- If no app is selected, it loads LiveContainerSwiftUI.
+- If no app is selected, it loads iContainerSwiftUI.
 
-### LiveContainerSwiftUI
-- SwiftUI rewrite of LiveContainerUI (by @hugeBlack)
-- Language file `Localizable.xcstrings` is in here for multilingual support. To help us translate LiveContainer, please visit [our crowdin project](https://crowdin.com/project/livecontainer)
+### iContainerSwiftUI
+- SwiftUI rewrite of iContainerUI (by @hugeBlack)
+- Language file `Localizable.xcstrings` is in here for multilingual support. To help us translate iContainer, please visit [our crowdin project](https://crowdin.com/project/livecontainer)
 
 ### MultitaskSupport
 - Contains the implementation of multitasking feature.
@@ -135,13 +135,13 @@ Open Xcode, edit `DEVELOPMENT_TEAM[config=Debug]` in `xcconfigs/Global.xcconfig`
 
 ### TweakLoader
 - A simple tweak injector, which loads CydiaSubstrate and loads tweaks.
-- Injected to every app you install in LiveContainer.
+- Injected to every app you install in iContainer.
 
 ### ZSign
-- The app signer shipped with LiveContainer.
+- The app signer shipped with iContainer.
 - Originally made by [zhlynn](https://github.com/zhlynn/zsign).
 - LiveContainer uses [Feather's](https://github.com/khcrysalis/Feather) version of ZSign modified by khcrysalis.
-- Changes are made to meet LiveContainer's needs.
+- Changes are made to meet iContainer's needs.
 
 ## How does it work?
 
@@ -180,14 +180,14 @@ Open Xcode, edit `DEVELOPMENT_TEAM[config=Debug]` in `xcconfigs/Global.xcconfig`
 - The guest app's entry point calls `UIApplicationMain` and start up like any other iOS apps.
 
 ### Multi-Account support & Keychain Semi-Separation
-[128 keychain access groups](./entitlements.xml) are created and LiveContainer allocates them randomly to each container of the same app. So you can create 128 container with different keychain access groups.
+[128 keychain access groups](./entitlements.xml) are created and iContainer allocates them randomly to each container of the same app. So you can create 128 container with different keychain access groups.
 
 ## Limitations
 - Entitlements from the guest app are not applied to the host app. This isn't a big deal since sideloaded apps requires only basic entitlements.
 - App Permissions are globally applied.
 - Guest app containers are not sandboxed. This means one guest app can access other guest apps' data.
-- App extensions aren't supported. they cannot be registered because: LiveContainer is sandboxed, SpringBoard doesn't know what apps are installed in LiveContainer, and they take up App ID.
-- Multitasking can be achieved by using multiple LiveContainer and the multitasking feature. However, while we were able to fix physical keyboard input issue on iPadOS (https://github.com/LiveContainer/LiveContainer/issues/524), iPhone Mirroring uses different checks which still broke it (https://github.com/LiveContainer/LiveContainer/issues/793).
+- App extensions aren't supported. they cannot be registered because: iContainer is sandboxed, SpringBoard doesn't know what apps are installed in iContainer, and they take up App ID.
+- Multitasking can be achieved by using multiple iContainer and the multitasking feature. However, while we were able to fix physical keyboard input issue on iPadOS (https://github.com/LiveContainer/LiveContainer/issues/524), iPhone Mirroring uses different checks which still broke it (https://github.com/LiveContainer/LiveContainer/issues/793).
 - Remote push notification will not work
 - Querying custom URL schemes might not work(?)
 

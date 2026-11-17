@@ -1,6 +1,6 @@
 //
 //  ResizeHandleView.m
-//  LiveContainer
+//  iContainer
 //
 //  Created by Duy Tran on 2/6/25.
 //

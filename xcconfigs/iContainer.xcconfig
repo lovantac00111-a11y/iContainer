@@ -1,0 +1,10 @@
+//
+//  iContainer.debug.xcconfig
+//  iContainer
+//
+//  Created by s s on 2025/5/24.
+//
+
+#include "Global.xcconfig"
+
+PRODUCT_BUNDLE_IDENTIFIER = $(ICONTAINER_BUNDLE_IDENTIFIER)

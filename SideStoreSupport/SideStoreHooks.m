@@ -1,11 +1,11 @@
 //
 //  SideStoreHooks.m
-//  LiveContainer
+//  iContainer
 //
 //  Created by s s on 2026/8/6.
 //
-#include "../LiveContainer/utils.h"
-#include "../LiveContainer/LCSharedUtils.h"
+#include "../iContainer/utils.h"
+#include "../iContainer/LCSharedUtils.h"
 #include "XPCServer.h"
 #import <sys/sysctl.h>
 @import UserNotifications;
@@ -67,11 +67,11 @@ static id SSSceneObserver;
 @implementation NSBundle(SideStoreHooks)
 
 + (NSString*)hook_appbundleIdentifier {
-    return @"com.kdt.livecontainer";
+    return @"com.kdt.icontainer";
 }
 
 + (NSString*)hook_storeAppBundleIdentifier {
-    return @"com.kdt.livecontainer";
+    return @"com.kdt.icontainer";
 }
 
 - (NSString*)hook_altstoreAppGroup {
