@@ -2,64 +2,25 @@ import Foundation
 import NetworkExtension
 import SwiftUI
 
-/// Controls only iContainer's own Packet Tunnel Provider.
+/// Controls only LiveContainer's own Packet Tunnel Provider.
 /// System signing must include NetworkExtension for this to work on an iPhone.
 @MainActor
-final class IContainerVPNController: ObservableObject {
+final class LCLocalVPNController: ObservableObject {
     @Published var statusText = "Chưa kiểm tra VPN"
     @Published var connected = false
     @Published var busy = false
     @Published var lastError: String?
 
     private var manager: NETunnelProviderManager?
-    private var observer: NSObjectProtocol?
 
     private var providerID: String {
         (Bundle.main.bundleIdentifier ?? "com.kdt.livecontainer") + ".TunnelProv"
     }
 
-    init() {
-        observer = NotificationCenter.default.addObserver(
-            forName: .NEVPNStatusDidChange, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.updateStatus() }
-        }
-    }
-
-    deinit {
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-    }
-
-    private func loadAll() async throws -> [NETunnelProviderManager] {
-        try await withCheckedThrowingContinuation { continuation in
-            NETunnelProviderManager.loadAllFromPreferences { managers, error in
-                if let error { continuation.resume(throwing: error) }
-                else { continuation.resume(returning: managers ?? []) }
-            }
-        }
-    }
-
-    private func save(_ target: NETunnelProviderManager) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            target.saveToPreferences { error in
-                if let error { continuation.resume(throwing: error) }
-                else { continuation.resume() }
-            }
-        }
-    }
-
-    private func load(_ target: NETunnelProviderManager) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            target.loadFromPreferences { error in
-                if let error { continuation.resume(throwing: error) }
-                else { continuation.resume() }
-            }
-        }
-    }
-
     func reload() async {
         do {
-            manager = try await loadAll().first { candidate in
+            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            manager = managers.first { candidate in
                 (candidate.protocolConfiguration as? NETunnelProviderProtocol)?
                     .providerBundleIdentifier == providerID
             }
@@ -70,8 +31,8 @@ final class IContainerVPNController: ObservableObject {
         }
     }
 
-    private func updateStatus() {
-        guard let manager else {
+    func updateStatus() {
+        guard let manager = manager else {
             connected = false
             statusText = "Chưa tạo cấu hình VPN"
             return
@@ -106,17 +67,17 @@ final class IContainerVPNController: ObservableObject {
                 let created = NETunnelProviderManager()
                 let proto = NETunnelProviderProtocol()
                 proto.providerBundleIdentifier = providerID
-                proto.serverAddress = "iContainer Local VPN"
+                proto.serverAddress = "LiveContainer Local VPN"
                 proto.providerConfiguration = ["interfaceIP": "10.7.0.0", "peerIP": "10.7.0.1"]
                 created.protocolConfiguration = proto
-                created.localizedDescription = "iContainer Local VPN"
+                created.localizedDescription = "LiveContainer Local VPN"
                 created.isEnabled = true
                 // The first save prompts for iOS VPN configuration permission.
-                try await save(created)
-                try await load(created)
+                try await created.saveToPreferences()
+                try await created.loadFromPreferences()
                 manager = created
             }
-            guard let manager else { return }
+            guard let manager = manager else { return }
             try manager.connection.startVPNTunnel()
             updateStatus()
         } catch {
@@ -131,8 +92,11 @@ final class IContainerVPNController: ObservableObject {
     }
 }
 
-struct IContainerVPNView: View {
-    @StateObject private var vpn = IContainerVPNController()
+// Backwards compatibility alias
+typealias IContainerVPNController = LCLocalVPNController
+
+struct LCLocalVPNView: View {
+    @StateObject private var vpn = LCLocalVPNController()
 
     var body: some View {
         Form {
@@ -140,24 +104,36 @@ struct IContainerVPNView: View {
                 HStack {
                     Text("Trạng thái")
                     Spacer()
-                    Text(vpn.statusText).foregroundStyle(.secondary)
+                    Text(vpn.statusText)
+                        .foregroundColor(.secondary)
                 }
                 if let error = vpn.lastError {
-                    Text(error).foregroundStyle(.red).font(.footnote)
+                    Text(error)
+                        .foregroundColor(.red)
+                        .font(.footnote)
                 }
                 Button(vpn.connected ? "Ngắt Local VPN" : "Bật Local VPN") {
-                    if vpn.connected { vpn.disconnect() }
-                    else { Task { await vpn.connect() } }
+                    if vpn.connected {
+                        vpn.disconnect()
+                    } else {
+                        Task { await vpn.connect() }
+                    }
                 }
                 .disabled(vpn.busy)
             } footer: {
-                Text("Yêu cầu Network Extension entitlement hợp lệ trên cả iContainer và Tunnel Provider. Lần đầu iOS sẽ hỏi quyền cấu hình VPN. Không tự tắt VPN của ứng dụng khác.")
+                Text("Yêu cầu Network Extension entitlement hợp lệ trên cả LiveContainer và Tunnel Provider. Lần đầu iOS sẽ hỏi quyền cấu hình VPN. Không tự tắt VPN của ứng dụng khác.")
             }
             Section("SideStore") {
                 Text("Sau khi VPN kết nối, sử dụng chức năng Refresh tích hợp sẵn của SideStore. Kết nối VPN không tự đảm bảo Refresh thành công.")
             }
         }
-        .navigationTitle("iContainer Local VPN")
+        .navigationTitle("LiveContainer Local VPN")
         .task { await vpn.reload() }
+        .onReceive(NotificationCenter.default.publisher(for: .NEVPNStatusDidChange)) { _ in
+            vpn.updateStatus()
+        }
     }
 }
+
+// Backwards compatibility alias
+typealias IContainerVPNView = LCLocalVPNView

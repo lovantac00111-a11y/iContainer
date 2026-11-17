@@ -148,7 +148,7 @@
 @property (nonatomic, assign) NSInteger timerSeconds;
 @property (nonatomic, assign) NSInteger targetCycles;
 
-@property (nonatomic, assign) BOOL isScheduled;
+@property (nonatomic, assign) NSUInteger playbackGeneration;
 
 @end
 
@@ -443,6 +443,7 @@
 - (void)startClicking {
     if (self.targets.count == 0) return;
 
+    self.playbackGeneration++;
     self.isPlaying = YES;
     self.currentTargetIndex = 0;
     self.completedCycles = 0;
@@ -456,7 +457,7 @@
 
 - (void)pauseClicking {
     self.isPlaying = NO;
-    self.isScheduled = NO;
+    self.playbackGeneration++;
 
     [self.playBtn setTitle:@"▶" forState:UIControlStateNormal];
     [self.playBtn setTitleColor:[UIColor colorWithRed:0.2 green:0.85 blue:0.4 alpha:1.0] forState:UIControlStateNormal];
@@ -492,9 +493,10 @@
     // Hiệu ứng nhấp nháy marker
     [target setActive:YES];
 
+    NSUInteger generation = self.playbackGeneration;
     [self performTapAtPoint:tapPoint completion:^{
         [target setActive:NO];
-        if (!self.isPlaying) return;
+        if (!self.isPlaying || generation != self.playbackGeneration) return;
 
         self.currentTargetIndex++;
         if (self.currentTargetIndex % self.targets.count == 0) {
@@ -503,7 +505,9 @@
 
         NSInteger delayMs = MAX(20, target.intervalMs);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayMs * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            [self runClickLoop];
+            if (self.isPlaying && generation == self.playbackGeneration) {
+                [self runClickLoop];
+            }
         });
     }];
 }
@@ -513,22 +517,25 @@
 static void LCSetTouchLocation(UITouch *touch, CGPoint pointInWindow, UIWindow *window, UIView *view) {
     NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
     
-    // 1. Set timestamp
+    // 1. Set timestamp: try _setTimestamp: then setTimestamp:
     SEL setTimeSel = NSSelectorFromString(@"_setTimestamp:");
+    if (![touch respondsToSelector:setTimeSel]) setTimeSel = NSSelectorFromString(@"setTimestamp:");
     if ([touch respondsToSelector:setTimeSel]) {
         void (*imp)(id, SEL, NSTimeInterval) = (void (*)(id, SEL, NSTimeInterval))[touch methodForSelector:setTimeSel];
         if (imp) imp(touch, setTimeSel, now);
     }
     
-    // 2. Set tap count
+    // 2. Set tap count: try _setTapCount: then setTapCount:
     SEL setTapSel = NSSelectorFromString(@"_setTapCount:");
+    if (![touch respondsToSelector:setTapSel]) setTapSel = NSSelectorFromString(@"setTapCount:");
     if ([touch respondsToSelector:setTapSel]) {
         void (*imp)(id, SEL, NSUInteger) = (void (*)(id, SEL, NSUInteger))[touch methodForSelector:setTapSel];
         if (imp) imp(touch, setTapSel, 1);
     }
     
-    // 3. Set window
+    // 3. Set window: try _setWindow: then setWindow:
     SEL setWinSel = NSSelectorFromString(@"_setWindow:");
+    if (![touch respondsToSelector:setWinSel]) setWinSel = NSSelectorFromString(@"setWindow:");
     if ([touch respondsToSelector:setWinSel]) {
         #pragma clang diagnostic push
         #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
@@ -536,8 +543,9 @@ static void LCSetTouchLocation(UITouch *touch, CGPoint pointInWindow, UIWindow *
         #pragma clang diagnostic pop
     }
     
-    // 4. Set view
+    // 4. Set view: try _setView: then setView:
     SEL setViewSel = NSSelectorFromString(@"_setView:");
+    if (![touch respondsToSelector:setViewSel]) setViewSel = NSSelectorFromString(@"setView:");
     if ([touch respondsToSelector:setViewSel]) {
         #pragma clang diagnostic push
         #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
@@ -554,7 +562,7 @@ static void LCSetTouchLocation(UITouch *touch, CGPoint pointInWindow, UIWindow *
         }
     }
     
-    // 6. Direct ivar fallback for CGPoint and pointers
+    // 6. Direct ivar fallback
     Class touchCls = [touch class];
     const char *pointIvars[] = {"_point", "_locationInWindow", "_previousPoint", "_previousLocationInWindow"};
     for (int i = 0; i < 4; i++) {
@@ -564,30 +572,30 @@ static void LCSetTouchLocation(UITouch *touch, CGPoint pointInWindow, UIWindow *
             *(CGPoint *)((uint8_t *)(__bridge void *)touch + offset) = pointInWindow;
         }
     }
-    
     Ivar winIvar = class_getInstanceVariable(touchCls, "_window");
-    if (winIvar) {
-        object_setIvar(touch, winIvar, window);
-    }
+    if (winIvar) object_setIvar(touch, winIvar, window);
     Ivar viewIvar = class_getInstanceVariable(touchCls, "_view");
-    if (viewIvar) {
-        object_setIvar(touch, viewIvar, view);
-    }
+    if (viewIvar) object_setIvar(touch, viewIvar, view);
 }
 
 static void LCSetTouchPhase(UITouch *touch, UITouchPhase phase) {
-    SEL setPhaseSel = NSSelectorFromString(@"_setPhase:");
-    if ([touch respondsToSelector:setPhaseSel]) {
-        void (*imp)(id, SEL, UITouchPhase) = (void (*)(id, SEL, UITouchPhase))[touch methodForSelector:setPhaseSel];
-        if (imp) {
-            imp(touch, setPhaseSel, phase);
-            return;
+    SEL phaseSelector = NSSelectorFromString(@"_setPhase:");
+    if (![touch respondsToSelector:phaseSelector]) phaseSelector = NSSelectorFromString(@"setPhase:");
+    if ([touch respondsToSelector:phaseSelector]) {
+        ((void (*)(id, SEL, UITouchPhase))[touch methodForSelector:phaseSelector])(touch, phaseSelector, phase);
+    } else {
+        Ivar phaseIvar = class_getInstanceVariable([touch class], "_phase");
+        if (phaseIvar) {
+            ptrdiff_t offset = ivar_getOffset(phaseIvar);
+            *(NSInteger *)((uint8_t *)(__bridge void *)touch + offset) = phase;
         }
     }
-    Ivar phaseIvar = class_getInstanceVariable([touch class], "_phase");
-    if (phaseIvar) {
-        ptrdiff_t offset = ivar_getOffset(phaseIvar);
-        *(NSInteger *)((uint8_t *)(__bridge void *)touch + offset) = phase;
+    
+    SEL timestampSelector = NSSelectorFromString(@"_setTimestamp:");
+    if (![touch respondsToSelector:timestampSelector]) timestampSelector = NSSelectorFromString(@"setTimestamp:");
+    if ([touch respondsToSelector:timestampSelector]) {
+        ((void (*)(id, SEL, NSTimeInterval))[touch methodForSelector:timestampSelector])(
+            touch, timestampSelector, NSProcessInfo.processInfo.systemUptime);
     }
 }
 
@@ -630,6 +638,10 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         }
     }
     
+    if (![[event allTouches] containsObject:touch]) {
+        [NSException raise:@"LCAutoClickerTouchError"
+                    format:@"Không thể thêm thao tác chạm vào sự kiện UIKit."];
+    }
     return event;
 }
 
@@ -662,12 +674,14 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
             return w;
         }
     }
-    return UIApplication.sharedApplication.keyWindow ?: UIApplication.sharedApplication.windows.firstObject;
+    return nil;
 }
 
 - (void)performTapAtPoint:(CGPoint)point completion:(void(^)(void))completion {
     UIWindow *targetWindow = [self findAppKeyWindow];
     if (!targetWindow) {
+        [self reportTouchFailure:[NSException exceptionWithName:@"LCAutoClickerWindowError"
+            reason:@"Không tìm thấy cửa sổ ứng dụng để chạm." userInfo:nil]];
         if (completion) completion();
         return;
     }
@@ -706,104 +720,99 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         curr = curr.superview;
     }
 
-    // Tạo UITouch tổng hợp
-    UITouch *touch = [[NSClassFromString(@"UITouch") alloc] init];
-    LCSetTouchLocation(touch, windowPoint, targetWindow, targetView);
-
-    SEL addGestureSel = NSSelectorFromString(@"_addGestureRecognizer:");
-    for (UIGestureRecognizer *gr in gestureRecognizers) {
-        if ([touch respondsToSelector:addGestureSel]) {
-            #pragma clang diagnostic push
-            #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-            [touch performSelector:addGestureSel withObject:gr];
-            #pragma clang diagnostic pop
-        }
-    }
-
-    UIEvent *event = LCCreateTouchesEventWithTouch(touch);
-
-    // ================= BẮT ĐẦU CHẠM (UITouchPhaseBegan) =================
-    LCSetTouchPhase(touch, UITouchPhaseBegan);
-
-    // 1. Gửi qua hệ thống UIApplication sendEvent (cho Unity, Unreal, Metal, v.v.)
+    UITouch *touch = [[UITouch alloc] init];
     @try {
-        [UIApplication.sharedApplication sendEvent:event];
-    } @catch (NSException *e) {}
+        LCSetTouchLocation(touch, windowPoint, targetWindow, targetView);
 
-    // 2. Gửi qua targetWindow sendEvent
-    if (targetWindow && [targetWindow respondsToSelector:@selector(sendEvent:)]) {
-        @try {
-            [targetWindow sendEvent:event];
-        } @catch (NSException *e) {}
-    }
-
-    // 3. Gửi trực tiếp cho UIGestureRecognizer
-    for (UIGestureRecognizer *gr in gestureRecognizers) {
-        if ([gr respondsToSelector:@selector(touchesBegan:withEvent:)]) {
-            @try {
-                [gr touchesBegan:[NSSet setWithObject:touch] withEvent:event];
-            } @catch (NSException *e) {}
+        SEL addGestureSel = NSSelectorFromString(@"_addGestureRecognizer:");
+        for (UIGestureRecognizer *gr in gestureRecognizers) {
+            if ([touch respondsToSelector:addGestureSel]) {
+                #pragma clang diagnostic push
+                #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                [touch performSelector:addGestureSel withObject:gr];
+                #pragma clang diagnostic pop
+            }
         }
-    }
 
-    // 4. Gửi trực tiếp cho targetView
-    if ([targetView respondsToSelector:@selector(touchesBegan:withEvent:)]) {
-        @try {
-            [targetView touchesBegan:[NSSet setWithObject:touch] withEvent:event];
-        } @catch (NSException *e) {}
-    }
+        LCSetTouchPhase(touch, UITouchPhaseBegan);
+        UIEvent *event = LCCreateTouchesEventWithTouch(touch);
 
-    // 5. Nếu là UIControl (UIButton...)
-    if (control) {
-        @try {
-            [control sendActionsForControlEvents:UIControlEventTouchDown];
-        } @catch (NSException *e) {}
-    }
-
-    // Giữ touch 40ms mô phỏng thời lượng chạm thực tế của ngón tay
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        // ================= KẾT THÚC CHẠM (UITouchPhaseEnded) =================
-        LCSetTouchPhase(touch, UITouchPhaseEnded);
-
-        // 1. Gửi qua UIApplication sendEvent
-        @try {
-            [UIApplication.sharedApplication sendEvent:event];
-        } @catch (NSException *e) {}
+        // 1. Gửi qua UIApplication sendEvent (cho Unity, Unreal, Metal, WebKit, v.v.)
+        [UIApplication.sharedApplication sendEvent:event];
 
         // 2. Gửi qua targetWindow sendEvent
         if (targetWindow && [targetWindow respondsToSelector:@selector(sendEvent:)]) {
-            @try {
-                [targetWindow sendEvent:event];
-            } @catch (NSException *e) {}
+            @try { [targetWindow sendEvent:event]; } @catch (NSException *e) {}
         }
 
-        // 3. Gửi cho UIGestureRecognizer
+        // 3. Gửi cho Gesture Recognizers
         for (UIGestureRecognizer *gr in gestureRecognizers) {
-            if ([gr respondsToSelector:@selector(touchesEnded:withEvent:)]) {
-                @try {
-                    [gr touchesEnded:[NSSet setWithObject:touch] withEvent:event];
-                } @catch (NSException *e) {}
+            if ([gr respondsToSelector:@selector(touchesBegan:withEvent:)]) {
+                @try { [gr touchesBegan:[NSSet setWithObject:touch] withEvent:event]; } @catch (NSException *e) {}
             }
         }
 
         // 4. Gửi cho targetView
-        if ([targetView respondsToSelector:@selector(touchesEnded:withEvent:)]) {
-            @try {
-                [targetView touchesEnded:[NSSet setWithObject:touch] withEvent:event];
-            } @catch (NSException *e) {}
+        if ([targetView respondsToSelector:@selector(touchesBegan:withEvent:)]) {
+            @try { [targetView touchesBegan:[NSSet setWithObject:touch] withEvent:event]; } @catch (NSException *e) {}
         }
 
-        // 5. Kích hoạt sự kiện UIControlEventTouchUpInside cho button
+        // 5. Nếu là UIControl
         if (control) {
-            @try {
-                [control sendActionsForControlEvents:UIControlEventTouchUpInside];
-            } @catch (NSException *e) {}
+            @try { [control sendActionsForControlEvents:UIControlEventTouchDown]; } @catch (NSException *e) {}
         }
+    } @catch (NSException *exception) {
+        [self reportTouchFailure:exception];
+        if (completion) completion();
+        return;
+    }
 
-        if (completion) {
-            completion();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        @try {
+            LCSetTouchPhase(touch, UITouchPhaseEnded);
+            UIEvent *event = LCCreateTouchesEventWithTouch(touch);
+
+            // 1. Gửi qua UIApplication sendEvent
+            [UIApplication.sharedApplication sendEvent:event];
+
+            // 2. Gửi qua targetWindow sendEvent
+            if (targetWindow && [targetWindow respondsToSelector:@selector(sendEvent:)]) {
+                @try { [targetWindow sendEvent:event]; } @catch (NSException *e) {}
+            }
+
+            // 3. Gửi cho Gesture Recognizers
+            for (UIGestureRecognizer *gr in gestureRecognizers) {
+                if ([gr respondsToSelector:@selector(touchesEnded:withEvent:)]) {
+                    @try { [gr touchesEnded:[NSSet setWithObject:touch] withEvent:event]; } @catch (NSException *e) {}
+                }
+            }
+
+            // 4. Gửi cho targetView
+            if ([targetView respondsToSelector:@selector(touchesEnded:withEvent:)]) {
+                @try { [targetView touchesEnded:[NSSet setWithObject:touch] withEvent:event]; } @catch (NSException *e) {}
+            }
+
+            // 5. Kích hoạt TouchUpInside cho UIControl
+            if (control) {
+                @try { [control sendActionsForControlEvents:UIControlEventTouchUpInside]; } @catch (NSException *e) {}
+            }
+        } @catch (NSException *exception) {
+            [self reportTouchFailure:exception];
         }
+        if (completion) completion();
     });
+}
+
+- (void)reportTouchFailure:(NSException *)exception {
+    [self pauseClicking];
+    NSLog(@"[AutoClicker] %@: %@", exception.name, exception.reason);
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Auto Click không gửi được thao tác chạm"
+        message:exception.reason preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
+    UIViewController *presenter = self.overlayWindow.rootViewController;
+    if (!presenter.presentedViewController) {
+        [presenter presentViewController:alert animated:YES completion:nil];
+    }
 }
 
 #pragma mark - Settings Dialog
