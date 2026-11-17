@@ -874,6 +874,11 @@ extension LCAppSettingsView : LCContainerViewDelegate {
         }.map { $0.name }
     }
     
+    func resyncContainer(container: LCContainer) {
+        model.syncLinkedContainer(container)
+        model.objectWillChange.send()
+    }
+    
     func getSettingsBundle() -> Bundle? {
         return Bundle(url: URL(fileURLWithPath: appInfo.bundlePath()).appendingPathComponent("Settings.bundle"))
     }
@@ -953,71 +958,7 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
         }
         
         do {
-            // 1. Create root destination folder
             try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-            
-            // 2. Ensure essential source subdirectories exist
-            let sourceDocs = source.containerURL.appendingPathComponent("Documents")
-            let sourceLibrary = source.containerURL.appendingPathComponent("Library")
-            let sourceAppSupport = sourceLibrary.appendingPathComponent("Application Support")
-            let sourceCaches = sourceLibrary.appendingPathComponent("Caches")
-            
-            if !fm.fileExists(atPath: sourceDocs.path) {
-                try? fm.createDirectory(at: sourceDocs, withIntermediateDirectories: true)
-            }
-            if !fm.fileExists(atPath: sourceLibrary.path) {
-                try? fm.createDirectory(at: sourceLibrary, withIntermediateDirectories: true)
-            }
-            if !fm.fileExists(atPath: sourceAppSupport.path) {
-                try? fm.createDirectory(at: sourceAppSupport, withIntermediateDirectories: true)
-            }
-            if !fm.fileExists(atPath: sourceCaches.path) {
-                try? fm.createDirectory(at: sourceCaches, withIntermediateDirectories: true)
-            }
-            
-            // 3. Create independent Library and Preferences (per-account session & settings)
-            let destLibrary = dest.appendingPathComponent("Library")
-            try fm.createDirectory(at: destLibrary, withIntermediateDirectories: true)
-            
-            let destPreferences = destLibrary.appendingPathComponent("Preferences")
-            try fm.createDirectory(at: destPreferences, withIntermediateDirectories: true)
-            
-            let destTmp = dest.appendingPathComponent("tmp")
-            try? fm.createDirectory(at: destTmp, withIntermediateDirectories: true)
-            
-            // 4. Create primary symlinks with absolute canonical paths (fully supported by all Game Engines & C libraries)
-            try fm.createSymbolicLink(atPath: dest.appendingPathComponent("Documents").path, withDestinationPath: sourceDocs.path)
-            try fm.createSymbolicLink(atPath: destLibrary.appendingPathComponent("Application Support").path, withDestinationPath: sourceAppSupport.path)
-            try fm.createSymbolicLink(atPath: destLibrary.appendingPathComponent("Caches").path, withDestinationPath: sourceCaches.path)
-            
-            // 5. Link any other existing resource directories in source/Library (except Preferences)
-            if let libContents = try? fm.contentsOfDirectory(at: sourceLibrary, includingPropertiesForKeys: nil) {
-                for item in libContents {
-                    let itemName = item.lastPathComponent
-                    if itemName == "Preferences" || itemName == "Application Support" || itemName == "Caches" {
-                        continue
-                    }
-                    let destItemPath = destLibrary.appendingPathComponent(itemName).path
-                    if !fm.fileExists(atPath: destItemPath) {
-                        try? fm.createSymbolicLink(atPath: destItemPath, withDestinationPath: item.path)
-                    }
-                }
-            }
-            
-            // 6. Link any extra custom top-level folders in source (e.g. custom game assets)
-            if let rootContents = try? fm.contentsOfDirectory(at: source.containerURL, includingPropertiesForKeys: nil) {
-                for item in rootContents {
-                    let itemName = item.lastPathComponent
-                    if itemName == "Documents" || itemName == "Library" || itemName == "tmp" || itemName == "LCContainerInfo.plist" {
-                        continue
-                    }
-                    let destItemPath = dest.appendingPathComponent(itemName).path
-                    if !fm.fileExists(atPath: destItemPath) {
-                        try? fm.createSymbolicLink(atPath: destItemPath, withDestinationPath: item.path)
-                    }
-                }
-            }
-            
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
@@ -1056,6 +997,9 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
         }
         appInfo.containers = model.uiContainers
         newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: freeKeyChainGroup)
+        
+        // Synchronize all symlinks and version metadata from source
+        model.syncLinkedContainer(newContainer)
         model.objectWillChange.send()
     }
 }

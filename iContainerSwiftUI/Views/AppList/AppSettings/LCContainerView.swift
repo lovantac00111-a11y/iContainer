@@ -12,6 +12,7 @@ protocol LCContainerViewDelegate {
     func setDefaultContainer(container: LCContainer)
     func saveContainer(container: LCContainer)
     func hasLinkedContainers(container: LCContainer) -> [String]
+    func resyncContainer(container: LCContainer)
     
     func getSettingsBundle() -> Bundle?
     func getContainerURL(container: LCContainer) -> URL
@@ -134,6 +135,18 @@ struct LCContainerView : View {
                                 openDataFolder()
                             } label: {
                                 Text("lc.appBanner.openDataFolder".loc)
+                            }
+                            if container.isLinked {
+                                Button {
+                                    delegate.resyncContainer(container: container)
+                                    successInfo = "lc.container.resyncSuccess".loc
+                                    successShow = true
+                                } label: {
+                                    HStack {
+                                        Text("lc.container.resyncLinkedData".loc)
+                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                    }
+                                }
                             }
                             Button {
                                 unbindContainer()

@@ -250,6 +250,10 @@ class LCAppModel: ObservableObject, Hashable {
         }
         let currentDataFolder = containerFolderName ?? uiSelectedContainer?.folderName
         
+        if let currentContainer = uiSelectedContainer, currentContainer.isLinked {
+            syncLinkedContainer(currentContainer)
+        }
+        
         let classicMode = appInfo.defaultClassicMode
         let multitask = classicMode == 0 ? (multitask ?? shouldLaunchInMultitaskMode) : false
         
@@ -552,6 +556,101 @@ class LCAppModel: ObservableObject, Hashable {
                 UserDefaults.standard.removeObject(forKey: "launchAppUrlScheme")
             }
             return found
+        }
+    }
+    
+    func syncLinkedContainer(_ container: LCContainer) {
+        guard let sourceFolderName = container.linkedSourceFolderName,
+              let source = uiContainers.first(where: { $0.folderName == sourceFolderName }) else {
+            return
+        }
+        let fm = FileManager.default
+        let dest = container.containerURL
+        let sourceURL = source.containerURL
+        
+        let sourceDocs = sourceURL.appendingPathComponent("Documents")
+        let sourceLibrary = sourceURL.appendingPathComponent("Library")
+        let sourceAppSupport = sourceLibrary.appendingPathComponent("Application Support")
+        let sourceCaches = sourceLibrary.appendingPathComponent("Caches")
+        let sourcePreferences = sourceLibrary.appendingPathComponent("Preferences")
+        
+        // Ensure source subdirectories exist
+        if !fm.fileExists(atPath: sourceDocs.path) {
+            try? fm.createDirectory(at: sourceDocs, withIntermediateDirectories: true)
+        }
+        if !fm.fileExists(atPath: sourceLibrary.path) {
+            try? fm.createDirectory(at: sourceLibrary, withIntermediateDirectories: true)
+        }
+        if !fm.fileExists(atPath: sourceAppSupport.path) {
+            try? fm.createDirectory(at: sourceAppSupport, withIntermediateDirectories: true)
+        }
+        if !fm.fileExists(atPath: sourceCaches.path) {
+            try? fm.createDirectory(at: sourceCaches, withIntermediateDirectories: true)
+        }
+        
+        // Ensure dest Library and Preferences exist
+        let destLibrary = dest.appendingPathComponent("Library")
+        let destPreferences = destLibrary.appendingPathComponent("Preferences")
+        try? fm.createDirectory(at: destPreferences, withIntermediateDirectories: true)
+        
+        // Helper to ensure path is a symlink pointing to target
+        func ensureSymlink(at linkUrl: URL, pointingTo targetUrl: URL) {
+            let path = linkUrl.path
+            var isSymlink = false
+            if let attrs = try? fm.attributesOfItem(atPath: path),
+               let type = attrs[.type] as? FileAttributeType,
+               type == .typeSymbolicLink {
+                if let destPath = try? fm.destinationOfSymbolicLink(atPath: path),
+                   destPath == targetUrl.path {
+                    isSymlink = true
+                }
+            }
+            if !isSymlink {
+                try? fm.removeItem(at: linkUrl)
+                try? fm.createSymbolicLink(at: linkUrl, withDestinationURL: targetUrl)
+            }
+        }
+        
+        // 1. Link Documents
+        ensureSymlink(at: dest.appendingPathComponent("Documents"), pointingTo: sourceDocs)
+        
+        // 2. Link Library/Application Support & Library/Caches
+        ensureSymlink(at: destLibrary.appendingPathComponent("Application Support"), pointingTo: sourceAppSupport)
+        ensureSymlink(at: destLibrary.appendingPathComponent("Caches"), pointingTo: sourceCaches)
+        
+        // 3. Link any other resource directories in source/Library (except Preferences)
+        if let libContents = try? fm.contentsOfDirectory(at: sourceLibrary, includingPropertiesForKeys: nil) {
+            for item in libContents {
+                let name = item.lastPathComponent
+                if name == "Preferences" || name == "Application Support" || name == "Caches" {
+                    continue
+                }
+                ensureSymlink(at: destLibrary.appendingPathComponent(name), pointingTo: item)
+            }
+        }
+        
+        // 4. Link any extra custom folders at root of container
+        if let rootContents = try? fm.contentsOfDirectory(at: sourceURL, includingPropertiesForKeys: nil) {
+            for item in rootContents {
+                let name = item.lastPathComponent
+                if name == "Documents" || name == "Library" || name == "tmp" || name == "LCContainerInfo.plist" {
+                    continue
+                }
+                ensureSymlink(at: dest.appendingPathComponent(name), pointingTo: item)
+            }
+        }
+        
+        // 5. Copy initial Preferences plists from source if dest/Library/Preferences is empty!
+        // This copies the game's patch/version manifests and download flags so the game recognizes
+        // that the update has already been downloaded!
+        let destPrefFiles = (try? fm.contentsOfDirectory(at: destPreferences, includingPropertiesForKeys: nil)) ?? []
+        if destPrefFiles.isEmpty {
+            if let sourcePrefFiles = try? fm.contentsOfDirectory(at: sourcePreferences, includingPropertiesForKeys: nil) {
+                for file in sourcePrefFiles {
+                    let targetFile = destPreferences.appendingPathComponent(file.lastPathComponent)
+                    try? fm.copyItem(at: file, to: targetFile)
+                }
+            }
         }
     }
     
