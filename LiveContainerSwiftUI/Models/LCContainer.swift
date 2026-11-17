@@ -225,16 +225,44 @@ class LCContainer : ObservableObject, Hashable {
     
     static func createAntLegionResources(from source: URL, at destination: URL, clone: Bool) throws {
         let fm = FileManager.default
-        let paths = ["Documents/ABAsset", "Documents/CustomDatas/Audio", "Documents/CustomDatas/OpenPlot.mp4"]
+        // Android's working implementation shares only recognized resource files.
+        // iOS uses the iOS/iPhone sound-bank platform directory.
+        let resourcePatterns = [
+            #"^Documents/ABAsset/(?:[0-9a-f]{32}\.assetbundles|ABAsset|Version\.txt|PackageVersion\.txt|VersionTime\.txt)$"#,
+            #"^Documents/CustomDatas/OpenPlot\.mp4$"#,
+            #"^Documents/CustomDatas/Audio/GeneratedSoundBanks/(?:iOS|iPhone)/(?:[A-Za-z0-9_.-]+\.(?:bnk|wem|json)|Media/[0-9]+\.wem|(?:PlatformInfo|PluginInfo|SoundbanksInfo)\.xml)$"#
+        ]
+        var resourceFiles: [(source: URL, path: String)] = []
+        for rootPath in ["Documents/ABAsset", "Documents/CustomDatas"] {
+            let root = source.appendingPathComponent(rootPath).resolvingSymlinksInPath()
+            guard fm.fileExists(atPath: root.path) else { continue }
+            var enumerationError: Error?
+            guard let enumerator = fm.enumerator(
+                at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                errorHandler: { _, error in enumerationError = error; return false }
+            ) else {
+                throw NSError(domain: "LCContainer", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "Không đọc được thư mục tài nguyên."
+                ])
+            }
+            for case let file as URL in enumerator {
+                let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isSymbolicLink != true, values.isRegularFile == true else { continue }
+                let relative = rootPath + "/" + String(file.path.dropFirst(root.path.count + 1))
+                if resourcePatterns.contains(where: { relative.range(of: $0, options: .regularExpression) != nil }) {
+                    resourceFiles.append((file, relative))
+                }
+            }
+            if let enumerationError { throw enumerationError }
+        }
         try fm.createDirectory(at: destination, withIntermediateDirectories: false)
         do {
             for folder in ["Documents/local", "Library/Preferences", "tmp"] {
                 try fm.createDirectory(at: destination.appendingPathComponent(folder), withIntermediateDirectories: true)
             }
-            for path in paths {
-                let sourceItem = source.appendingPathComponent(path).resolvingSymlinksInPath()
-                guard fm.fileExists(atPath: sourceItem.path) else { continue }
-                let targetItem = destination.appendingPathComponent(path)
+            for resource in resourceFiles {
+                let sourceItem = resource.source
+                let targetItem = destination.appendingPathComponent(resource.path)
                 try fm.createDirectory(at: targetItem.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if clone {
                     try fm.copyItem(at: sourceItem, to: targetItem)

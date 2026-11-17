@@ -24,6 +24,7 @@ OSStatus (*orig_SecKeyGeneratePair)(CFDictionaryRef query, SecKeyRef *publicKey,
 #pragma clang diagnostic pop
 NSString* accessGroup = nil;
 NSString* containerId = nil;
+static BOOL requireIsolatedKeychain = NO;
 
 OSStatus new_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     NSMutableDictionary *attributesCopy = ((__bridge NSDictionary *)attributes).mutableCopy;
@@ -32,7 +33,12 @@ OSStatus new_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     attributesCopy[@"alis"] = containerId;
     
     OSStatus status = orig_SecItemAdd((__bridge CFDictionaryRef)attributesCopy, result);
-    if(status == errSecParam) {
+    if (status == errSecParam && requireIsolatedKeychain) {
+        // Some item classes reject the cleanup alias. Retain the private access group.
+        [attributesCopy removeObjectForKey:@"alis"];
+        return orig_SecItemAdd((__bridge CFDictionaryRef)attributesCopy, result);
+    }
+    if(status == errSecParam && !requireIsolatedKeychain) {
         return orig_SecItemAdd(attributes, result);
     }
     
@@ -43,7 +49,7 @@ OSStatus new_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
     NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
     OSStatus status = orig_SecItemCopyMatching((__bridge CFDictionaryRef)queryCopy, result);
-    if(status == errSecParam) {
+    if(status == errSecParam && !requireIsolatedKeychain) {
         // if this search don't support kSecAttrAccessGroup, we just use the original search
         return orig_SecItemCopyMatching(query, result);
     }
@@ -56,11 +62,15 @@ OSStatus new_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUp
     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
     
     NSMutableDictionary *attrCopy = ((__bridge NSDictionary *)attributesToUpdate).mutableCopy;
-    attrCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+    if (requireIsolatedKeychain) {
+        [attrCopy removeObjectForKey:(__bridge id)kSecAttrAccessGroup];
+    } else {
+        attrCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
+    }
 
     OSStatus status = orig_SecItemUpdate((__bridge CFDictionaryRef)queryCopy, (__bridge CFDictionaryRef)attrCopy);
 
-    if(status == errSecParam) {
+    if(status == errSecParam && !requireIsolatedKeychain) {
         return orig_SecItemUpdate(query, attributesToUpdate);
     }
     
@@ -71,7 +81,7 @@ OSStatus new_SecItemDelete(CFDictionaryRef query){
     NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)query).mutableCopy;
     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
     OSStatus status = orig_SecItemDelete((__bridge CFDictionaryRef)queryCopy);
-    if(status == errSecParam) {
+    if(status == errSecParam && !requireIsolatedKeychain) {
         return orig_SecItemDelete(query);
     }
     
@@ -82,7 +92,7 @@ SecKeyRef new_SecKeyCreateRandomKey(CFDictionaryRef parameters, CFErrorRef *erro
     NSMutableDictionary *paramsCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
     paramsCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
     SecKeyRef key = orig_SecKeyCreateRandomKey((__bridge CFDictionaryRef)paramsCopy, error);
-    if(!key && error && *error) {
+    if(!key && error && *error && !requireIsolatedKeychain) {
         CFRelease(*error);
         *error = NULL;
         key = orig_SecKeyCreateRandomKey(parameters, error);
@@ -95,7 +105,7 @@ SecKeyRef new_SecKeyCreateWithData(CFDataRef keyData, CFDictionaryRef parameters
     NSMutableDictionary *paramsCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
     paramsCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
     SecKeyRef key = orig_SecKeyCreateWithData(keyData, (__bridge CFDictionaryRef)paramsCopy, error);
-    if(!key && error && *error) {
+    if(!key && error && *error && !requireIsolatedKeychain) {
         CFRelease(*error);
         *error = NULL;
         key = orig_SecKeyCreateWithData(keyData, parameters, error);
@@ -108,7 +118,7 @@ OSStatus new_SecKeyGeneratePair(CFDictionaryRef parameters, SecKeyRef *publicKey
     NSMutableDictionary *queryCopy = ((__bridge NSDictionary *)parameters).mutableCopy;
     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
     OSStatus status = orig_SecKeyGeneratePair((__bridge CFDictionaryRef)queryCopy, publicKey, privateKey);
-    if(status == errSecParam) {
+    if(status == errSecParam && !requireIsolatedKeychain) {
         return orig_SecKeyGeneratePair(parameters, publicKey, privateKey);
     }
     
@@ -119,6 +129,7 @@ void SecItemGuestHooksInit(void)  {
 
     containerId = [NSString stringWithUTF8String:getenv("HOME")].lastPathComponent;
     NSDictionary* infoDict = [NSUserDefaults guestContainerInfo];
+    requireIsolatedKeychain = [infoDict[@"antLegionResourcesOnly"] boolValue];
     int keychainGroupId = [infoDict[@"keychainGroupId"] intValue];
     NSString* groupId = [LCSharedUtils teamIdentifier];
     if (keychainGroupId <= 0 || keychainGroupId >= 128) {
@@ -138,7 +149,8 @@ void SecItemGuestHooksInit(void)  {
     OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, NULL);
     if(status == errSecMissingEntitlement) {
         NSLog(@"[LC] failed to access keychain access group %@", accessGroup);
-        return;
+        if (!requireIsolatedKeychain) return;
+        // Keep hooks installed so a missing entitlement cannot expose the host keychain.
     }
     
     litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, SecItemAdd, new_SecItemAdd, nil);
