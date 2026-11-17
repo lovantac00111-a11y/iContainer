@@ -223,6 +223,43 @@ class LCContainer : ObservableObject, Hashable {
         isClone = infoDict["isClone"] as? Bool ?? false
     }
     
+    static func prepareAntLegionResourceMetadata(from source: URL, at destination: URL) throws {
+        let fm = FileManager.default
+        let markerPath = "Documents/local/LastGameVersion.bin"
+        let sourceMarker = source.appendingPathComponent(markerPath).resolvingSymlinksInPath()
+        let destinationMarker = destination.appendingPathComponent(markerPath)
+        if !fm.fileExists(atPath: destinationMarker.path), fm.fileExists(atPath: sourceMarker.path) {
+            try fm.createDirectory(at: destinationMarker.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: sourceMarker, to: destinationMarker)
+        }
+
+        let preferences = source.appendingPathComponent("Library/Preferences")
+        guard fm.fileExists(atPath: preferences.path) else { return }
+        for file in try fm.contentsOfDirectory(at: preferences, includingPropertiesForKeys: nil)
+            where file.pathExtension == "plist" {
+            guard let values = NSDictionary(contentsOf: file) as? [String: Any],
+                  let unityVersion = values["currUnityVersion"] as? String,
+                  !unityVersion.isEmpty else { continue }
+            let target = destination.appendingPathComponent("Library/Preferences").appendingPathComponent(file.lastPathComponent)
+            var targetValues: [String: Any] = [:]
+            if fm.fileExists(atPath: target.path) {
+                // Preserve existing preferences, including the destination's own login.
+                let data = try Data(contentsOf: target)
+                guard let existing = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                    throw NSError(domain: "LCContainer", code: 2, userInfo: [
+                        NSLocalizedDescriptionKey: "Không đọc được Preferences của container đích."
+                    ])
+                }
+                targetValues = existing
+            }
+            guard targetValues["currUnityVersion"] == nil else { continue }
+            targetValues["currUnityVersion"] = unityVersion
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try PropertyListSerialization.data(fromPropertyList: targetValues, format: .binary, options: 0)
+            try data.write(to: target, options: .atomic)
+        }
+    }
+
     static func createAntLegionResources(from source: URL, at destination: URL, clone: Bool) throws {
         let fm = FileManager.default
         // Android's working implementation shares only recognized resource files.
@@ -246,12 +283,14 @@ class LCContainer : ObservableObject, Hashable {
                 ])
             }
             for case let file as URL in enumerator {
-                let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-                guard values.isSymbolicLink != true, values.isRegularFile == true else { continue }
                 let relative = rootPath + "/" + String(file.path.dropFirst(root.path.count + 1))
-                if resourcePatterns.contains(where: { relative.range(of: $0, options: .regularExpression) != nil }) {
-                    resourceFiles.append((file, relative))
-                }
+                guard resourcePatterns.contains(where: {
+                    relative.range(of: $0, options: .regularExpression) != nil
+                }) else { continue }
+                let resolvedFile = file.resolvingSymlinksInPath()
+                let resolvedValues = try resolvedFile.resourceValues(forKeys: [.isRegularFileKey])
+                guard resolvedValues.isRegularFile == true else { continue }
+                resourceFiles.append((resolvedFile, relative))
             }
             if let enumerationError { throw enumerationError }
         }
@@ -270,6 +309,7 @@ class LCContainer : ObservableObject, Hashable {
                     try fm.createSymbolicLink(at: targetItem, withDestinationURL: sourceItem)
                 }
             }
+            try prepareAntLegionResourceMetadata(from: source, at: destination)
         } catch {
             // This UUID directory was created above; removing it unlinks resource links.
             try? fm.removeItem(at: destination)

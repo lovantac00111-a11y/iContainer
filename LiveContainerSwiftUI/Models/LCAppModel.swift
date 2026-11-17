@@ -291,6 +291,12 @@ class LCAppModel: ObservableObject, Hashable {
             }
         }
         
+        if let currentContainer = uiSelectedContainer,
+           currentContainer.antLegionResourcesOnly,
+           let source = uiContainers.first(where: { $0.folderName == currentContainer.linkedSourceFolderName }) {
+            try LCContainer.prepareAntLegionResourceMetadata(from: source.containerURL, at: currentContainer.containerURL)
+        }
+
         // find a free lc to run non-multitasking shared app. If none, ask user if they want to terminate all multitasking apps
         if MultitaskManager.isMultitasking() && !multitask {
             if self.uiIsShared {
