@@ -8,10 +8,9 @@
   loopback routing modeled after LocalDevVPN's default `10.7.0.0` / `10.7.0.1`.
 - Added `iContainerVPNView.swift` to the `LiveContainerSwiftUI` target and
   linked it from the existing Settings screen.
-- Added a **separate** `entitlements.vpn.xml` opt-in profile for the main app;
-  kept `entitlements.xml` unchanged for baseline builds.
-- The extension target is *unsigned by default* (`CODE_SIGNING_ALLOWED=NO`) to
-  avoid pretending the provided IPA is installable without signing support.
+- The main app uses `entitlements.xml`, including the packet-tunnel-provider entitlement.
+  `entitlements.vpn.xml` also declares this entitlement.
+- The extension target inherits signing settings and declares its own VPN entitlements.
 
 ## Essential preparation
 
@@ -20,9 +19,8 @@
 2. Host bundle ID uses `LIVECONTAINER_BUNDLE_IDENTIFIER` (see
    `xcconfigs/Global.xcconfig`); extension ID must be exactly the host bundle ID
    with `.TunnelProv` appended. Do not change only one side.
-3. Change the **main app target's** `CODE_SIGN_ENTITLEMENTS` from
-   `entitlements.xml` to `entitlements.vpn.xml` only when the appropriate profile
-   is available. The *extension* uses its own `iContainerTunnel.entitlements`.
+3. The main app target uses `entitlements.xml` with Network Extension enabled.
+   The extension uses `iContainerTunnel.entitlements`. Both signing profiles must authorize it.
 4. Enable signing on extension target (`CODE_SIGNING_ALLOWED=YES`) for device
    builds, and use an explicit provisioning profile for the extension. Ensure
    the app and extension are both signed and the entitlements are in both

@@ -121,11 +121,10 @@ void SecItemGuestHooksInit(void)  {
     NSDictionary* infoDict = [NSUserDefaults guestContainerInfo];
     int keychainGroupId = [infoDict[@"keychainGroupId"] intValue];
     NSString* groupId = [LCSharedUtils teamIdentifier];
-    if(keychainGroupId == 0) {
-        accessGroup = [NSString stringWithFormat:@"%@.com.kdt.livecontainer.shared", groupId];
-    } else {
-        accessGroup = [NSString stringWithFormat:@"%@.com.kdt.livecontainer.shared.%d", groupId, keychainGroupId];
+    if (keychainGroupId <= 0 || keychainGroupId >= 128) {
+        keychainGroupId = 1;
     }
+    accessGroup = [NSString stringWithFormat:@"%@.com.kdt.livecontainer.shared.%d", groupId, keychainGroupId];
     
     // check if the keychain access group is available
     NSDictionary *query = @{

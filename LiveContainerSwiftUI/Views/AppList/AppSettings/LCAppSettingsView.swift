@@ -132,7 +132,7 @@ struct LCAppSettingsView: View {
                         }
                     }
                 }
-                if(model.uiContainers.count < SharedModel.keychainAccessGroupCount) {
+                if(model.uiContainers.count < SharedModel.keychainAccessGroupCount - 1) {
                     Button {
                         Task{ await createFolder() }
                     } label: {
@@ -554,8 +554,8 @@ struct LCAppSettingsView: View {
         sharedModel.appDataFolderNames.append(newName)
         let newContainer = LCContainer(folderName: newName, name: displayName, isShared: model.uiIsShared)
         // assign keychain group
-        var keychainGroupSet : Set<Int> = Set(minimumCapacity: 3)
-        for i in 0..<SharedModel.keychainAccessGroupCount {
+        var keychainGroupSet : Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
+        for i in 1..<SharedModel.keychainAccessGroupCount {
             keychainGroupSet.insert(i)
         }
         for container in model.uiContainers {
@@ -619,8 +619,8 @@ struct LCAppSettingsView: View {
                 // it's an empty folder, we assign a new keychain group to it.
                 container = LCContainer(infoDict: ["folderName": url.lastPathComponent, "name": url.lastPathComponent, "bookmarkData": bookmark], isShared: false)
                 // assign keychain group
-                var keychainGroupSet : Set<Int> = Set(minimumCapacity: 3)
-                for i in 0..<SharedModel.keychainAccessGroupCount {
+                var keychainGroupSet : Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
+                for i in 1..<SharedModel.keychainAccessGroupCount {
                     keychainGroupSet.insert(i)
                 }
                 for container in model.uiContainers {
@@ -868,7 +868,18 @@ extension LCAppSettingsView : LCContainerViewDelegate {
     }
     
     func saveContainer(container: LCContainer) {
-        container.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: container.keychainGroupId)
+        var groupId = container.keychainGroupId
+        if groupId <= 0 || groupId >= SharedModel.keychainAccessGroupCount {
+            var keychainGroupSet: Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
+            for i in 1..<SharedModel.keychainAccessGroupCount {
+                keychainGroupSet.insert(i)
+            }
+            for c in model.uiContainers {
+                keychainGroupSet.remove(c.keychainGroupId)
+            }
+            groupId = keychainGroupSet.randomElement() ?? 1
+        }
+        container.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: groupId)
         appInfo.containers = model.uiContainers
         model.objectWillChange.send()
     }
@@ -908,7 +919,7 @@ extension LCAppSettingsView : LCContainerViewDelegate {
 
 extension LCAppSettingsView : LCSelectContainerViewDelegate {
     func addContainers(containers: Set<String>) {
-        if containers.count + model.uiContainers.count > SharedModel.keychainAccessGroupCount {
+        if containers.count + model.uiContainers.count > SharedModel.keychainAccessGroupCount - 1 {
             errorInfo = "lc.container.tooMuchContainers".loc
             errorShow = true
             return
@@ -917,10 +928,10 @@ extension LCAppSettingsView : LCSelectContainerViewDelegate {
         for folderName in containers {
             let newContainer = LCContainer(folderName: folderName, name: folderName, isShared: false)
             newContainer.loadName()
-            if newContainer.keychainGroupId == -1 {
+            if newContainer.keychainGroupId <= 0 || newContainer.keychainGroupId >= SharedModel.keychainAccessGroupCount {
                 // assign keychain group for old containers
                 var keychainGroupSet : Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
-                for i in 0..<SharedModel.keychainAccessGroupCount {
+                for i in 1..<SharedModel.keychainAccessGroupCount {
                     keychainGroupSet.insert(i)
                 }
                 for container in model.uiContainers {
@@ -1004,7 +1015,7 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
         
         // Assign keychain group
         var keychainGroupSet: Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
-        for i in 0..<SharedModel.keychainAccessGroupCount {
+        for i in 1..<SharedModel.keychainAccessGroupCount {
             keychainGroupSet.insert(i)
         }
         for container in model.uiContainers {

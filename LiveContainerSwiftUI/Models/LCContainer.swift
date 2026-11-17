@@ -246,7 +246,7 @@ extension LCAppInfo {
             return dictArr.map{ dict in
                 let ans = LCContainer(infoDict: dict, isShared: isShared)
                 if upgrade {
-                    ans.makeLCContainerInfoPlist(appIdentifier: bundleIdentifier()!, keychainGroupId: 0)
+                    ans.makeLCContainerInfoPlist(appIdentifier: bundleIdentifier()!, keychainGroupId: 1)
                 }
                 return ans
             }

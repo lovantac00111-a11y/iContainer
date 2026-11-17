@@ -14,20 +14,41 @@ final class LCLocalVPNController: ObservableObject {
 
     private var manager: NETunnelProviderManager?
 
-    private var providerID: String {
-        (Bundle.main.bundleIdentifier ?? "com.kdt.livecontainer") + ".TunnelProv"
+    private func providerIdentifier() throws -> String {
+        guard let pluginsURL = Bundle.main.builtInPlugInsURL,
+              let urls = try? FileManager.default.contentsOfDirectory(
+                at: pluginsURL, includingPropertiesForKeys: nil),
+              let provider = urls.compactMap({ Bundle(url: $0) }).first(where: {
+                  $0.bundleURL.lastPathComponent == "iContainerTunnel.appex"
+              }),
+              let identifier = provider.bundleIdentifier else {
+            throw NSError(domain: "LCLocalVPN", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Bản cài đặt thiếu iContainerTunnel.appex. Hãy ký và cài IPA có đầy đủ extension VPN."
+            ])
+        }
+        return identifier
+    }
+
+    private func loadManager() async throws {
+        let identifier = try providerIdentifier()
+        let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+        manager = managers.first {
+            ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == identifier
+        }
+    }
+
+    private func describe(_ error: Error) -> String {
+        let nsError = error as NSError
+        return "\(error.localizedDescription) (\(nsError.domain), mã \(nsError.code)). Nếu iOS từ chối quyền VPN, kiểm tra quyền packet-tunnel-provider trong chữ ký và provisioning profile của app cùng extension."
     }
 
     func reload() async {
         do {
-            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            manager = managers.first { candidate in
-                (candidate.protocolConfiguration as? NETunnelProviderProtocol)?
-                    .providerBundleIdentifier == providerID
-            }
+            try await loadManager()
+            lastError = nil
             updateStatus()
         } catch {
-            lastError = error.localizedDescription
+            lastError = describe(error)
             statusText = "Không thể đọc cấu hình VPN"
         }
     }
@@ -58,31 +79,35 @@ final class LCLocalVPNController: ObservableObject {
     }
 
     func connect() async {
+        await configure(startTunnel: true)
+    }
+
+    func configure(startTunnel: Bool = false) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
         lastError = nil
         do {
-            if manager == nil { await reload() }
-            if manager == nil {
-                let created = NETunnelProviderManager()
-                let proto = NETunnelProviderProtocol()
-                proto.providerBundleIdentifier = providerID
-                proto.serverAddress = "LiveContainer Local VPN"
-                proto.providerConfiguration = ["interfaceIP": "10.7.0.0" as NSString, "peerIP": "10.7.0.1" as NSString] as [String: Any]
-                created.protocolConfiguration = proto
-                created.localizedDescription = "LiveContainer Local VPN"
-                created.isEnabled = true
-                // The first save prompts for iOS VPN configuration permission.
-                try await created.saveToPreferences()
-                try await created.loadFromPreferences()
-                manager = created
+            try await loadManager()
+            let currentManager = manager ?? NETunnelProviderManager()
+            let proto = currentManager.protocolConfiguration as? NETunnelProviderProtocol ?? NETunnelProviderProtocol()
+            proto.providerBundleIdentifier = try providerIdentifier()
+            proto.serverAddress = "LiveContainer Local VPN"
+            if proto.providerConfiguration == nil {
+                proto.providerConfiguration = ["interfaceIP": "10.7.0.0", "peerIP": "10.7.0.1"]
             }
-            guard let currentManager = manager else { return }
-            try currentManager.connection.startVPNTunnel(options: nil)
+            currentManager.protocolConfiguration = proto
+            currentManager.localizedDescription = "LiveContainer Local VPN"
+            currentManager.isEnabled = true
+            try await currentManager.saveToPreferences()
+            try await currentManager.loadFromPreferences()
+            manager = currentManager
+            if startTunnel {
+                try currentManager.connection.startVPNTunnel(options: nil)
+            }
             updateStatus()
         } catch {
-            lastError = "VPN không thể khởi động: " + error.localizedDescription
+            lastError = "Không thể cấu hình hoặc khởi động VPN: " + describe(error)
             updateStatus()
         }
     }
@@ -113,6 +138,10 @@ struct LCLocalVPNView: View {
                         .foregroundColor(.red)
                         .font(.footnote)
                 }
+                Button("Tạo / cập nhật cấu hình VPN") {
+                    Task { await vpn.configure() }
+                }
+                .disabled(vpn.busy || vpn.connected)
                 Button(vpn.connected ? "Ngắt Local VPN" : "Bật Local VPN") {
                     if vpn.connected {
                         vpn.disconnect()

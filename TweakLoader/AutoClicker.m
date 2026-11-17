@@ -7,6 +7,7 @@
 
 #import "AutoClicker.h"
 #import <objc/runtime.h>
+#import <math.h>
 
 #define STOP_MODE_INFINITE 0
 #define STOP_MODE_TIMER 1
@@ -121,7 +122,8 @@
 }
 
 - (CGPoint)centerInWindow {
-    return self.center;
+    CGPoint localCenter = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    return [self convertPoint:localCenter toView:self.window];
 }
 
 @end
@@ -553,7 +555,6 @@ static void LCSetTouchLocation(UITouch *touch, CGPoint pointInWindow, UIWindow *
         #pragma clang diagnostic pop
     }
     
-    // 5. Selector _setLocationInWindow:resetPrevious:
     SEL setLocSel = NSSelectorFromString(@"_setLocationInWindow:resetPrevious:");
     if ([touch respondsToSelector:setLocSel]) {
         void (*imp)(id, SEL, CGPoint, BOOL) = (void (*)(id, SEL, CGPoint, BOOL))[touch methodForSelector:setLocSel];
@@ -562,7 +563,6 @@ static void LCSetTouchLocation(UITouch *touch, CGPoint pointInWindow, UIWindow *
         }
     }
     
-    // 6. Direct ivar fallback
     Class touchCls = [touch class];
     const char *pointIvars[] = {"_point", "_locationInWindow", "_previousPoint", "_previousLocationInWindow"};
     for (int i = 0; i < 4; i++) {
