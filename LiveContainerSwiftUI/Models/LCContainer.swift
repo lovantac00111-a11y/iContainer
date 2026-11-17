@@ -30,6 +30,7 @@ class LCContainer : ObservableObject, Hashable {
     @Published var linkedSourceFolderName: String?
     @Published var linkedSourceName: String?
     @Published var isClone: Bool = false
+    var antLegionResourcesOnly = false
     
     public var isLinked: Bool {
         return linkedSourceFolderName != nil
@@ -79,6 +80,7 @@ class LCContainer : ObservableObject, Hashable {
         self.isShared = isShared
         self.isolateAppGroup = isolateAppGroup
         self.spoofIdentifierForVendor = spoofIdentifierForVendor
+        self.spoofedIdentifier = spoofIdentifierForVendor ? UUID().uuidString : nil
         self.storageBookMark = bookmarkData
         self.resolvedContainerURL = resolvedContainerURL
         self.linkedSourceFolderName = linkedSourceFolderName
@@ -101,6 +103,8 @@ class LCContainer : ObservableObject, Hashable {
                   isClone: infoDict["isClone"] as? Bool ?? false
         )
         
+        antLegionResourcesOnly = infoDict["antLegionResourcesOnly"] as? Bool ?? false
+
         if let bookmarkData {
 
                 do {
@@ -124,6 +128,7 @@ class LCContainer : ObservableObject, Hashable {
             
             let plistInfo = try PropertyListSerialization.propertyList(from: Data(contentsOf: infoDictUrl), format: nil)
             if let plistInfo = plistInfo as? [String : Any] {
+                antLegionResourcesOnly = plistInfo["antLegionResourcesOnly"] as? Bool ?? antLegionResourcesOnly
                 isolateAppGroup = plistInfo["isolateAppGroup"] as? Bool ?? false
                 spoofIdentifierForVendor = plistInfo["spoofIdentifierForVendor"] as? Bool ?? false
                 spoofedIdentifier = plistInfo["spoofedIdentifierForVendor"] as? String
@@ -159,6 +164,7 @@ class LCContainer : ObservableObject, Hashable {
         if isClone {
             ans["isClone"] = true
         }
+        ans["antLegionResourcesOnly"] = antLegionResourcesOnly
         return ans
     }
     
@@ -182,6 +188,7 @@ class LCContainer : ObservableObject, Hashable {
         if isClone {
             newInfoDict["isClone"] = true
         }
+        newInfoDict["antLegionResourcesOnly"] = antLegionResourcesOnly
         infoDict = newInfoDict
         
         do {
@@ -206,6 +213,7 @@ class LCContainer : ObservableObject, Hashable {
         guard let infoDict else {
             return
         }
+        antLegionResourcesOnly = infoDict["antLegionResourcesOnly"] as? Bool ?? false
         name = infoDict["name"] as? String ?? "ERROR"
         isolateAppGroup = infoDict["isolateAppGroup"] as? Bool ?? false
         spoofIdentifierForVendor = infoDict["spoofIdentifierForVendor"] as? Bool ?? false
@@ -215,6 +223,32 @@ class LCContainer : ObservableObject, Hashable {
         isClone = infoDict["isClone"] as? Bool ?? false
     }
     
+    static func createAntLegionResources(from source: URL, at destination: URL, clone: Bool) throws {
+        let fm = FileManager.default
+        let paths = ["Documents/ABAsset", "Documents/CustomDatas/Audio", "Documents/CustomDatas/OpenPlot.mp4"]
+        try fm.createDirectory(at: destination, withIntermediateDirectories: false)
+        do {
+            for folder in ["Documents/local", "Library/Preferences", "tmp"] {
+                try fm.createDirectory(at: destination.appendingPathComponent(folder), withIntermediateDirectories: true)
+            }
+            for path in paths {
+                let sourceItem = source.appendingPathComponent(path).resolvingSymlinksInPath()
+                guard fm.fileExists(atPath: sourceItem.path) else { continue }
+                let targetItem = destination.appendingPathComponent(path)
+                try fm.createDirectory(at: targetItem.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if clone {
+                    try fm.copyItem(at: sourceItem, to: targetItem)
+                } else {
+                    try fm.createSymbolicLink(at: targetItem, withDestinationURL: sourceItem)
+                }
+            }
+        } catch {
+            // This UUID directory was created above; removing it unlinks resource links.
+            try? fm.removeItem(at: destination)
+            throw error
+        }
+    }
+
     static func == (lhs: LCContainer, rhs: LCContainer) -> Bool {
         return lhs === rhs
     }

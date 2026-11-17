@@ -8,6 +8,16 @@
 #import "../LiveContainer/Localization.h"
 #import "utils.h"
 
+// The app content keeps a portrait 9:20 ratio; window controls sit outside it.
+static const CGFloat LCWindowContentAspectRatio = 9.0 / 20.0;
+
+static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat barHeight) {
+    CGFloat maximumWidth = MIN(availableSize.width,
+                               MAX(0, availableSize.height - barHeight) * LCWindowContentAspectRatio);
+    CGFloat contentWidth = MIN(MAX(50, width), MAX(0, maximumWidth));
+    return CGSizeMake(contentWidth, contentWidth / LCWindowContentAspectRatio + barHeight);
+}
+
 @interface DecoratedAppSceneViewController()
 @property(nonatomic) NSArray* activatedVerticalConstraints;
 @property(nonatomic) NSString* dataUUID;
@@ -96,9 +106,10 @@
 
 - (void)setupDecoratedView {
     CGFloat navBarHeight = 44;
-    BOOL isLandscape = UIInterfaceOrientationIsLandscape(UIApp.statusBarOrientation);
-    CGRect frame = CGRectMake(0, 0, isLandscape ? 480 : 320, (isLandscape ? 320 : 480) + navBarHeight);
-    CGPoint rootViewCenter = self.view.superview.center;
+    CGRect availableFrame = UIEdgeInsetsInsetRect(self.view.superview.bounds, self.view.window.safeAreaInsets);
+    CGRect frame = CGRectZero;
+    frame.size = LCWindowSizeForWidth(320, availableFrame.size, navBarHeight);
+    CGPoint rootViewCenter = CGPointMake(CGRectGetMidX(availableFrame), CGRectGetMidY(availableFrame));
     frame.origin = CGPointMake(rootViewCenter.x - frame.size.width / 2, rootViewCenter.y - frame.size.height / 2);
     
     if(_isMaximized) {
@@ -475,8 +486,12 @@
     [sender setTranslation:CGPointZero inView:self.view];
 
     CGRect frame = self.view.frame;
-    frame.size.width = MAX(50, frame.size.width + point.x);
-    frame.size.height = MAX(50, frame.size.height + point.y);
+    // Project the drag onto the fixed-ratio resize direction so both axes work.
+    CGFloat ratio = LCWindowContentAspectRatio;
+    CGFloat widthDelta = (point.x * ratio * ratio + point.y * ratio) / (ratio * ratio + 1);
+    CGRect availableFrame = UIEdgeInsetsInsetRect(self.view.superview.bounds, self.view.window.safeAreaInsets);
+    frame.size = LCWindowSizeForWidth(frame.size.width + widthDelta,
+                                     availableFrame.size, 44);
     self.view.frame = frame;
     [self updateOriginalFrame];
 }
@@ -560,7 +575,11 @@
 
 - (void)updateMaximizedFrameWithSettings:(UIMutableApplicationSceneSettings *)settings {
     CGRect maxFrame = UIEdgeInsetsInsetRect(self.view.window.frame, [self updateMaximizedSafeAreaWithSettings:settings]);
-    self.view.frame = maxFrame;
+    CGFloat barHeight = self.navigationBar.hidden ? 0 : 44;
+    CGSize size = LCWindowSizeForWidth(maxFrame.size.width, maxFrame.size, barHeight);
+    self.view.frame = CGRectMake(CGRectGetMidX(maxFrame) - size.width / 2,
+                                 CGRectGetMidY(maxFrame) - size.height / 2,
+                                 size.width, size.height);
 }
 
 - (void)updateWindowedFrameWithSettings:(UIMutableApplicationSceneSettings *)settings {
@@ -572,8 +591,7 @@
     CGRect newFrame = CGRectMake(self.originalFrame.origin.x * maxFrame.size.width, self.originalFrame.origin.y * maxFrame.size.height, self.originalFrame.size.width, self.originalFrame.size.height);
     CGPoint center = self.view.center;
     CGRect frame = CGRectZero;
-    frame.size.width = MIN(newFrame.size.width, maxFrame.size.width);
-    frame.size.height = MIN(newFrame.size.height, maxFrame.size.height);
+    frame.size = LCWindowSizeForWidth(newFrame.size.width, maxFrame.size, 44);
     CGFloat oobOffset = MAX(30, frame.size.width - 30);
     frame.origin.x = MAX(maxFrame.origin.x - oobOffset, MIN(CGRectGetMaxX(maxFrame) - frame.size.width + oobOffset, center.x - frame.size.width / 2));
     frame.origin.y = MAX(maxFrame.origin.y, MIN(center.y - frame.size.height / 2, CGRectGetMaxY(maxFrame) - frame.size.height));

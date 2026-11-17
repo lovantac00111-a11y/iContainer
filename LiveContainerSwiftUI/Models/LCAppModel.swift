@@ -560,6 +560,8 @@ class LCAppModel: ObservableObject, Hashable {
     }
     
     func syncLinkedContainer(_ container: LCContainer) {
+        // Resource-only links are created individually. Never link the whole sandbox.
+        if container.antLegionResourcesOnly { return }
         guard let sourceFolderName = container.linkedSourceFolderName,
               let source = uiContainers.first(where: { $0.folderName == sourceFolderName }) else {
             return
@@ -572,7 +574,6 @@ class LCAppModel: ObservableObject, Hashable {
         let sourceLibrary = sourceURL.appendingPathComponent("Library")
         let sourceAppSupport = sourceLibrary.appendingPathComponent("Application Support")
         let sourceCaches = sourceLibrary.appendingPathComponent("Caches")
-        let sourcePreferences = sourceLibrary.appendingPathComponent("Preferences")
         
         // Ensure source subdirectories exist
         if !fm.fileExists(atPath: sourceDocs.path) {
@@ -626,11 +627,14 @@ class LCAppModel: ObservableObject, Hashable {
         ensureSymlink(at: destLibrary.appendingPathComponent("Application Support"), pointingTo: sourceAppSupport)
         ensureSymlink(at: destLibrary.appendingPathComponent("Caches"), pointingTo: sourceCaches)
         
-        // 3. Link any other resource directories in source/Library (except Preferences)
+        // Session storage must remain private for newly linked containers.
+        let privateLibraryDirectories: Set<String> = ["Preferences", "Cookies", "WebKit", "HTTPStorages"]
+
+        // 3. Link other resource directories, excluding known session storage.
         if let libContents = try? fm.contentsOfDirectory(at: sourceLibrary, includingPropertiesForKeys: nil) {
             for item in libContents {
                 let name = item.lastPathComponent
-                if name == "Preferences" || name == "Application Support" || name == "Caches" {
+                if privateLibraryDirectories.contains(name) || name == "Application Support" || name == "Caches" {
                     continue
                 }
                 ensureSymlink(at: destLibrary.appendingPathComponent(name), pointingTo: item)
@@ -641,25 +645,15 @@ class LCAppModel: ObservableObject, Hashable {
         if let rootContents = try? fm.contentsOfDirectory(at: sourceURL, includingPropertiesForKeys: nil) {
             for item in rootContents {
                 let name = item.lastPathComponent
-                if name == "Documents" || name == "Library" || name == "tmp" || name == "LCContainerInfo.plist" {
+                if name == "Documents" || name == "Library" || name == "tmp" || name == "LCAppGroup" || name == "LCContainerInfo.plist" {
                     continue
                 }
                 ensureSymlink(at: dest.appendingPathComponent(name), pointingTo: item)
             }
         }
         
-        // 5. Copy initial Preferences plists from source if dest/Library/Preferences is empty!
-        // This copies the game's patch/version manifests and download flags so the game recognizes
-        // that the update has already been downloaded!
-        let destPrefFiles = (try? fm.contentsOfDirectory(at: destPreferences, includingPropertiesForKeys: nil)) ?? []
-        if destPrefFiles.isEmpty {
-            if let sourcePrefFiles = try? fm.contentsOfDirectory(at: sourcePreferences, includingPropertiesForKeys: nil) {
-                for file in sourcePrefFiles {
-                    let targetFile = destPreferences.appendingPathComponent(file.lastPathComponent)
-                    try? fm.copyItem(at: file, to: targetFile)
-                }
-            }
-        }
+        // Preferences can contain authentication tokens. Start with the destination's
+        // own preferences instead of copying the source account's settings.
     }
     
     static func copy(fromApp: LCAppModel, toAppInfo: LCAppInfo) {

@@ -963,7 +963,7 @@ extension LCAppSettingsView : LCSelectContainerViewDelegate {
 }
 
 extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
-    func createLinkedContainer(source: LCContainer, displayName: String, mode: Int) async {
+    func createLinkedContainer(source: LCContainer, displayName: String, mode: Int, antLegionResourcesOnly: Bool) async {
         let newName = NSUUID().uuidString
         let fm = FileManager.default
         let dest: URL
@@ -973,8 +973,30 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
             dest = LCPath.dataPath.appendingPathComponent(newName)
         }
         
+        // Assign keychain group
+        var keychainGroupSet: Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
+        for i in 1..<SharedModel.keychainAccessGroupCount {
+            keychainGroupSet.insert(i)
+        }
+        for container in model.uiContainers {
+            keychainGroupSet.remove(container.keychainGroupId)
+        }
+        guard let freeKeyChainGroup = keychainGroupSet.randomElement() else {
+            errorInfo = "lc.container.notEnoughKeychainGroup".loc
+            errorShow = true
+            return
+        }
+
         let isClone = (mode == 0)
-        if isClone {
+        if antLegionResourcesOnly {
+            do {
+                try LCContainer.createAntLegionResources(from: source.containerURL, at: dest, clone: isClone)
+            } catch {
+                errorInfo = error.localizedDescription
+                errorShow = true
+                return
+            }
+        } else if isClone {
             // Mode 0: APFS Clone (0 MB Copy-on-Write, instant, 100% native game support)
             do {
                 try fm.copyItem(at: source.containerURL, to: dest)
@@ -1008,25 +1030,15 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
             folderName: newName,
             name: displayName,
             isShared: model.uiIsShared,
+            isolateAppGroup: true,
+            spoofIdentifierForVendor: true,
             linkedSourceFolderName: isClone ? nil : source.folderName,
             linkedSourceName: source.name,
             isClone: isClone
         )
         
-        // Assign keychain group
-        var keychainGroupSet: Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
-        for i in 1..<SharedModel.keychainAccessGroupCount {
-            keychainGroupSet.insert(i)
-        }
-        for container in model.uiContainers {
-            keychainGroupSet.remove(container.keychainGroupId)
-        }
-        guard let freeKeyChainGroup = keychainGroupSet.randomElement() else {
-            errorInfo = "lc.container.notEnoughKeychainGroup".loc
-            errorShow = true
-            return
-        }
-        
+        newContainer.antLegionResourcesOnly = antLegionResourcesOnly
+
         model.uiContainers.append(newContainer)
         // Automatically switch active container to the newly created container
         model.uiSelectedContainer = newContainer

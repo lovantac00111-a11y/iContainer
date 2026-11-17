@@ -8,7 +8,7 @@
 import SwiftUI
 
 protocol LCCreateLinkedContainerDelegate {
-    func createLinkedContainer(source: LCContainer, displayName: String, mode: Int) async
+    func createLinkedContainer(source: LCContainer, displayName: String, mode: Int, antLegionResourcesOnly: Bool) async
 }
 
 struct LCCreateLinkedContainerView: View {
@@ -20,6 +20,8 @@ struct LCCreateLinkedContainerView: View {
     @State private var newContainerName: String = ""
     @State private var creationMode: Int = 0 // 0: APFS Clone (0 MB, 100% native game support), 1: Symlink
     
+    @State private var antLegionResourcesOnly = false
+
     var body: some View {
         NavigationView {
             Form {
@@ -55,6 +57,12 @@ struct LCCreateLinkedContainerView: View {
                 }
                 
                 Section {
+                    Toggle("Ant Legion — chỉ lấy tài nguyên", isOn: $antLegionResourcesOnly)
+                } footer: {
+                    Text("Dùng ABAsset, âm thanh và OpenPlot.mp4. Container mới có dữ liệu đăng nhập riêng; game có thể tải thêm tài nguyên.")
+                }
+
+                Section {
                     TextField("lc.container.newContainerNamePlaceholder".loc, text: $newContainerName)
                 } header: {
                     Text("lc.container.newContainerName".loc)
@@ -63,7 +71,7 @@ struct LCCreateLinkedContainerView: View {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
                         Label {
-                            Text(creationMode == 0 ? "lc.container.cloneStorageDesc".loc : "lc.container.shareDocsDesc".loc)
+                            Text(antLegionResourcesOnly ? "Chỉ sử dụng các thư mục tài nguyên Ant Legion đã chọn sẵn." : (creationMode == 0 ? "lc.container.cloneStorageDesc".loc : "lc.container.shareDocsDesc".loc))
                                 .font(.subheadline)
                         } icon: {
                             Image(systemName: creationMode == 0 ? "doc.on.doc.fill" : "folder.badge.gearshape")
@@ -71,7 +79,7 @@ struct LCCreateLinkedContainerView: View {
                         }
                         
                         Label {
-                            Text("lc.container.independentAuthDesc".loc)
+                            Text(antLegionResourcesOnly ? "Tạo dữ liệu phiên mới, Keychain và App Group riêng." : "Dữ liệu nguồn có thể chứa phiên đăng nhập của tài khoản cũ.")
                                 .font(.subheadline)
                         } icon: {
                             Image(systemName: "person.badge.shield.checkmark")
@@ -98,7 +106,7 @@ struct LCCreateLinkedContainerView: View {
                         let source = containers[selectedSourceIndex]
                         isPresent = false
                         Task {
-                            await delegate.createLinkedContainer(source: source, displayName: trimmed, mode: creationMode)
+                            await delegate.createLinkedContainer(source: source, displayName: trimmed, mode: creationMode, antLegionResourcesOnly: antLegionResourcesOnly)
                         }
                     }
                     .disabled(newContainerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || containers.isEmpty)

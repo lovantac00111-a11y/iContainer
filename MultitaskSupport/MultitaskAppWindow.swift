@@ -154,8 +154,9 @@ struct MultitaskAppWindow: View {
                         DataManager.shared.model.pidCallback = nil
                     }
                 })
-                .background(.black)
+                .aspectRatio(9.0 / 20.0, contentMode: .fit)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(.black)
             }
             .ignoresSafeArea(.all, edges: .all)
             .navigationTitle(Text("\(appInfo.displayName) - \(String(pid))"))
