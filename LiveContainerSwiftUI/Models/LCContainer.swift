@@ -223,6 +223,67 @@ class LCContainer : ObservableObject, Hashable {
         isClone = infoDict["isClone"] as? Bool ?? false
     }
     
+    static func antLegionResourceReport(at root: URL) -> String {
+        let fm = FileManager.default
+        var lines = ["Ant Legion resource diagnostics v1"]
+        let paths = ["Documents/ABAsset", "Documents/CustomDatas", "Documents/AB",
+                     "Documents/CSDll", "Documents/DynamicDown", "Library/UnityCache"]
+        for path in paths {
+            let directory = root.appendingPathComponent(path).resolvingSymlinksInPath()
+            var files = 0, links = 0, unreadable = 0
+            var bytes: Int64 = 0
+            guard let enumerator = fm.enumerator(at: directory,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey],
+                errorHandler: { _, _ in unreadable += 1; return true }) else {
+                lines.append("\(path): absent or unreadable")
+                continue
+            }
+            for case let file as URL in enumerator {
+                do {
+                    let original = try file.resourceValues(forKeys: [.isSymbolicLinkKey])
+                    if original.isSymbolicLink == true { links += 1 }
+                    let values = try file.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                    if values.isRegularFile == true {
+                        files += 1
+                        bytes += Int64(values.fileSize ?? 0)
+                    }
+                } catch { unreadable += 1 }
+            }
+            lines.append("\(path): files=\(files), bytes=\(bytes), links=\(links), readErrors=\(unreadable)")
+        }
+        for path in ["Documents/local/LastGameVersion.bin", "Documents/ABAsset/ABAsset",
+                     "Documents/ABAsset/Version.txt", "Documents/ABAsset/PackageVersion.txt",
+                     "Documents/ABAsset/VersionTime.txt"] {
+            let file = root.appendingPathComponent(path).resolvingSymlinksInPath()
+            let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            lines.append("\(path): present=\(values?.isRegularFile == true), bytes=\(values?.fileSize ?? 0)")
+        }
+        let catalog = root.appendingPathComponent("Documents/ABAsset/PackageVersion.txt")
+        if let data = try? Data(contentsOf: catalog),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let entries = json["data"] as? [[String: Any]] {
+            let names = entries.compactMap { $0["guidName"] as? String }
+            let validNames = names.filter {
+                $0 == "ABAsset" || $0.range(of: #"^[0-9a-fA-F]{32}\.assetbundles$"#, options: .regularExpression) != nil
+            }
+            let available = validNames.filter { name in
+                let file = root.appendingPathComponent("Documents/ABAsset").appendingPathComponent(name).resolvingSymlinksInPath()
+                let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                return values?.isRegularFile == true && (values?.fileSize ?? 0) > 0
+            }.count
+            lines.append("Package catalog: entries=\(entries.count), recognized=\(validNames.count), available=\(available)")
+        } else {
+            lines.append("Package catalog: unavailable or format differs from Android")
+        }
+        let preferenceFiles = (try? fm.contentsOfDirectory(at: root.appendingPathComponent("Library/Preferences"),
+                                                         includingPropertiesForKeys: nil)) ?? []
+        let versionCount = preferenceFiles.filter {
+            (NSDictionary(contentsOf: $0)?["currUnityVersion"] as? String)?.isEmpty == false
+        }.count
+        lines.append("Preferences containing currUnityVersion: \(versionCount)")
+        return lines.joined(separator: "\n")
+    }
+
     static func prepareAntLegionResourceMetadata(from source: URL, at destination: URL) throws {
         let fm = FileManager.default
         let markerPath = "Documents/local/LastGameVersion.bin"
@@ -293,6 +354,11 @@ class LCContainer : ObservableObject, Hashable {
                 resourceFiles.append((resolvedFile, relative))
             }
             if let enumerationError { throw enumerationError }
+        }
+        guard resourceFiles.contains(where: { $0.path.hasSuffix(".assetbundles") }) else {
+            throw NSError(domain: "LCContainer", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "Không tìm thấy AssetBundle phù hợp trong container nguồn. Hãy sao chép báo cáo tài nguyên Ant Legion ở cài đặt container để kiểm tra."
+            ])
         }
         try fm.createDirectory(at: destination, withIntermediateDirectories: false)
         do {

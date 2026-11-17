@@ -39,6 +39,7 @@ struct LCContainerView : View {
     @State private var errorInfo = ""
     @State private var successShow = false
     @State private var successInfo = ""
+    @State private var resourceReportBusy = false
     
     init(container: LCContainer, uiDefaultDataFolder : Binding<String?>, delegate: LCContainerViewDelegate) {
         self._container = ObservedObject(initialValue: container)
@@ -90,6 +91,21 @@ struct LCContainerView : View {
                             Text("lc.container.preferences".loc)
                         }
                     }
+                    Button("Sao chép báo cáo tài nguyên Ant Legion") {
+                        resourceReportBusy = true
+                        let url = delegate.getContainerURL(container: container)
+                        let mode = "resourceOnly=\(container.antLegionResourcesOnly), clone=\(container.isClone), linked=\(container.isLinked)"
+                        Task {
+                            let report = await Task.detached(priority: .userInitiated) {
+                                LCContainer.antLegionResourceReport(at: url)
+                            }.value
+                            UIPasteboard.general.string = mode + "\n" + report
+                            resourceReportBusy = false
+                            successInfo = "Đã sao chép số lượng, dung lượng và tình trạng file tài nguyên."
+                            successShow = true
+                        }
+                    }
+                    .disabled(resourceReportBusy)
                     if container.folderName == uiDefaultDataFolder {
                         Text("lc.container.alreadyDefaultContainer".loc)
                             .foregroundStyle(.gray)
