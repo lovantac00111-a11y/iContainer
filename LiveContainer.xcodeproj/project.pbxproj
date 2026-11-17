@@ -2022,9 +2022,10 @@
             buildSettings = {
                 APPLICATION_EXTENSION_API_ONLY = YES;
                 CODE_SIGN_ENTITLEMENTS = iContainerTunnel/iContainerTunnel.entitlements;
+                CODE_SIGN_IDENTITY = "$(inherited)";
                 CODE_SIGN_STYLE = Automatic;
-                CODE_SIGNING_ALLOWED = NO;
                 CURRENT_PROJECT_VERSION = 1;
+                DEVELOPMENT_TEAM = "$(DEVELOPMENT_TEAM)";
                 GENERATE_INFOPLIST_FILE = NO;
                 INFOPLIST_FILE = iContainerTunnel/Info.plist;
                 IPHONEOS_DEPLOYMENT_TARGET = 15.0;
@@ -2047,9 +2048,10 @@
             buildSettings = {
                 APPLICATION_EXTENSION_API_ONLY = YES;
                 CODE_SIGN_ENTITLEMENTS = iContainerTunnel/iContainerTunnel.entitlements;
+                CODE_SIGN_IDENTITY = "$(inherited)";
                 CODE_SIGN_STYLE = Automatic;
-                CODE_SIGNING_ALLOWED = NO;
                 CURRENT_PROJECT_VERSION = 1;
+                DEVELOPMENT_TEAM = "$(DEVELOPMENT_TEAM)";
                 GENERATE_INFOPLIST_FILE = NO;
                 INFOPLIST_FILE = iContainerTunnel/Info.plist;
                 IPHONEOS_DEPLOYMENT_TARGET = 15.0;
