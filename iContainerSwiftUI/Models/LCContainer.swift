@@ -27,6 +27,13 @@ class LCContainer : ObservableObject, Hashable {
         }
     }
     public var spoofedIdentifier: String?
+    @Published var linkedSourceFolderName: String?
+    @Published var linkedSourceName: String?
+    
+    public var isLinked: Bool {
+        return linkedSourceFolderName != nil
+    }
+    
     private var infoDict : [String:Any]?
     public var containerURL : URL {
         if let resolvedContainerURL {
@@ -66,7 +73,7 @@ class LCContainer : ObservableObject, Hashable {
         }
     }
     
-    init(folderName: String, name: String, isShared : Bool, isolateAppGroup: Bool = false, spoofIdentifierForVendor: Bool = false, bookmarkData: Data? = nil, resolvedContainerURL: URL? = nil) {
+    init(folderName: String, name: String, isShared : Bool, isolateAppGroup: Bool = false, spoofIdentifierForVendor: Bool = false, bookmarkData: Data? = nil, resolvedContainerURL: URL? = nil, linkedSourceFolderName: String? = nil, linkedSourceName: String? = nil) {
         self.folderName = folderName
         self.name = name
         self.isShared = isShared
@@ -74,6 +81,8 @@ class LCContainer : ObservableObject, Hashable {
         self.spoofIdentifierForVendor = spoofIdentifierForVendor
         self.storageBookMark = bookmarkData
         self.resolvedContainerURL = resolvedContainerURL
+        self.linkedSourceFolderName = linkedSourceFolderName
+        self.linkedSourceName = linkedSourceName
     }
     
     convenience init(infoDict : [String : Any], isShared : Bool) {
@@ -85,7 +94,9 @@ class LCContainer : ObservableObject, Hashable {
                   isolateAppGroup: false,
                   spoofIdentifierForVendor: false,
                   bookmarkData: bookmarkData,
-                  resolvedContainerURL: nil
+                  resolvedContainerURL: nil,
+                  linkedSourceFolderName: infoDict["linkedSourceFolderName"] as? String,
+                  linkedSourceName: infoDict["linkedSourceName"] as? String
         )
         
         if let bookmarkData {
@@ -114,6 +125,12 @@ class LCContainer : ObservableObject, Hashable {
                 isolateAppGroup = plistInfo["isolateAppGroup"] as? Bool ?? false
                 spoofIdentifierForVendor = plistInfo["spoofIdentifierForVendor"] as? Bool ?? false
                 spoofedIdentifier = plistInfo["spoofedIdentifierForVendor"] as? String
+                if linkedSourceFolderName == nil {
+                    linkedSourceFolderName = plistInfo["linkedSourceFolderName"] as? String
+                }
+                if linkedSourceName == nil {
+                    linkedSourceName = plistInfo["linkedSourceName"] as? String
+                }
             }
         } catch {
             
@@ -128,11 +145,17 @@ class LCContainer : ObservableObject, Hashable {
         if let storageBookMark {
             ans["bookmarkData"] = storageBookMark
         }
+        if let linkedSourceFolderName {
+            ans["linkedSourceFolderName"] = linkedSourceFolderName
+        }
+        if let linkedSourceName {
+            ans["linkedSourceName"] = linkedSourceName
+        }
         return ans
     }
     
     func makeLCContainerInfoPlist(appIdentifier : String, keychainGroupId : Int) {
-        infoDict = [
+        var newInfoDict: [String: Any] = [
             "appIdentifier" : appIdentifier,
             "name" : name,
             "keychainGroupId" : keychainGroupId,
@@ -140,8 +163,15 @@ class LCContainer : ObservableObject, Hashable {
             "spoofIdentifierForVendor": spoofIdentifierForVendor
         ]
         if let spoofedIdentifier {
-            infoDict!["spoofedIdentifierForVendor"] = spoofedIdentifier
+            newInfoDict["spoofedIdentifierForVendor"] = spoofedIdentifier
         }
+        if let linkedSourceFolderName {
+            newInfoDict["linkedSourceFolderName"] = linkedSourceFolderName
+        }
+        if let linkedSourceName {
+            newInfoDict["linkedSourceName"] = linkedSourceName
+        }
+        infoDict = newInfoDict
         
         do {
             let fm = FileManager.default
@@ -169,6 +199,8 @@ class LCContainer : ObservableObject, Hashable {
         isolateAppGroup = infoDict["isolateAppGroup"] as? Bool ?? false
         spoofIdentifierForVendor = infoDict["spoofIdentifierForVendor"] as? Bool ?? false
         spoofedIdentifier = infoDict["spoofedIdentifierForVendor"] as? String
+        linkedSourceFolderName = infoDict["linkedSourceFolderName"] as? String
+        linkedSourceName = infoDict["linkedSourceName"] as? String
     }
     
     static func == (lhs: LCContainer, rhs: LCContainer) -> Bool {

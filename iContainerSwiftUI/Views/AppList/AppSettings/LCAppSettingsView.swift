@@ -37,6 +37,7 @@ struct LCAppSettingsView: View {
     @State private var errorShow = false
     @State private var errorInfo = ""
     @State private var selectUnusedContainerSheetShow = false
+    @State private var createLinkedContainerSheetShow = false
     
     @EnvironmentObject private var sharedModel : SharedModel
     
@@ -114,7 +115,15 @@ struct LCAppSettingsView: View {
                         NavigationLink {
                             LCContainerView(container: model.uiContainers[i], uiDefaultDataFolder: $model.uiDefaultDataFolder, delegate: self)
                         } label: {
-                            Text(model.uiContainers[i].name)
+                            HStack {
+                                Text(model.uiContainers[i].name)
+                                if model.uiContainers[i].isLinked {
+                                    Spacer()
+                                    Image(systemName: "link")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
                         }
                     }
                 }
@@ -123,6 +132,16 @@ struct LCAppSettingsView: View {
                         Task{ await createFolder() }
                     } label: {
                         Text("lc.appSettings.newDataFolder".loc)
+                    }
+                    if !model.uiContainers.isEmpty {
+                        Button {
+                            createLinkedContainerSheetShow = true
+                        } label: {
+                            HStack {
+                                Text("lc.appSettings.newLinkedDataFolder".loc)
+                                Image(systemName: "link.badge.plus")
+                            }
+                        }
                     }
                     Button {
                         choosingStorage = true
@@ -479,6 +498,13 @@ struct LCAppSettingsView: View {
         .sheet(isPresented: $selectUnusedContainerSheetShow) {
             LCSelectContainerView(isPresent: $selectUnusedContainerSheetShow, delegate: self)
         }
+        .sheet(isPresented: $createLinkedContainerSheetShow) {
+            LCCreateLinkedContainerView(
+                isPresent: $createLinkedContainerSheetShow,
+                containers: model.uiContainers,
+                delegate: self
+            )
+        }
         .fileImporter(isPresented: $choosingStorage, allowedContentTypes: [.folder]) { result in
             Task { await importDataStorage(result: result) }
         }
@@ -827,6 +853,12 @@ extension LCAppSettingsView : LCContainerViewDelegate {
         model.objectWillChange.send()
     }
     
+    func hasLinkedContainers(container: LCContainer) -> [String] {
+        return model.uiContainers.filter {
+            $0.linkedSourceFolderName == container.folderName
+        }.map { $0.name }
+    }
+    
     func getSettingsBundle() -> Bundle? {
         return Bundle(url: URL(fileURLWithPath: appInfo.bundlePath()).appendingPathComponent("Settings.bundle"))
     }
@@ -891,5 +923,97 @@ extension LCAppSettingsView : LCSelectContainerViewDelegate {
         }
         appInfo.containers = model.uiContainers;
 
+    }
+}
+
+extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
+    func createLinkedContainer(source: LCContainer, displayName: String) async {
+        let newName = NSUUID().uuidString
+        let fm = FileManager.default
+        let dest: URL
+        if model.uiIsShared {
+            dest = LCPath.lcGroupDataPath.appendingPathComponent(newName)
+        } else {
+            dest = LCPath.dataPath.appendingPathComponent(newName)
+        }
+        
+        do {
+            // 1. Create root destination folder
+            try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+            
+            // 2. Ensure source subdirectories exist
+            let sourceDocs = source.containerURL.appendingPathComponent("Documents")
+            let sourceAppSupport = source.containerURL.appendingPathComponent("Library/Application Support")
+            let sourceCaches = source.containerURL.appendingPathComponent("Library/Caches")
+            
+            if !fm.fileExists(atPath: sourceDocs.path) {
+                try? fm.createDirectory(at: sourceDocs, withIntermediateDirectories: true)
+            }
+            if !fm.fileExists(atPath: sourceAppSupport.path) {
+                try? fm.createDirectory(at: sourceAppSupport, withIntermediateDirectories: true)
+            }
+            if !fm.fileExists(atPath: sourceCaches.path) {
+                try? fm.createDirectory(at: sourceCaches, withIntermediateDirectories: true)
+            }
+            
+            // 3. Create independent Library and Preferences
+            let destLibrary = dest.appendingPathComponent("Library")
+            try fm.createDirectory(at: destLibrary, withIntermediateDirectories: true)
+            
+            let destPreferences = dest.appendingPathComponent("Library/Preferences")
+            try fm.createDirectory(at: destPreferences, withIntermediateDirectories: true)
+            
+            let destTmp = dest.appendingPathComponent("tmp")
+            try? fm.createDirectory(at: destTmp, withIntermediateDirectories: true)
+            
+            // 4. Create symlinks for Documents, Application Support, Caches
+            let isSibling = (source.containerURL.deletingLastPathComponent().standardized.path == dest.deletingLastPathComponent().standardized.path)
+            let docsTarget = isSibling ? "../\(source.folderName)/Documents" : sourceDocs.path
+            let appSupportTarget = isSibling ? "../../\(source.folderName)/Library/Application Support" : sourceAppSupport.path
+            let cachesTarget = isSibling ? "../../\(source.folderName)/Library/Caches" : sourceCaches.path
+            
+            try fm.createSymbolicLink(atPath: dest.appendingPathComponent("Documents").path, withDestinationPath: docsTarget)
+            try fm.createSymbolicLink(atPath: dest.appendingPathComponent("Library/Application Support").path, withDestinationPath: appSupportTarget)
+            try fm.createSymbolicLink(atPath: dest.appendingPathComponent("Library/Caches").path, withDestinationPath: cachesTarget)
+            
+        } catch {
+            errorInfo = error.localizedDescription
+            errorShow = true
+            return
+        }
+        
+        sharedModel.appDataFolderNames.append(newName)
+        let newContainer = LCContainer(
+            folderName: newName,
+            name: displayName,
+            isShared: model.uiIsShared,
+            linkedSourceFolderName: source.folderName,
+            linkedSourceName: source.name
+        )
+        
+        // Assign keychain group
+        var keychainGroupSet: Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
+        for i in 0..<SharedModel.keychainAccessGroupCount {
+            keychainGroupSet.insert(i)
+        }
+        for container in model.uiContainers {
+            keychainGroupSet.remove(container.keychainGroupId)
+        }
+        guard let freeKeyChainGroup = keychainGroupSet.randomElement() else {
+            errorInfo = "lc.container.notEnoughKeychainGroup".loc
+            errorShow = true
+            return
+        }
+        
+        model.uiContainers.append(newContainer)
+        if model.uiSelectedContainer == nil {
+            model.uiSelectedContainer = newContainer
+        }
+        if model.uiDefaultDataFolder == nil {
+            model.uiDefaultDataFolder = newName
+            appInfo.dataUUID = newName
+        }
+        appInfo.containers = model.uiContainers
+        newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: freeKeyChainGroup)
     }
 }

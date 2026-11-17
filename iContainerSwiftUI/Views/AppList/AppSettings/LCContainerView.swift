@@ -11,6 +11,7 @@ protocol LCContainerViewDelegate {
     func unbindContainer(container: LCContainer)
     func setDefaultContainer(container: LCContainer)
     func saveContainer(container: LCContainer)
+    func hasLinkedContainers(container: LCContainer) -> [String]
     
     func getSettingsBundle() -> Bundle?
     func getContainerURL(container: LCContainer) -> URL
@@ -65,6 +66,14 @@ struct LCContainerView : View {
                         Spacer()
                         Text(container.folderName)
                             .foregroundStyle(.gray)
+                    }
+                    if let linkedName = container.linkedSourceName {
+                        HStack {
+                            Text("lc.container.linkedFrom".loc)
+                            Spacer()
+                            Text("🔗 \(linkedName)")
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Toggle(isOn: $container.isolateAppGroup) {
                         Text("lc.container.isolateAppGroup".loc)
@@ -269,6 +278,12 @@ struct LCContainerView : View {
             errorShow = true
             return
         }
+        let linked = delegate.hasLinkedContainers(container: container)
+        if !linked.isEmpty {
+            errorInfo = "lc.container.cannotDeleteSourceLinked %@".localizeWithFormat(linked.joined(separator: ", "))
+            errorShow = true
+            return
+        }
         guard let ans = await removeContainerAlert.open(), ans else {
             return
         }
@@ -288,6 +303,12 @@ struct LCContainerView : View {
     func unbindContainer() {
         if let usingLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
             errorInfo = "lc.container.inUseBy %@".localizeWithFormat(usingLC)
+            errorShow = true
+            return
+        }
+        let linked = delegate.hasLinkedContainers(container: container)
+        if !linked.isEmpty {
+            errorInfo = "lc.container.cannotDeleteSourceLinked %@".localizeWithFormat(linked.joined(separator: ", "))
             errorShow = true
             return
         }
@@ -315,6 +336,12 @@ struct LCContainerView : View {
             errorShow = true
             return
         }
+        let linked = delegate.hasLinkedContainers(container: container)
+        if !linked.isEmpty {
+            errorInfo = "lc.container.cannotDeleteSourceLinked %@".localizeWithFormat(linked.joined(separator: ", "))
+            errorShow = true
+            return
+        }
         guard let ans = await deleteDataAlert.open(), ans else {
             return
         }
@@ -323,6 +350,20 @@ struct LCContainerView : View {
             for file in try fm.contentsOfDirectory(at: container.containerURL, includingPropertiesForKeys: nil) {
                 if file.lastPathComponent == "LCContainerInfo.plist" {
                     continue
+                }
+                if container.isLinked {
+                    if file.lastPathComponent == "Documents" {
+                        continue
+                    }
+                    if file.lastPathComponent == "Library" {
+                        let prefUrl = file.appendingPathComponent("Preferences")
+                        if fm.fileExists(atPath: prefUrl.path) {
+                            for p in (try? fm.contentsOfDirectory(at: prefUrl, includingPropertiesForKeys: nil)) ?? [] {
+                                try? fm.removeItem(at: p)
+                            }
+                        }
+                        continue
+                    }
                 }
                 try fm.removeItem(at: file)
             }
