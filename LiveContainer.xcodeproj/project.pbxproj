@@ -33,6 +33,8 @@
 		E16D95742E1CD2980068EB63 /* LCMachOUtils.m in Sources */ = {isa = PBXBuildFile; fileRef = E16D94DE2E1CC8200068EB63 /* LCMachOUtils.m */; };
 		E16D95752E1CD2B90068EB63 /* LiveContainerShared.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E1292BD62DCA3B660065E12D /* LiveContainerShared.framework */; };
 		E1946AD83041BFF8005CBEDD /* IOKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E1946AD63041BFDD005CBEDD /* IOKit.framework */; };
+        A71C00000000000000000005 /* PacketTunnelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = A71C00000000000000000001 /* PacketTunnelProvider.swift */; };
+        A71C00000000000000000006 /* iContainerTunnel.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A71C00000000000000000004 /* iContainerTunnel.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -99,6 +101,13 @@
 			remoteGlobalIDString = E1292BD52DCA3B660065E12D;
 			remoteInfo = LiveContainerShared;
 		};
+        A71C0000000000000000000C /* PBXContainerItemProxy */ = {
+            isa = PBXContainerItemProxy;
+            containerPortal = 17DCE9952C7067EC00731D42 /* Project object */;
+            proxyType = 1;
+            remoteGlobalIDString = A71C0000000000000000000B;
+            remoteInfo = iContainerTunnel;
+        };
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -148,6 +157,7 @@
 				17E23DE92F443A9300C55733 /* ShareExtension.appex in Embed Foundation Extensions */,
 				17CAED2C2F234814008B1977 /* LaunchAppExtension.appex in Embed Foundation Extensions */,
 				E1292AF32DCA3A660065E12D /* LiveProcess.appex in Embed Foundation Extensions */,
+				A71C00000000000000000006 /* iContainerTunnel.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -186,6 +196,10 @@
 		E16D95762E1CD49E0068EB63 /* LCMachOUtils.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = LCMachOUtils.h; sourceTree = "<group>"; };
 		E16D9BA02E1D48DE0068EB63 /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 		E1946AD63041BFDD005CBEDD /* IOKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = IOKit.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.0.sdk/System/Library/Frameworks/IOKit.framework; sourceTree = DEVELOPER_DIR; };
+        A71C00000000000000000001 /* PacketTunnelProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTunnelProvider.swift; sourceTree = "<group>"; };
+        A71C00000000000000000002 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+        A71C00000000000000000003 /* iContainerTunnel.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = iContainerTunnel.entitlements; sourceTree = "<group>"; };
+        A71C00000000000000000004 /* iContainerTunnel.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = iContainerTunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -409,6 +423,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+        A71C00000000000000000009 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -464,6 +479,7 @@
 				173545A92E2C7913001B3B4C /* SideStoreSupport */,
 				17CAE6182F230449008B1977 /* LaunchAppExtension */,
 				17E23DE02F443A9300C55733 /* ShareExtension */,
+				A71C00000000000000000007 /* iContainerTunnel */,
 				174140B82D9C0F9100F3F928 /* Frameworks */,
 				17DCE99E2C7067EC00731D42 /* Products */,
 				17780D3B2E1C02420077E636 /* litehook */,
@@ -483,10 +499,21 @@
 				173545A82E2C7913001B3B4C /* SideStoreSupport.framework */,
 				17CAE6172F230449008B1977 /* LaunchAppExtension.appex */,
 				17E23DDF2F443A9300C55733 /* ShareExtension.appex */,
+				A71C00000000000000000004 /* iContainerTunnel.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
 		};
+        A71C00000000000000000007 /* iContainerTunnel */ = {
+            isa = PBXGroup;
+            children = (
+                A71C00000000000000000001 /* PacketTunnelProvider.swift */,
+                A71C00000000000000000002 /* Info.plist */,
+                A71C00000000000000000003 /* iContainerTunnel.entitlements */,
+            );
+            path = iContainerTunnel;
+            sourceTree = "<group>";
+        };
 /* End PBXGroup section */
 
 /* Begin PBXHeadersBuildPhase section */
@@ -691,6 +718,7 @@
 				173545AD2E2C7913001B3B4C /* PBXTargetDependency */,
 				17CAE61F2F230449008B1977 /* PBXTargetDependency */,
 				17E23DE82F443A9300C55733 /* PBXTargetDependency */,
+				A71C0000000000000000000D /* PBXTargetDependency */,
 			);
 			name = LiveContainer;
 			productName = jump;
@@ -766,6 +794,21 @@
 			productReference = E1292BD62DCA3B660065E12D /* LiveContainerShared.framework */;
 			productType = "com.apple.product-type.framework";
 		};
+        A71C0000000000000000000B /* iContainerTunnel */ = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = A71C00000000000000000010 /* Build configuration list for PBXNativeTarget "iContainerTunnel" */;
+            buildPhases = (
+                A71C00000000000000000008 /* Sources */,
+                A71C00000000000000000009 /* Frameworks */,
+                A71C0000000000000000000A /* Resources */,
+            );
+            buildRules = ();
+            dependencies = ();
+            name = iContainerTunnel;
+            productName = iContainerTunnel;
+            productReference = A71C00000000000000000004 /* iContainerTunnel.appex */;
+            productType = "com.apple.product-type.app-extension";
+        };
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -873,6 +916,7 @@
 				173545A72E2C7913001B3B4C /* SideStoreSupport */,
 				17CAE6162F230449008B1977 /* LaunchAppExtension */,
 				17E23DDE2F443A9300C55733 /* ShareExtension */,
+				A71C0000000000000000000B /* iContainerTunnel */,
 			);
 		};
 /* End PBXProject section */
@@ -927,6 +971,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+        A71C0000000000000000000A /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
@@ -1028,6 +1073,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+        A71C00000000000000000008 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A71C00000000000000000005 /* PacketTunnelProvider.swift in Sources */, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -1076,6 +1122,7 @@
 			target = E1292BD52DCA3B660065E12D /* LiveContainerShared */;
 			targetProxy = E1292BE92DCA3B670065E12D /* PBXContainerItemProxy */;
 		};
+        A71C0000000000000000000D /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = A71C0000000000000000000B /* iContainerTunnel */; targetProxy = A71C0000000000000000000C /* PBXContainerItemProxy */; };
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
@@ -1968,6 +2015,56 @@
 			};
 			name = Release;
 		};
+        A71C0000000000000000000E /* Debug */ = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReferenceAnchor = 17B0F8452DE16FE4008110EA /* xcconfigs */;
+            baseConfigurationReferenceRelativePath = Global.xcconfig;
+            buildSettings = {
+                APPLICATION_EXTENSION_API_ONLY = YES;
+                CODE_SIGN_ENTITLEMENTS = iContainerTunnel/iContainerTunnel.entitlements;
+                CODE_SIGN_STYLE = Automatic;
+                CODE_SIGNING_ALLOWED = NO;
+                CURRENT_PROJECT_VERSION = 1;
+                GENERATE_INFOPLIST_FILE = NO;
+                INFOPLIST_FILE = iContainerTunnel/Info.plist;
+                IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+                LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks");
+                MARKETING_VERSION = 1.0;
+                PRODUCT_BUNDLE_IDENTIFIER = "$(LIVECONTAINER_BUNDLE_IDENTIFIER).TunnelProv";
+                PRODUCT_NAME = iContainerTunnel;
+                SDKROOT = iphoneos;
+                SKIP_INSTALL = YES;
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = "1,2";
+            };
+            name = Debug;
+        };
+        A71C0000000000000000000F /* Release */ = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReferenceAnchor = 17B0F8452DE16FE4008110EA /* xcconfigs */;
+            baseConfigurationReferenceRelativePath = Global.xcconfig;
+            buildSettings = {
+                APPLICATION_EXTENSION_API_ONLY = YES;
+                CODE_SIGN_ENTITLEMENTS = iContainerTunnel/iContainerTunnel.entitlements;
+                CODE_SIGN_STYLE = Automatic;
+                CODE_SIGNING_ALLOWED = NO;
+                CURRENT_PROJECT_VERSION = 1;
+                GENERATE_INFOPLIST_FILE = NO;
+                INFOPLIST_FILE = iContainerTunnel/Info.plist;
+                IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+                LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks", "@executable_path/../../Frameworks");
+                MARKETING_VERSION = 1.0;
+                PRODUCT_BUNDLE_IDENTIFIER = "$(LIVECONTAINER_BUNDLE_IDENTIFIER).TunnelProv";
+                PRODUCT_NAME = iContainerTunnel;
+                SDKROOT = iphoneos;
+                SKIP_INSTALL = YES;
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = "1,2";
+            };
+            name = Release;
+        };
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -2070,6 +2167,12 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
+        A71C00000000000000000010 /* Build configuration list for PBXNativeTarget "iContainerTunnel" */ = {
+            isa = XCConfigurationList;
+            buildConfigurations = (A71C0000000000000000000E /* Debug */, A71C0000000000000000000F /* Release */, );
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
 /* End XCConfigurationList section */
 	};
 	rootObject = 17DCE9952C7067EC00731D42 /* Project object */;

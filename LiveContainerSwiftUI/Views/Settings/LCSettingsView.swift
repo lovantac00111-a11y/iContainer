@@ -147,6 +147,16 @@ struct LCSettingsView: View {
                     }
                 }
                 
+                Section {
+                    NavigationLink {
+                        IContainerVPNView()
+                    } label: {
+                        Label("iContainer Local VPN", systemImage: "network.badge.shield.half.filled")
+                    }
+                } footer: {
+                    Text("VPN tích hợp cần được Apple cấp quyền Network Extension khi ký ứng dụng.")
+                }
+
                 if #available(iOS 16.1, *) {
                     Section {
                         NavigationLink {
