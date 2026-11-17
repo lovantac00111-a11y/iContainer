@@ -593,22 +593,30 @@ class LCAppModel: ObservableObject, Hashable {
         let destPreferences = destLibrary.appendingPathComponent("Preferences")
         try? fm.createDirectory(at: destPreferences, withIntermediateDirectories: true)
         
-        // Helper to ensure path is a symlink pointing to target
+        // Helper to safely ensure path is a symlink pointing to target
         func ensureSymlink(at linkUrl: URL, pointingTo targetUrl: URL) {
             let path = linkUrl.path
-            var isSymlink = false
-            if let attrs = try? fm.attributesOfItem(atPath: path),
-               let type = attrs[.type] as? FileAttributeType,
-               type == .typeSymbolicLink {
-                if let destPath = try? fm.destinationOfSymbolicLink(atPath: path),
-                   destPath == targetUrl.path {
-                    isSymlink = true
+            // Safety guard: never touch target path
+            guard path != targetUrl.path && path != targetUrl.standardized.path else { return }
+            
+            // Check if it's already a symlink using lstat (does NOT follow symlink)
+            var statBuf = stat()
+            if lstat(path, &statBuf) == 0 {
+                let isSymlink = (statBuf.st_mode & S_IFMT) == S_IFLNK
+                if isSymlink {
+                    if let destPath = try? fm.destinationOfSymbolicLink(atPath: path),
+                       (destPath == targetUrl.path || destPath == targetUrl.standardized.path) {
+                        return // Already correctly linked
+                    }
+                    // ONLY remove the symlink itself using POSIX unlink (IMPOSSIBLE to delete target directory)
+                    unlink(path)
+                } else {
+                    // It is a real directory or file, NEVER delete it
+                    return
                 }
             }
-            if !isSymlink {
-                try? fm.removeItem(at: linkUrl)
-                try? fm.createSymbolicLink(at: linkUrl, withDestinationURL: targetUrl)
-            }
+            
+            try? fm.createSymbolicLink(at: linkUrl, withDestinationURL: targetUrl)
         }
         
         // 1. Link Documents
