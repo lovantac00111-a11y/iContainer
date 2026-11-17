@@ -8,12 +8,12 @@
 #import <dlfcn.h>
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
-#import "../iContainer/utils.h"
-#import "../iContainer/Tweaks/Tweaks.h"
+#import "../LiveContainer/utils.h"
+#import "../LiveContainer/Tweaks/Tweaks.h"
 #import "../SideStoreSupport/XPCServer.h"
-#import "../iContainer/LivePlugInSupport/PrivateXPC.h"
-#import "../iContainer/LivePlugInSupport/LivePlugInServer.h"
-#import "../iContainer/LCSharedUtils.h"
+#import "../LiveContainer/LivePlugInSupport/PrivateXPC.h"
+#import "../LiveContainer/LivePlugInSupport/LivePlugInServer.h"
+#import "../LiveContainer/LCSharedUtils.h"
 
 @interface LiveProcessHandler : NSObject<NSExtensionRequestHandling>
 @end
@@ -36,7 +36,7 @@ static NSDictionary *retrievedAppInfo;
 }
 @end
 
-extern int iContainerMain(int argc, char *argv[]);
+extern int LiveContainerMain(int argc, char *argv[]);
 static char **_envp, **_apple = NULL;
 int LiveProcessMain(int argc, char *argv[]) {
     // Let NSExtensionContext initialize, once it's done it will call CFRunLoopStop
@@ -100,7 +100,7 @@ int LiveProcessMain(int argc, char *argv[]) {
     }
 
     
-    return iContainerMain(argc, argv);
+    return LiveContainerMain(argc, argv);
 }
 
 // this is our fake UIApplicationMain called from _xpc_objc_uimain (xpc_main)

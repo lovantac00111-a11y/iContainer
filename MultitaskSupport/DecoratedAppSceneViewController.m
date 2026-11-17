@@ -1,11 +1,11 @@
 #import "DecoratedAppSceneViewController.h"
 #import "ResizeHandleView.h"
-#import "iContainerSwiftUI-Swift.h"
+#import "LiveContainerSwiftUI-Swift.h"
 #import "AppSceneViewController.h"
 #import "UIKitPrivate+MultitaskSupport.h"
 #import "PiPManager.h"
 #import "VirtualWindowsHostView.h"
-#import "../iContainer/Localization.h"
+#import "../LiveContainer/Localization.h"
 #import "utils.h"
 
 @interface DecoratedAppSceneViewController()

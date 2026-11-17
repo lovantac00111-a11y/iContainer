@@ -15,7 +15,7 @@ jobs:
     name: Build using xcodebuild command
     runs-on: xcode-27
     env:
-      scheme: iContainer
+      scheme: LiveContainer
       archive_path: archive
     outputs:
       scheme: ${{ steps.scheme.outputs.scheme }}
@@ -76,7 +76,7 @@ jobs:
           name: ${{ env.scheme }}.ipa
           path: ${{ env.scheme }}.ipa
       
-      - name: Upload iContainer+SideStore
+      - name: Upload LiveContainer+SideStore
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.scheme }}+SideStore.ipa

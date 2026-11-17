@@ -16,7 +16,7 @@ private struct LaunchAppExtensionError: LocalizedError {
 
 struct LaunchAppExtension: AppIntent {
     static var title: LocalizedStringResource { "Launch App" }
-    static var description: IntentDescription { "This action directly launches an app in normal mode in iContainer. To get the launch URL, open iContainer, hold the app, tap \"Add to Home Screen\" -> \"Copy Launch URL\"" }
+    static var description: IntentDescription { "This action directly launches an app in normal mode in LiveContainer. To get the launch URL, open LiveContainer, hold the app, tap \"Add to Home Screen\" -> \"Copy Launch URL\"" }
     @Parameter(title: "Launch URL")
     var launchURL: URL
     
@@ -69,7 +69,7 @@ struct LaunchAppExtension: AppIntent {
                 LaunchAppExtension.ext = ext
             } catch {
                 NSLog("Failed to start extension \(error)")
-                throw LaunchAppExtensionError("Failed to start extension \(error). To use the Launch App shortcut, reinstall iContainer with LaunchAppExtension and ShareExtension installed. If you use SideStore, choose \"Keep App Extensions (Use Main Profile)\". If you use Impactor, choose \"Only Register Main Bundle\". For other sideloaders, select keep all extensions, i.e. DO NOT Remove any extension.")
+                throw LaunchAppExtensionError("Failed to start extension \(error). To use the Launch App shortcut, reinstall LiveContainer with LaunchAppExtension and ShareExtension installed. If you use SideStore, choose \"Keep App Extensions (Use Main Profile)\". If you use Impactor, choose \"Only Register Main Bundle\". For other sideloaders, select keep all extensions, i.e. DO NOT Remove any extension.")
             }
             
         }
@@ -81,34 +81,34 @@ struct LaunchAppExtension: AppIntent {
     func perform() async throws -> some IntentResult {
         // sanitize url
         let normalizedLaunchScheme = launchURL.scheme?.lowercased()
-        var isLiveContainerURL = normalizedLaunchScheme == "icontainer" || normalizedLaunchScheme == "livecontainer"
-        let preferredScheme = isLiveContainerURL ? nil : ((normalizedLaunchScheme == "icontainer1" || normalizedLaunchScheme == "livecontainer1" || normalizedLaunchScheme == "icontainer") ? "icontainer" : (normalizedLaunchScheme == "livecontainer" ? "livecontainer" : normalizedLaunchScheme))
+        var isLiveContainerURL = normalizedLaunchScheme == "livecontainer"
+        let preferredScheme = isLiveContainerURL ? nil : (normalizedLaunchScheme == "livecontainer1" ? "livecontainer" : normalizedLaunchScheme)
         
         if let preferredScheme, let schemes = LCSharedUtils.lcUnorderedUrlSchemes() {
             isLiveContainerURL = schemes.contains(preferredScheme)
         }
         
         if !isLiveContainerURL && normalizedLaunchScheme != "sidestore" {
-            throw LaunchAppExtensionError("Not a valid iContainer URL!")
+            throw LaunchAppExtensionError("Not a livecontainer URL!")
         }
         
         guard
             let appGroupId = LCSharedUtils.appGroupID(),
             let lcSharedDefaults = UserDefaults(suiteName: appGroupId)
         else {
-            throw LaunchAppExtensionError("lcSharedDefaults failed to initialize, because no app group was found. Did you sign iContainer correctly?")
+            throw LaunchAppExtensionError("lcSharedDefaults failed to initialize, because no app group was found. Did you sign LiveContainer correctly?")
         }
         
         if normalizedLaunchScheme == "sidestore" {
-            lcSharedDefaults.set("icontainer", forKey: "LCLaunchExtensionScheme")
+            lcSharedDefaults.set("livecontainer", forKey: "LCLaunchExtensionScheme")
             lcSharedDefaults.set("builtinSideStore", forKey: "LCLaunchExtensionBundleID")
             lcSharedDefaults.set(Date.now, forKey: "LCLaunchExtensionLaunchDate")
             try await openURL(launchOptions: ["url": launchURL])
             return .result()
         }
         
-        if launchURL.host != "icontainer-launch" && launchURL.host != "livecontainer-launch" {
-            throw LaunchAppExtensionError("Not a valid iContainer launch URL!")
+        if launchURL.host != "livecontainer-launch" {
+            throw LaunchAppExtensionError("Not a livecontainer launch URL!")
         }
 
         var bundleId: String? = nil
@@ -200,8 +200,8 @@ struct LaunchAppExtension: AppIntent {
                 schemeToLaunch = firstFreeInstalledLC(preferredScheme: preferredScheme)
                 allowClassicMode = schemeToLaunch != nil
             } else {
-                schemeToLaunch = "icontainer"
-                allowClassicMode = !LCSharedUtils.isLCScheme(inUse: "icontainer")
+                schemeToLaunch = "livecontainer"
+                allowClassicMode = !LCSharedUtils.isLCScheme(inUse: "livecontainer")
             }
         }
 

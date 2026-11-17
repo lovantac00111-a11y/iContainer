@@ -1,6 +1,6 @@
 //
 //  UIKitHooks.m
-//  iContainer
+//  LiveContainer
 //
 //  Created by Duy Tran on 25/6/26.
 //

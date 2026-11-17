@@ -60,7 +60,7 @@ def update_json_file_release(repo_url, json_file, latest_release):
 
     app = data["apps"][0]
 
-    with open("iContainer/Info.plist", 'rb') as infile:
+    with open("LiveContainer/Info.plist", 'rb') as infile:
         info_plist = plistlib.load(infile)
     full_version = info_plist["CFBundleVersion"]
 
@@ -76,7 +76,7 @@ def update_json_file_release(repo_url, json_file, latest_release):
     download_url = None
     size = None
     for asset in assets:
-        if asset["name"] == f"iContainer.ipa":
+        if asset["name"] == f"LiveContainer.ipa":
             download_url = asset["browser_download_url"]
             size = asset["size"]
             break
@@ -114,13 +114,13 @@ def update_json_file_release(repo_url, json_file, latest_release):
     date_string = date_obj.strftime("%d/%m/%y")
     news_entry = {
         "appID": "com.kdt.livecontainer",
-        "caption": f"Update of iContainer just got released!",
+        "caption": f"Update of LiveContainer just got released!",
         "date": latest_release["published_at"],
         "identifier": news_identifier,
         "imageURL": "https://raw.githubusercontent.com/LiveContainer/LiveContainer/main/screenshots/release.png",
         "notify": True,
         "tintColor": "#0784FC",
-        "title": f"{full_version} - iContainer  {date_string}",
+        "title": f"{full_version} - LiveContainer  {date_string}",
         "url": f"https://github.com/LiveContainer/LiveContainer/releases/tag/{tag}"
     }
 
@@ -153,7 +153,7 @@ def update_json_file_nightly(json_file, nightly_release):
 
     app = data["apps"][0]
 
-    with open("iContainer/Info.plist", 'rb') as infile:
+    with open("LiveContainer/Info.plist", 'rb') as infile:
         info_plist = plistlib.load(infile)
     full_version = info_plist["CFBundleVersion"]
     tag = nightly_release["tag_name"]
@@ -177,7 +177,7 @@ This is a nightly release [created automatically with GitHub Actions workflow]({
     download_url = None
     size = None
     for asset in assets:
-        if asset["name"] == f"iContainer.ipa":
+        if asset["name"] == f"LiveContainer.ipa":
             download_url = asset["browser_download_url"]
             size = asset["size"]
             break
@@ -238,7 +238,7 @@ def update_json_file_release_ss_lc(repo_url, json_file, latest_release, is_night
 
     app = data["apps"][0]
 
-    with open("iContainer/Info.plist", 'rb') as infile:
+    with open("LiveContainer/Info.plist", 'rb') as infile:
         info_plist = plistlib.load(infile)
     full_version = info_plist["CFBundleVersion"]
 
@@ -258,7 +258,7 @@ Nightly build from [{commit_sha}](https://github.com/LiveContainer/LiveContainer
     download_url = None
     size = None
     for asset in assets:
-        if asset["name"] == f"iContainer+SideStore.ipa":
+        if asset["name"] == f"LiveContainer+SideStore.ipa":
             download_url = asset["browser_download_url"]
             size = asset["size"]
             break
@@ -303,13 +303,13 @@ Nightly build from [{commit_sha}](https://github.com/LiveContainer/LiveContainer
         date_string = date_obj.strftime("%d/%m/%y")
         news_entry = {
             "appID": "com.kdt.livecontainer",
-            "caption": f"Update of iContainer just got released!",
+            "caption": f"Update of LiveContainer just got released!",
             "date": latest_release["published_at"],
             "identifier": news_identifier,
             "imageURL": "https://raw.githubusercontent.com/LiveContainer/LiveContainer/main/screenshots/release.png",
             "notify": True,
             "tintColor": "#0784FC",
-            "title": f"{full_version} - iContainer  {date_string}",
+            "title": f"{full_version} - LiveContainer  {date_string}",
             "url": f"https://github.com/LiveContainer/LiveContainer/releases/tag/{tag}"
         }
 

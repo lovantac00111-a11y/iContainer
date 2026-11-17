@@ -1,6 +1,6 @@
 //
 //  PiPManager.h
-//  iContainer
+//  LiveContainer
 //
 //  Created by s s on 2025/6/3.
 //

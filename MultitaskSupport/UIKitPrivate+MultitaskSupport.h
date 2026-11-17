@@ -1,6 +1,6 @@
 //
 //  UIKitPrivate+MultitaskSupport.h
-//  iContainer
+//  LiveContainer
 //
 //  Created by Duy Tran on 6/5/25.
 //
