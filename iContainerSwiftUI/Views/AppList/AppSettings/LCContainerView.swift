@@ -70,9 +70,9 @@ struct LCContainerView : View {
                     }
                     if let linkedName = container.linkedSourceName {
                         HStack {
-                            Text("lc.container.linkedFrom".loc)
+                            Text(container.isClone ? "lc.container.clonedFrom".loc : "lc.container.linkedFrom".loc)
                             Spacer()
-                            Text("🔗 \(linkedName)")
+                            Text(container.isClone ? "📄 \(linkedName)" : "🔗 \(linkedName)")
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -302,6 +302,9 @@ struct LCContainerView : View {
         }
         do {
             let fm = FileManager.default
+            if container.isLinked {
+                unlinkSymlinksRecursively(at: container.containerURL)
+            }
             try fm.removeItem(at: container.containerURL)
         } catch {
             errorInfo = error.localizedDescription
@@ -311,6 +314,24 @@ struct LCContainerView : View {
         
         dismiss()
         delegate.unbindContainer(container: container)
+    }
+    
+    private func unlinkSymlinksRecursively(at dirUrl: URL) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: dirUrl, includingPropertiesForKeys: nil) else { return }
+        for file in files {
+            var statBuf = stat()
+            if lstat(file.path, &statBuf) == 0 {
+                if (statBuf.st_mode & S_IFMT) == S_IFLNK {
+                    unlink(file.path)
+                } else {
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: file.path, isDirectory: &isDir), isDir.boolValue {
+                        unlinkSymlinksRecursively(at: file)
+                    }
+                }
+            }
+        }
     }
     
     func unbindContainer() {
@@ -378,7 +399,12 @@ struct LCContainerView : View {
                         continue
                     }
                 }
-                try fm.removeItem(at: file)
+                var statBuf = stat()
+                if lstat(file.path, &statBuf) == 0 && (statBuf.st_mode & S_IFMT) == S_IFLNK {
+                    unlink(file.path)
+                } else {
+                    try? fm.removeItem(at: file)
+                }
             }
         } catch {
             errorInfo = error.localizedDescription

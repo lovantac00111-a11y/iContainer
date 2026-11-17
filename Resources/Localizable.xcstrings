@@ -33350,6 +33350,286 @@
           }
         }
       }
+    },
+    "lc.container.mode": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mode"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chế độ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模式"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "模式"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モード"
+          }
+        }
+      }
+    },
+    "lc.container.modeHeader": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select Sharing Method"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phương thức Dùng chung"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择共享方式"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選擇共享方式"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共有方法を選択"
+          }
+        }
+      }
+    },
+    "lc.container.modeClone": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "APFS Clone (Recommended)"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nhân bản APFS (Khuyên dùng)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "APFS 克隆 (推荐)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "APFS 複製 (推薦)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "APFSクローン (推奨)"
+          }
+        }
+      }
+    },
+    "lc.container.modeSymlink": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Symlink"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Liên kết Symlink"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "软链接 (Symlink)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "符號連結 (Symlink)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "シンボリックリンク"
+          }
+        }
+      }
+    },
+    "lc.container.modeCloneDesc": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instant clone via Apple APFS (takes 0 MB extra storage). 100% compatible with all games, never requires redownloading data, completely isolated from source."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nhân bản siêu tốc qua Apple APFS (chiếm 0 MB dung lượng thêm). Tương thích 100% với mọi game, không bao giờ bị bắt tải lại dữ liệu, an toàn tuyệt đối không ảnh hưởng container gốc."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "利用 Apple APFS 写时复制瞬间克隆（占用 0 MB 额外空间）。完美兼容所有游戏，绝不重新下载数据，与原容器完全独立互不影响。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "利用 Apple APFS 寫入時複製瞬間複製（佔用 0 MB 額外空間）。完美相容所有遊戲，絕不重新下載資料，與原容器完全獨立互不影響。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple APFSによる高速クローン（追加容量0 MB）。すべてのゲームと完全互換、データの再ダウンロードは一切不要、元コンテナから完全に隔離されます。"
+          }
+        }
+      }
+    },
+    "lc.container.modeSymlinkDesc": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uses Symbolic Links pointing to source data. Saves storage but some games may not recognize linked assets."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dùng Symbolic Link trỏ trực tiếp đến dữ liệu gốc. Tiết kiệm dung lượng nhưng một số game có thể không nhận diện được."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用软链接直接指向原容器数据。节省空间但部分游戏可能无法识别。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用符號連結直接指向原容器資料。節省空間但部分遊戲可能無法識別。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元コンテナを指すシンボリックリンクを使用します。容量を節約しますが、一部のゲームで認識されない場合があります。"
+          }
+        }
+      }
+    },
+    "lc.container.cloneStorageDesc": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shares storage blocks using Apple APFS Copy-on-Write with 0 MB extra space."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sử dụng công nghệ APFS Copy-on-Write để dùng chung khối nhớ flash mà không tốn thêm dung lượng (0 MB)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 APFS 写时复制技术共享数据块，占用 0 MB 额外空间。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 APFS 寫入時複製技術共享資料區塊，佔用 0 MB 額外空間。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple APFS Copy-on-Writeを使用してストレージを共有し、追加容量0 MBです。"
+          }
+        }
+      }
+    },
+    "lc.container.clonedFrom": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cloned from"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nhân bản từ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "克隆自"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複製自"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "クローン元"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

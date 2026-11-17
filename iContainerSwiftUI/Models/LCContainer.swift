@@ -29,6 +29,7 @@ class LCContainer : ObservableObject, Hashable {
     public var spoofedIdentifier: String?
     @Published var linkedSourceFolderName: String?
     @Published var linkedSourceName: String?
+    @Published var isClone: Bool = false
     
     public var isLinked: Bool {
         return linkedSourceFolderName != nil
@@ -73,7 +74,7 @@ class LCContainer : ObservableObject, Hashable {
         }
     }
     
-    init(folderName: String, name: String, isShared : Bool, isolateAppGroup: Bool = false, spoofIdentifierForVendor: Bool = false, bookmarkData: Data? = nil, resolvedContainerURL: URL? = nil, linkedSourceFolderName: String? = nil, linkedSourceName: String? = nil) {
+    init(folderName: String, name: String, isShared : Bool, isolateAppGroup: Bool = false, spoofIdentifierForVendor: Bool = false, bookmarkData: Data? = nil, resolvedContainerURL: URL? = nil, linkedSourceFolderName: String? = nil, linkedSourceName: String? = nil, isClone: Bool = false) {
         self.folderName = folderName
         self.name = name
         self.isShared = isShared
@@ -83,6 +84,7 @@ class LCContainer : ObservableObject, Hashable {
         self.resolvedContainerURL = resolvedContainerURL
         self.linkedSourceFolderName = linkedSourceFolderName
         self.linkedSourceName = linkedSourceName
+        self.isClone = isClone
     }
     
     convenience init(infoDict : [String : Any], isShared : Bool) {
@@ -96,7 +98,8 @@ class LCContainer : ObservableObject, Hashable {
                   bookmarkData: bookmarkData,
                   resolvedContainerURL: nil,
                   linkedSourceFolderName: infoDict["linkedSourceFolderName"] as? String,
-                  linkedSourceName: infoDict["linkedSourceName"] as? String
+                  linkedSourceName: infoDict["linkedSourceName"] as? String,
+                  isClone: infoDict["isClone"] as? Bool ?? false
         )
         
         if let bookmarkData {
@@ -131,6 +134,9 @@ class LCContainer : ObservableObject, Hashable {
                 if linkedSourceName == nil {
                     linkedSourceName = plistInfo["linkedSourceName"] as? String
                 }
+                if !isClone {
+                    isClone = plistInfo["isClone"] as? Bool ?? false
+                }
             }
         } catch {
             
@@ -151,6 +157,9 @@ class LCContainer : ObservableObject, Hashable {
         if let linkedSourceName {
             ans["linkedSourceName"] = linkedSourceName
         }
+        if isClone {
+            ans["isClone"] = true
+        }
         return ans
     }
     
@@ -170,6 +179,9 @@ class LCContainer : ObservableObject, Hashable {
         }
         if let linkedSourceName {
             newInfoDict["linkedSourceName"] = linkedSourceName
+        }
+        if isClone {
+            newInfoDict["isClone"] = true
         }
         infoDict = newInfoDict
         
@@ -201,6 +213,7 @@ class LCContainer : ObservableObject, Hashable {
         spoofedIdentifier = infoDict["spoofedIdentifierForVendor"] as? String
         linkedSourceFolderName = infoDict["linkedSourceFolderName"] as? String
         linkedSourceName = infoDict["linkedSourceName"] as? String
+        isClone = infoDict["isClone"] as? Bool ?? false
     }
     
     static func == (lhs: LCContainer, rhs: LCContainer) -> Bool {

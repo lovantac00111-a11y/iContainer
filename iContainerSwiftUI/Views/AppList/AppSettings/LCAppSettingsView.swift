@@ -122,6 +122,11 @@ struct LCAppSettingsView: View {
                                     Image(systemName: "link")
                                         .font(.caption)
                                         .foregroundColor(.secondary)
+                                } else if model.uiContainers[i].isClone {
+                                    Spacer()
+                                    Image(systemName: "doc.on.doc")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
                                 }
                             }
                         }
@@ -947,7 +952,7 @@ extension LCAppSettingsView : LCSelectContainerViewDelegate {
 }
 
 extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
-    func createLinkedContainer(source: LCContainer, displayName: String) async {
+    func createLinkedContainer(source: LCContainer, displayName: String, mode: Int) async {
         let newName = NSUUID().uuidString
         let fm = FileManager.default
         let dest: URL
@@ -957,12 +962,34 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
             dest = LCPath.dataPath.appendingPathComponent(newName)
         }
         
-        do {
-            try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-        } catch {
-            errorInfo = error.localizedDescription
-            errorShow = true
-            return
+        let isClone = (mode == 0)
+        if isClone {
+            // Mode 0: APFS Clone (0 MB Copy-on-Write, instant, 100% native game support)
+            do {
+                try fm.copyItem(at: source.containerURL, to: dest)
+            } catch {
+                errorInfo = error.localizedDescription
+                errorShow = true
+                return
+            }
+            
+            // Re-create clean tmp directory in destination
+            let destTmp = dest.appendingPathComponent("tmp")
+            try? fm.removeItem(at: destTmp)
+            try? fm.createDirectory(at: destTmp, withIntermediateDirectories: true)
+            
+            // Remove source's LCContainerInfo.plist so destination container writes its own
+            let destInfo = dest.appendingPathComponent("LCContainerInfo.plist")
+            try? fm.removeItem(at: destInfo)
+        } else {
+            // Mode 1: Symlink
+            do {
+                try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+            } catch {
+                errorInfo = error.localizedDescription
+                errorShow = true
+                return
+            }
         }
         
         sharedModel.appDataFolderNames.append(newName)
@@ -970,8 +997,9 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
             folderName: newName,
             name: displayName,
             isShared: model.uiIsShared,
-            linkedSourceFolderName: source.folderName,
-            linkedSourceName: source.name
+            linkedSourceFolderName: isClone ? nil : source.folderName,
+            linkedSourceName: source.name,
+            isClone: isClone
         )
         
         // Assign keychain group
@@ -989,7 +1017,7 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
         }
         
         model.uiContainers.append(newContainer)
-        // Automatically switch active container to the newly created linked container
+        // Automatically switch active container to the newly created container
         model.uiSelectedContainer = newContainer
         if model.uiDefaultDataFolder == nil {
             model.uiDefaultDataFolder = newName
@@ -998,8 +1026,10 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
         appInfo.containers = model.uiContainers
         newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: freeKeyChainGroup)
         
-        // Synchronize all symlinks and version metadata from source
-        model.syncLinkedContainer(newContainer)
+        if !isClone {
+            // Synchronize all symlinks and version metadata from source for symlink mode
+            model.syncLinkedContainer(newContainer)
+        }
         model.objectWillChange.send()
     }
 }

@@ -8,7 +8,7 @@
 import SwiftUI
 
 protocol LCCreateLinkedContainerDelegate {
-    func createLinkedContainer(source: LCContainer, displayName: String) async
+    func createLinkedContainer(source: LCContainer, displayName: String, mode: Int) async
 }
 
 struct LCCreateLinkedContainerView: View {
@@ -18,10 +18,27 @@ struct LCCreateLinkedContainerView: View {
     
     @State private var selectedSourceIndex: Int = 0
     @State private var newContainerName: String = ""
+    @State private var creationMode: Int = 0 // 0: APFS Clone (0 MB, 100% native game support), 1: Symlink
     
     var body: some View {
         NavigationView {
             Form {
+                Section {
+                    Picker("lc.container.mode".loc, selection: $creationMode) {
+                        Text("lc.container.modeClone".loc).tag(0)
+                        Text("lc.container.modeSymlink".loc).tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                } header: {
+                    Text("lc.container.modeHeader".loc)
+                } footer: {
+                    if creationMode == 0 {
+                        Text("lc.container.modeCloneDesc".loc)
+                    } else {
+                        Text("lc.container.modeSymlinkDesc".loc)
+                    }
+                }
+                
                 Section {
                     if containers.isEmpty {
                         Text("lc.container.selectUnused.noUnused".loc)
@@ -35,8 +52,6 @@ struct LCCreateLinkedContainerView: View {
                     }
                 } header: {
                     Text("lc.container.sourceContainerHeader".loc)
-                } footer: {
-                    Text("lc.container.sourceContainerFooter".loc)
                 }
                 
                 Section {
@@ -48,19 +63,11 @@ struct LCCreateLinkedContainerView: View {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
                         Label {
-                            Text("lc.container.shareDocsDesc".loc)
+                            Text(creationMode == 0 ? "lc.container.cloneStorageDesc".loc : "lc.container.shareDocsDesc".loc)
                                 .font(.subheadline)
                         } icon: {
-                            Image(systemName: "folder.badge.gearshape")
+                            Image(systemName: creationMode == 0 ? "doc.on.doc.fill" : "folder.badge.gearshape")
                                 .foregroundColor(.blue)
-                        }
-                        
-                        Label {
-                            Text("lc.container.shareAppSupportDesc".loc)
-                                .font(.subheadline)
-                        } icon: {
-                            Image(systemName: "link")
-                                .foregroundColor(.green)
                         }
                         
                         Label {
@@ -68,14 +75,12 @@ struct LCCreateLinkedContainerView: View {
                                 .font(.subheadline)
                         } icon: {
                             Image(systemName: "person.badge.shield.checkmark")
-                                .foregroundColor(.orange)
+                                .foregroundColor(.green)
                         }
                     }
                     .padding(.vertical, 4)
                 } header: {
                     Text("lc.container.sharedStorageDetails".loc)
-                } footer: {
-                    Text("lc.container.linkedContainerDesc".loc)
                 }
             }
             .navigationTitle(Text("lc.appSettings.newLinkedDataFolder".loc))
@@ -93,7 +98,7 @@ struct LCCreateLinkedContainerView: View {
                         let source = containers[selectedSourceIndex]
                         isPresent = false
                         Task {
-                            await delegate.createLinkedContainer(source: source, displayName: trimmed)
+                            await delegate.createLinkedContainer(source: source, displayName: trimmed, mode: creationMode)
                         }
                     }
                     .disabled(newContainerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || containers.isEmpty)
