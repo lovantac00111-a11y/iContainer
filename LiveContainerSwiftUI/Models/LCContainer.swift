@@ -289,95 +289,99 @@ class LCContainer : ObservableObject, Hashable {
         let markerPath = "Documents/local/LastGameVersion.bin"
         let sourceMarker = source.appendingPathComponent(markerPath).resolvingSymlinksInPath()
         let destinationMarker = destination.appendingPathComponent(markerPath)
-        if !fm.fileExists(atPath: destinationMarker.path), fm.fileExists(atPath: sourceMarker.path) {
-            try fm.createDirectory(at: destinationMarker.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try fm.copyItem(at: sourceMarker, to: destinationMarker)
+        if fm.fileExists(atPath: sourceMarker.path) {
+            try? fm.createDirectory(at: destinationMarker.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.removeItem(at: destinationMarker)
+            try? fm.copyItem(at: sourceMarker, to: destinationMarker)
         }
 
         let preferences = source.appendingPathComponent("Library/Preferences")
         guard fm.fileExists(atPath: preferences.path) else { return }
-        for file in try fm.contentsOfDirectory(at: preferences, includingPropertiesForKeys: nil)
+        for file in (try? fm.contentsOfDirectory(at: preferences, includingPropertiesForKeys: nil)) ?? []
             where file.pathExtension == "plist" {
-            guard let values = NSDictionary(contentsOf: file) as? [String: Any],
-                  let unityVersion = values["currUnityVersion"] as? String,
-                  !unityVersion.isEmpty else { continue }
+            guard let values = NSDictionary(contentsOf: file) as? [String: Any] else { continue }
             let target = destination.appendingPathComponent("Library/Preferences").appendingPathComponent(file.lastPathComponent)
             var targetValues: [String: Any] = [:]
-            if fm.fileExists(atPath: target.path) {
-                // Preserve existing preferences, including the destination's own login.
-                let data = try Data(contentsOf: target)
-                guard let existing = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-                    throw NSError(domain: "LCContainer", code: 2, userInfo: [
-                        NSLocalizedDescriptionKey: "Không đọc được Preferences của container đích."
-                    ])
-                }
+            if fm.fileExists(atPath: target.path),
+               let data = try? Data(contentsOf: target),
+               let existing = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] {
                 targetValues = existing
             }
-            guard targetValues["currUnityVersion"] == nil else { continue }
-            targetValues["currUnityVersion"] = unityVersion
-            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try PropertyListSerialization.data(fromPropertyList: targetValues, format: .binary, options: 0)
-            try data.write(to: target, options: .atomic)
+            
+            // Copy non-account engine & version keys so game knows data is updated
+            for (key, val) in values {
+                let lowerKey = key.lowercased()
+                let isAccountKey = lowerKey.contains("token") || lowerKey.contains("account") ||
+                                   lowerKey.contains("login") || lowerKey.contains("session") ||
+                                   lowerKey.contains("password") || lowerKey.contains("auth") ||
+                                   lowerKey.contains("deviceid") || lowerKey.contains("guestid")
+                if !isAccountKey {
+                    targetValues[key] = val
+                }
+            }
+            try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let data = try? PropertyListSerialization.data(fromPropertyList: targetValues, format: .binary, options: 0) {
+                try? data.write(to: target, options: .atomic)
+            }
+        }
+    }
+
+    static func cleanAccountPreferences(in preferencesURL: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: preferencesURL.path),
+              let files = try? fm.contentsOfDirectory(at: preferencesURL, includingPropertiesForKeys: nil) else { return }
+        for file in files where file.pathExtension == "plist" {
+            guard let dict = NSDictionary(contentsOf: file) as? [String: Any] else { continue }
+            var cleanedDict = dict
+            var modified = false
+            for (key, _) in dict {
+                let lowerKey = key.lowercased()
+                let isAccountKey = lowerKey.contains("token") || lowerKey.contains("account") ||
+                                   lowerKey.contains("login") || lowerKey.contains("session") ||
+                                   lowerKey.contains("password") || lowerKey.contains("auth") ||
+                                   lowerKey.contains("deviceid") || lowerKey.contains("guestid")
+                if isAccountKey {
+                    cleanedDict.removeValue(forKey: key)
+                    modified = true
+                }
+            }
+            if modified, let data = try? PropertyListSerialization.data(fromPropertyList: cleanedDict, format: .binary, options: 0) {
+                try? data.write(to: file, options: .atomic)
+            }
         }
     }
 
     static func createAntLegionResources(from source: URL, at destination: URL, clone: Bool) throws {
         let fm = FileManager.default
-        // Android's working implementation shares only recognized resource files.
-        // iOS uses the iOS/iPhone sound-bank platform directory.
-        let resourcePatterns = [
-            #"^Documents/ABAsset/(?:[0-9a-f]{32}\.assetbundles|ABAsset|Version\.txt|PackageVersion\.txt|VersionTime\.txt)$"#,
-            #"^Documents/CustomDatas/OpenPlot\.mp4$"#,
-            #"^Documents/CustomDatas/Audio/GeneratedSoundBanks/(?:iOS|iPhone)/(?:[A-Za-z0-9_.-]+\.(?:bnk|wem|json)|Media/[0-9]+\.wem|(?:PlatformInfo|PluginInfo|SoundbanksInfo)\.xml)$"#
+        let resourceFolders = [
+            "Documents/ABAsset",
+            "Documents/CustomDatas",
+            "Documents/AB",
+            "Documents/CSDll",
+            "Documents/DynamicDown",
+            "Library/UnityCache"
         ]
-        var resourceFiles: [(source: URL, path: String)] = []
-        for rootPath in ["Documents/ABAsset", "Documents/CustomDatas"] {
-            let root = source.appendingPathComponent(rootPath).resolvingSymlinksInPath()
-            guard fm.fileExists(atPath: root.path) else { continue }
-            var enumerationError: Error?
-            guard let enumerator = fm.enumerator(
-                at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-                errorHandler: { _, error in enumerationError = error; return false }
-            ) else {
-                throw NSError(domain: "LCContainer", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "Không đọc được thư mục tài nguyên."
-                ])
-            }
-            for case let file as URL in enumerator {
-                let relative = rootPath + "/" + String(file.path.dropFirst(root.path.count + 1))
-                guard resourcePatterns.contains(where: {
-                    relative.range(of: $0, options: .regularExpression) != nil
-                }) else { continue }
-                let resolvedFile = file.resolvingSymlinksInPath()
-                let resolvedValues = try resolvedFile.resourceValues(forKeys: [.isRegularFileKey])
-                guard resolvedValues.isRegularFile == true else { continue }
-                resourceFiles.append((resolvedFile, relative))
-            }
-            if let enumerationError { throw enumerationError }
-        }
-        guard resourceFiles.contains(where: { $0.path.hasSuffix(".assetbundles") }) else {
-            throw NSError(domain: "LCContainer", code: 3, userInfo: [
-                NSLocalizedDescriptionKey: "Không tìm thấy AssetBundle phù hợp trong container nguồn. Hãy sao chép báo cáo tài nguyên Ant Legion ở cài đặt container để kiểm tra."
-            ])
-        }
+        
         try fm.createDirectory(at: destination, withIntermediateDirectories: false)
         do {
             for folder in ["Documents/local", "Library/Preferences", "tmp"] {
                 try fm.createDirectory(at: destination.appendingPathComponent(folder), withIntermediateDirectories: true)
             }
-            for resource in resourceFiles {
-                let sourceItem = resource.source
-                let targetItem = destination.appendingPathComponent(resource.path)
-                try fm.createDirectory(at: targetItem.deletingLastPathComponent(), withIntermediateDirectories: true)
+            
+            for folderPath in resourceFolders {
+                let sourceFolder = source.appendingPathComponent(folderPath).resolvingSymlinksInPath()
+                guard fm.fileExists(atPath: sourceFolder.path) else { continue }
+                let destFolder = destination.appendingPathComponent(folderPath)
+                try fm.createDirectory(at: destFolder.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if clone {
-                    try fm.copyItem(at: sourceItem, to: targetItem)
+                    try? fm.copyItem(at: sourceFolder, to: destFolder)
                 } else {
-                    try fm.createSymbolicLink(at: targetItem, withDestinationURL: sourceItem)
+                    try? fm.createSymbolicLink(at: destFolder, withDestinationURL: sourceFolder)
                 }
             }
+            
             try prepareAntLegionResourceMetadata(from: source, at: destination)
         } catch {
-            // This UUID directory was created above; removing it unlinks resource links.
             try? fm.removeItem(at: destination)
             throw error
         }

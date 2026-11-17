@@ -292,9 +292,9 @@ class LCAppModel: ObservableObject, Hashable {
         }
         
         if let currentContainer = uiSelectedContainer,
-           currentContainer.antLegionResourcesOnly,
-           let source = uiContainers.first(where: { $0.folderName == currentContainer.linkedSourceFolderName }) {
-            try LCContainer.prepareAntLegionResourceMetadata(from: source.containerURL, at: currentContainer.containerURL)
+           let sourceFolderName = currentContainer.linkedSourceFolderName,
+           let source = uiContainers.first(where: { $0.folderName == sourceFolderName }) {
+            try? LCContainer.prepareAntLegionResourceMetadata(from: source.containerURL, at: currentContainer.containerURL)
         }
 
         // find a free lc to run non-multitasking shared app. If none, ask user if they want to terminate all multitasking apps
@@ -626,8 +626,21 @@ class LCAppModel: ObservableObject, Hashable {
             try? fm.createSymbolicLink(at: linkUrl, withDestinationURL: targetUrl)
         }
         
-        // 1. Link Documents
-        ensureSymlink(at: dest.appendingPathComponent("Documents"), pointingTo: sourceDocs)
+        // 1. Link Documents subfolders instead of the whole Documents folder
+        let destDocs = dest.appendingPathComponent("Documents")
+        if !fm.fileExists(atPath: destDocs.path) {
+            try? fm.createDirectory(at: destDocs, withIntermediateDirectories: true)
+        }
+        
+        let privateDocFolders: Set<String> = ["local", "user", "users", "save", "saves", "account", "accounts", "profile", "profiles"]
+        if let docsContents = try? fm.contentsOfDirectory(at: sourceDocs, includingPropertiesForKeys: nil) {
+            for item in docsContents {
+                let name = item.lastPathComponent
+                if !privateDocFolders.contains(name.lowercased()) {
+                    ensureSymlink(at: destDocs.appendingPathComponent(name), pointingTo: item)
+                }
+            }
+        }
         
         // 2. Link Library/Application Support & Library/Caches
         ensureSymlink(at: destLibrary.appendingPathComponent("Application Support"), pointingTo: sourceAppSupport)
@@ -658,8 +671,8 @@ class LCAppModel: ObservableObject, Hashable {
             }
         }
         
-        // Preferences can contain authentication tokens. Start with the destination's
-        // own preferences instead of copying the source account's settings.
+        // 5. Sync version metadata so destination recognizes downloaded assets
+        try? LCContainer.prepareAntLegionResourceMetadata(from: sourceURL, at: dest)
     }
     
     static func copy(fromApp: LCAppModel, toAppInfo: LCAppInfo) {

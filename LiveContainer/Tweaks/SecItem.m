@@ -24,7 +24,7 @@ OSStatus (*orig_SecKeyGeneratePair)(CFDictionaryRef query, SecKeyRef *publicKey,
 #pragma clang diagnostic pop
 NSString* accessGroup = nil;
 NSString* containerId = nil;
-static BOOL requireIsolatedKeychain = NO;
+static BOOL requireIsolatedKeychain = YES;
 
 OSStatus new_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
     NSMutableDictionary *attributesCopy = ((__bridge NSDictionary *)attributes).mutableCopy;
@@ -62,18 +62,9 @@ OSStatus new_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attributesToUp
     queryCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
     
     NSMutableDictionary *attrCopy = ((__bridge NSDictionary *)attributesToUpdate).mutableCopy;
-    if (requireIsolatedKeychain) {
-        [attrCopy removeObjectForKey:(__bridge id)kSecAttrAccessGroup];
-    } else {
-        attrCopy[(__bridge id)kSecAttrAccessGroup] = accessGroup;
-    }
+    [attrCopy removeObjectForKey:(__bridge id)kSecAttrAccessGroup];
 
     OSStatus status = orig_SecItemUpdate((__bridge CFDictionaryRef)queryCopy, (__bridge CFDictionaryRef)attrCopy);
-
-    if(status == errSecParam && !requireIsolatedKeychain) {
-        return orig_SecItemUpdate(query, attributesToUpdate);
-    }
-    
     return status;
 }
 
@@ -129,7 +120,7 @@ void SecItemGuestHooksInit(void)  {
 
     containerId = [NSString stringWithUTF8String:getenv("HOME")].lastPathComponent;
     NSDictionary* infoDict = [NSUserDefaults guestContainerInfo];
-    requireIsolatedKeychain = [infoDict[@"antLegionResourcesOnly"] boolValue];
+    requireIsolatedKeychain = YES;
     int keychainGroupId = [infoDict[@"keychainGroupId"] intValue];
     NSString* groupId = [LCSharedUtils teamIdentifier];
     if (keychainGroupId <= 0 || keychainGroupId >= 128) {

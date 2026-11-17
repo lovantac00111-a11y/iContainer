@@ -1014,6 +1014,14 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
             // Remove source's LCContainerInfo.plist so destination container writes its own
             let destInfo = dest.appendingPathComponent("LCContainerInfo.plist")
             try? fm.removeItem(at: destInfo)
+
+            // Clear session & account storage so destination gets a fresh login session
+            for sub in ["Library/WebKit", "Library/Cookies", "Library/HTTPStorages", "Library/Caches/WebKit", "LCAppGroup"] {
+                try? fm.removeItem(at: dest.appendingPathComponent(sub))
+            }
+            
+            // Clean account-specific tokens from Preferences while keeping game version & config
+            LCContainer.cleanAccountPreferences(in: dest.appendingPathComponent("Library/Preferences"))
         } else {
             // Mode 1: Symlink
             do {
