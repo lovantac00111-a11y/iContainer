@@ -560,7 +560,7 @@
 		};
 		17413FB42D9C0BAE00F3F928 /* iContainerSwiftUI */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 17413FBE2D9C0BAE00F3F928 /* Build configuration list for PBXNativeTarget "LiveContainerSwiftUI" */;
+			buildConfigurationList = 17413FBE2D9C0BAE00F3F928 /* Build configuration list for PBXNativeTarget "iContainerSwiftUI" */;
 			buildPhases = (
 				17413FB02D9C0BAE00F3F928 /* Headers */,
 				17413FB12D9C0BAE00F3F928 /* Sources */,
@@ -669,7 +669,7 @@
 		};
 		17DCE99C2C7067EC00731D42 /* iContainer */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 17DCE9DA2C7067ED00731D42 /* Build configuration list for PBXNativeTarget "LiveContainer" */;
+			buildConfigurationList = 17DCE9DA2C7067ED00731D42 /* Build configuration list for PBXNativeTarget "iContainer" */;
 			buildPhases = (
 				17DCE9992C7067EC00731D42 /* Sources */,
 				17554B6A2DA165D8004C6D90 /* Frameworks */,
@@ -692,7 +692,7 @@
 				17E23DE82F443A9300C55733 /* PBXTargetDependency */,
 			);
 			name = iContainer;
-			productName = jump;
+			productName = iContainer;
 			productReference = 17DCE99D2C7067EC00731D42 /* iContainer.app */;
 			productType = "com.apple.product-type.application";
 		};
@@ -743,7 +743,7 @@
 		};
 		E1292BD52DCA3B660065E12D /* iContainerShared */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = E1292BF12DCA3B670065E12D /* Build configuration list for PBXNativeTarget "LiveContainerShared" */;
+			buildConfigurationList = E1292BF12DCA3B670065E12D /* Build configuration list for PBXNativeTarget "iContainerShared" */;
 			buildPhases = (
 				E1292BD12DCA3B660065E12D /* Headers */,
 				E1292BD22DCA3B660065E12D /* Sources */,
@@ -809,7 +809,7 @@
 					};
 				};
 			};
-			buildConfigurationList = 17DCE9982C7067EC00731D42 /* Build configuration list for PBXProject "LiveContainer" */;
+			buildConfigurationList = 17DCE9982C7067EC00731D42 /* Build configuration list for PBXProject "iContainer" */;
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
@@ -1621,7 +1621,7 @@
 				NEW_SETTING = "";
 				OTHER_LDFLAGS = "";
 				PRODUCT_BUNDLE_IDENTIFIER = "$(PRODUCT_BUNDLE_IDENTIFIER)";
-				PRODUCT_NAME = LiveContainer;
+				PRODUCT_NAME = iContainer;
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_VERSION = 5.0;
@@ -1668,7 +1668,7 @@
 					_iContainerMainC,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(PRODUCT_BUNDLE_IDENTIFIER)";
-				PRODUCT_NAME = LiveContainer;
+				PRODUCT_NAME = iContainer;
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_VERSION = 5.0;
@@ -1979,7 +1979,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		17413FBE2D9C0BAE00F3F928 /* Build configuration list for PBXNativeTarget "LiveContainerSwiftUI" */ = {
+		17413FBE2D9C0BAE00F3F928 /* Build configuration list for PBXNativeTarget "iContainerSwiftUI" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				17413FBF2D9C0BAE00F3F928 /* Debug */,
@@ -2024,7 +2024,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		17DCE9982C7067EC00731D42 /* Build configuration list for PBXProject "LiveContainer" */ = {
+		17DCE9982C7067EC00731D42 /* Build configuration list for PBXProject "iContainer" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				17DCE9D42C7067ED00731D42 /* Debug */,
@@ -2033,7 +2033,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		17DCE9DA2C7067ED00731D42 /* Build configuration list for PBXNativeTarget "LiveContainer" */ = {
+		17DCE9DA2C7067ED00731D42 /* Build configuration list for PBXNativeTarget "iContainer" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				17DCE9DB2C7067ED00731D42 /* Debug */,
@@ -2060,7 +2060,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		E1292BF12DCA3B670065E12D /* Build configuration list for PBXNativeTarget "LiveContainerShared" */ = {
+		E1292BF12DCA3B670065E12D /* Build configuration list for PBXNativeTarget "iContainerShared" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				E1292BED2DCA3B670065E12D /* Debug */,
