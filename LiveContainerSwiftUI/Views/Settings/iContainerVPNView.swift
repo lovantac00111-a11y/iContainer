@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import NetworkExtension
 import SwiftUI
@@ -32,12 +33,12 @@ final class LCLocalVPNController: ObservableObject {
     }
 
     func updateStatus() {
-        guard let manager = manager else {
+        guard let currentManager = manager else {
             connected = false
             statusText = "Chưa tạo cấu hình VPN"
             return
         }
-        switch manager.connection.status {
+        switch currentManager.connection.status {
         case .connected:
             connected = true
             statusText = "VPN đã kết nối"
@@ -68,7 +69,7 @@ final class LCLocalVPNController: ObservableObject {
                 let proto = NETunnelProviderProtocol()
                 proto.providerBundleIdentifier = providerID
                 proto.serverAddress = "LiveContainer Local VPN"
-                proto.providerConfiguration = ["interfaceIP": "10.7.0.0", "peerIP": "10.7.0.1"]
+                proto.providerConfiguration = ["interfaceIP": "10.7.0.0" as NSString, "peerIP": "10.7.0.1" as NSString] as [String: Any]
                 created.protocolConfiguration = proto
                 created.localizedDescription = "LiveContainer Local VPN"
                 created.isEnabled = true
@@ -77,8 +78,8 @@ final class LCLocalVPNController: ObservableObject {
                 try await created.loadFromPreferences()
                 manager = created
             }
-            guard let manager = manager else { return }
-            try manager.connection.startVPNTunnel()
+            guard let currentManager = manager else { return }
+            try currentManager.connection.startVPNTunnel(options: nil)
             updateStatus()
         } catch {
             lastError = "VPN không thể khởi động: " + error.localizedDescription
@@ -129,7 +130,7 @@ struct LCLocalVPNView: View {
         }
         .navigationTitle("LiveContainer Local VPN")
         .task { await vpn.reload() }
-        .onReceive(NotificationCenter.default.publisher(for: .NEVPNStatusDidChange)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NEVPNStatusDidChange)) { _ in
             vpn.updateStatus()
         }
     }
