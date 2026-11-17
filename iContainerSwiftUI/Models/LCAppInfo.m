@@ -548,6 +548,18 @@
     
 }
 
+- (bool)enableAutoClicker {
+    if(_info[@"enableAutoClicker"] != nil) {
+        return [_info[@"enableAutoClicker"] boolValue];
+    } else {
+        return NO;
+    }
+}
+- (void)setEnableAutoClicker:(bool)enableAutoClicker {
+    _info[@"enableAutoClicker"] = [NSNumber numberWithBool:enableAutoClicker];
+    [self save];
+}
+
 - (bool)doSymlinkInbox {
     if(_info[@"doSymlinkInbox"] != nil) {
         return [_info[@"doSymlinkInbox"] boolValue];

@@ -341,6 +341,21 @@ struct LCAppSettingsView: View {
                 Text("lc.appSettings.useLCBundleIdDesc".loc)
             }
             
+            Section {
+                Toggle(isOn: $model.uiEnableAutoClicker) {
+                    HStack {
+                        Text("lc.appSettings.autoClicker".loc)
+                        Spacer()
+                        Image(systemName: "hand.tap")
+                            .foregroundColor(.accentColor)
+                    }
+                }
+            } header: {
+                Text("lc.appSettings.utilities".loc)
+            } footer: {
+                Text("lc.appSettings.autoClickerDesc".loc)
+            }
+            
             if SharedModel.isPhone {
                 Section {
                     Picker(selection: $model.uiOrientationLock) {

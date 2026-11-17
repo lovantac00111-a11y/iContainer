@@ -33175,6 +33175,111 @@
           }
         }
       }
+    },
+    "lc.appSettings.utilities": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Utilities"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tiện ích mở rộng"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "扩展工具"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "擴充工具"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ユーティリティ"
+          }
+        }
+      }
+    },
+    "lc.appSettings.autoClicker": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto Clicker"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tự động Click (Auto Clicker)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动连点器 (Auto Clicker)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動連點器 (Auto Clicker)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動クリッカー (Auto Clicker)"
+          }
+        }
+      }
+    },
+    "lc.appSettings.autoClickerDesc": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Injects a floating auto clicker overlay with multi-target points, custom intervals, and cycle loops directly into this app."
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tự động hiển thị thanh công cụ nổi với hỗ trợ đa điểm ngắm, tùy chỉnh tốc độ mili-giây và vòng lặp chu kỳ khi mở ứng dụng này."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在启动此应用时自动显示悬浮连点器，支持多点触控、自定义间隔和循环控制。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在此應用程式啟動時自動顯示懸浮連點器，支援多點點擊、自訂間隔與循環控制。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このアプリの起動時に、複数ターゲット、間隔調整、サイクルループ対応のフローティング自動クリッカーを表示します。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
