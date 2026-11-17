@@ -956,13 +956,17 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
             // 1. Create root destination folder
             try fm.createDirectory(at: dest, withIntermediateDirectories: true)
             
-            // 2. Ensure source subdirectories exist
+            // 2. Ensure essential source subdirectories exist
             let sourceDocs = source.containerURL.appendingPathComponent("Documents")
-            let sourceAppSupport = source.containerURL.appendingPathComponent("Library/Application Support")
-            let sourceCaches = source.containerURL.appendingPathComponent("Library/Caches")
+            let sourceLibrary = source.containerURL.appendingPathComponent("Library")
+            let sourceAppSupport = sourceLibrary.appendingPathComponent("Application Support")
+            let sourceCaches = sourceLibrary.appendingPathComponent("Caches")
             
             if !fm.fileExists(atPath: sourceDocs.path) {
                 try? fm.createDirectory(at: sourceDocs, withIntermediateDirectories: true)
+            }
+            if !fm.fileExists(atPath: sourceLibrary.path) {
+                try? fm.createDirectory(at: sourceLibrary, withIntermediateDirectories: true)
             }
             if !fm.fileExists(atPath: sourceAppSupport.path) {
                 try? fm.createDirectory(at: sourceAppSupport, withIntermediateDirectories: true)
@@ -971,25 +975,48 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
                 try? fm.createDirectory(at: sourceCaches, withIntermediateDirectories: true)
             }
             
-            // 3. Create independent Library and Preferences
+            // 3. Create independent Library and Preferences (per-account session & settings)
             let destLibrary = dest.appendingPathComponent("Library")
             try fm.createDirectory(at: destLibrary, withIntermediateDirectories: true)
             
-            let destPreferences = dest.appendingPathComponent("Library/Preferences")
+            let destPreferences = destLibrary.appendingPathComponent("Preferences")
             try fm.createDirectory(at: destPreferences, withIntermediateDirectories: true)
             
             let destTmp = dest.appendingPathComponent("tmp")
             try? fm.createDirectory(at: destTmp, withIntermediateDirectories: true)
             
-            // 4. Create symlinks for Documents, Application Support, Caches
-            let isSibling = (source.containerURL.deletingLastPathComponent().standardized.path == dest.deletingLastPathComponent().standardized.path)
-            let docsTarget = isSibling ? "../\(source.folderName)/Documents" : sourceDocs.path
-            let appSupportTarget = isSibling ? "../../\(source.folderName)/Library/Application Support" : sourceAppSupport.path
-            let cachesTarget = isSibling ? "../../\(source.folderName)/Library/Caches" : sourceCaches.path
+            // 4. Create primary symlinks with absolute canonical paths (fully supported by all Game Engines & C libraries)
+            try fm.createSymbolicLink(atPath: dest.appendingPathComponent("Documents").path, withDestinationPath: sourceDocs.path)
+            try fm.createSymbolicLink(atPath: destLibrary.appendingPathComponent("Application Support").path, withDestinationPath: sourceAppSupport.path)
+            try fm.createSymbolicLink(atPath: destLibrary.appendingPathComponent("Caches").path, withDestinationPath: sourceCaches.path)
             
-            try fm.createSymbolicLink(atPath: dest.appendingPathComponent("Documents").path, withDestinationPath: docsTarget)
-            try fm.createSymbolicLink(atPath: dest.appendingPathComponent("Library/Application Support").path, withDestinationPath: appSupportTarget)
-            try fm.createSymbolicLink(atPath: dest.appendingPathComponent("Library/Caches").path, withDestinationPath: cachesTarget)
+            // 5. Link any other existing resource directories in source/Library (except Preferences)
+            if let libContents = try? fm.contentsOfDirectory(at: sourceLibrary, includingPropertiesForKeys: nil) {
+                for item in libContents {
+                    let itemName = item.lastPathComponent
+                    if itemName == "Preferences" || itemName == "Application Support" || itemName == "Caches" {
+                        continue
+                    }
+                    let destItemPath = destLibrary.appendingPathComponent(itemName).path
+                    if !fm.fileExists(atPath: destItemPath) {
+                        try? fm.createSymbolicLink(atPath: destItemPath, withDestinationPath: item.path)
+                    }
+                }
+            }
+            
+            // 6. Link any extra custom top-level folders in source (e.g. custom game assets)
+            if let rootContents = try? fm.contentsOfDirectory(at: source.containerURL, includingPropertiesForKeys: nil) {
+                for item in rootContents {
+                    let itemName = item.lastPathComponent
+                    if itemName == "Documents" || itemName == "Library" || itemName == "tmp" || itemName == "LCContainerInfo.plist" {
+                        continue
+                    }
+                    let destItemPath = dest.appendingPathComponent(itemName).path
+                    if !fm.fileExists(atPath: destItemPath) {
+                        try? fm.createSymbolicLink(atPath: destItemPath, withDestinationPath: item.path)
+                    }
+                }
+            }
             
         } catch {
             errorInfo = error.localizedDescription
@@ -1021,14 +1048,14 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
         }
         
         model.uiContainers.append(newContainer)
-        if model.uiSelectedContainer == nil {
-            model.uiSelectedContainer = newContainer
-        }
+        // Automatically switch active container to the newly created linked container
+        model.uiSelectedContainer = newContainer
         if model.uiDefaultDataFolder == nil {
             model.uiDefaultDataFolder = newName
             appInfo.dataUUID = newName
         }
         appInfo.containers = model.uiContainers
         newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: freeKeyChainGroup)
+        model.objectWillChange.send()
     }
 }
