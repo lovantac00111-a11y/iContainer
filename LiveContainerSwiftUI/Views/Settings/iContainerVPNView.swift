@@ -101,7 +101,7 @@ struct LCLocalVPNView: View {
 
     var body: some View {
         Form {
-            Section("LocalDevVPN tích hợp") {
+            Section {
                 HStack {
                     Text("Trạng thái")
                     Spacer()
@@ -121,11 +121,16 @@ struct LCLocalVPNView: View {
                     }
                 }
                 .disabled(vpn.busy)
+            } header: {
+                Text("LocalDevVPN tích hợp")
             } footer: {
                 Text("Yêu cầu Network Extension entitlement hợp lệ trên cả LiveContainer và Tunnel Provider. Lần đầu iOS sẽ hỏi quyền cấu hình VPN. Không tự tắt VPN của ứng dụng khác.")
             }
-            Section("SideStore") {
+
+            Section {
                 Text("Sau khi VPN kết nối, sử dụng chức năng Refresh tích hợp sẵn của SideStore. Kết nối VPN không tự đảm bảo Refresh thành công.")
+            } header: {
+                Text("SideStore")
             }
         }
         .navigationTitle("LiveContainer Local VPN")
