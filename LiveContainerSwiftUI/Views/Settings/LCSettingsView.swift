@@ -158,14 +158,17 @@ struct LCSettingsView: View {
                             hostPiP.start(window: hostSceneDelegate.window)
                         }
                     } label: {
-                        Label(hostPiP.isActive ? "Dừng PiP iContainer" : (hostPiP.isPreparing ? "Hủy mở PiP iContainer" : "PiP iContainer (thử nghiệm)"),
+                        Label(hostPiP.isActive ? "Dừng PiP hệ thống" : (hostPiP.isPreparing ? "Hủy chuẩn bị PiP" : "PiP iContainer (thử nghiệm)"),
                               systemImage: hostPiP.isActive ? "pip.exit" : "pip.enter")
+                    }
+                    if hostPiP.isPreparing || hostPiP.isActive {
+                        Text(hostPiP.statusText).font(.footnote)
                     }
                     if let error = hostPiP.lastError {
                         Text(error).font(.footnote).foregroundColor(.red)
                     }
                 } footer: {
-                    Text("Hiển thị ảnh giao diện iContainer và đồng hồ trong PiP. Ảnh được giữ nguyên khi xuống nền; đồng hồ giúp kiểm tra tiến trình còn chạy. Không nhận thao tác chạm và không bảo đảm game/Auto Click tiếp tục khi khóa màn hình.")
+                    Text("Khung nhỏ trong ứng dụng là xem trước, chưa phải PiP hệ thống. PiP hệ thống phải nổi trên màn hình Home. Nếu không tự mở, kiểm tra Cài đặt iPhone → Cài đặt chung → Hình trong hình → Tự động bắt đầu PiP. Ảnh giữ nguyên khi xuống nền; không bảo đảm game/Auto Click tiếp tục khi khóa màn hình.")
                 }
 
                 if UserDefaults.sideStoreExist() {

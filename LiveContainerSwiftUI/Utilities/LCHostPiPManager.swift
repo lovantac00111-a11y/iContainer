@@ -16,6 +16,7 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     @Published private(set) var isActive = false
     @Published private(set) var isPreparing = false
     @Published private(set) var lastError: String?
+    @Published private(set) var statusText = "Chưa mở PiP hệ thống"
 
     private weak var sourceWindow: UIWindow?
     private var sourcePreview: LCHostPiPVideoView?
@@ -83,9 +84,10 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         let pip = AVPictureInPictureController(contentSource: source)
         pip.delegate = self
         pip.requiresLinearPlayback = true
-        pip.canStartPictureInPictureAutomaticallyFromInline = false
+        pip.canStartPictureInPictureAutomaticallyFromInline = true
         controller = pip
         isPreparing = true
+        statusText = "Đang hiển thị xem trước trong app, chưa mở PiP hệ thống. Có thể thử về màn hình Home."
         renderFrame()
         guard controller != nil else { return }
         // Feed video before requesting PiP; a ready flag alone is not a frame.
@@ -99,7 +101,7 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         timeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 10_000_000_000)
             guard !Task.isCancelled, let self, self.controller === pip, self.isPreparing else { return }
-            self.lastError = "PiP video chưa bắt đầu sau 10 giây. possible=\(pip.isPictureInPicturePossible), requested=\(self.hasRequestedStart), layer=\(preview.videoLayer.status.rawValue)."
+            self.lastError = "PiP hệ thống chưa bắt đầu sau 10 giây; khung nhỏ vừa thấy chỉ là xem trước trong iContainer. possible=\(pip.isPictureInPicturePossible), requested=\(self.hasRequestedStart), layer=\(preview.videoLayer.status.rawValue)."
             self.clear()
         }
     }
@@ -211,6 +213,7 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         hasRequestedStart = false
         isPreparing = false
         isActive = false
+        statusText = "Chưa mở PiP hệ thống"
         // The audio session is shared with host media; do not deactivate it here.
     }
 
@@ -219,6 +222,7 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         timeoutTask?.cancel()
         isPreparing = false
         isActive = true
+        statusText = "AVKit xác nhận PiP hệ thống đã mở. Hãy về Home để kiểm tra cửa sổ nổi."
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ pip: AVPictureInPictureController) {
         guard controller === pip else { return }
