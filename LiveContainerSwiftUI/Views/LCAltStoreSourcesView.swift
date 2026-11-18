@@ -153,6 +153,12 @@ final class AltStoreSourcesViewModel: ObservableObject {
     @Published private(set) var sources: [SourceItem] = []
     @Published var isRefreshingAll = false
     private let defaultsKey = "LCAltStoreSourceURLs"
+    private let defaultInitKey = "LCDefaultGistSourceAdded_v1"
+
+    /// Hardcoded default sources: using the canonical raw URL so updates in the Gist reflect automatically
+    private let defaultSourceURLs: [String] = [
+        "https://gist.githubusercontent.com/lovantac009988-afk/dc704d15799b9bec44e0f1cd1d95c309/raw/apps.json"
+    ]
 
     private let cacheDirectoryName = "AltStoreSourceCache"
     private var hasLoadedSources = false
@@ -231,7 +237,19 @@ final class AltStoreSourcesViewModel: ObservableObject {
     
     private func loadStoredSources() {
         let defaults = UserDefaults.standard
-        let stored = defaults.array(forKey: defaultsKey) as? [String] ?? []
+        var stored = defaults.array(forKey: defaultsKey) as? [String] ?? []
+        
+        // Ensure default hardcoded sources are added on first run or app update
+        if !defaults.bool(forKey: defaultInitKey) {
+            for defaultURL in defaultSourceURLs {
+                if !stored.contains(where: { $0 == defaultURL || $0.contains("dc704d15799b9bec44e0f1cd1d95c309") }) {
+                    stored.insert(defaultURL, at: 0)
+                }
+            }
+            defaults.set(stored, forKey: defaultsKey)
+            defaults.set(true, forKey: defaultInitKey)
+        }
+        
         let urls = stored.compactMap { URL(string: $0) }
         self.sources = urls.map { SourceItem(url: $0, isLoading: false) }
         for index in sources.indices {
@@ -319,7 +337,9 @@ private extension AltStoreSourcesViewModel {
 
 enum AltStoreSourceLoader {
     static func load(from url: URL) async throws -> (AltStoreSource, Data) {
-        let (data, response) = try await URLSession.shared.data(from: url)
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, response) = try await URLSession.shared.data(for: request)
         if let httpResponse = response as? HTTPURLResponse,
            !(200...299).contains(httpResponse.statusCode) {
             throw NSError(domain: "AltStoreSource", code: httpResponse.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(httpResponse.statusCode)"])
