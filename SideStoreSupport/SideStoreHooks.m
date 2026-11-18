@@ -103,6 +103,39 @@ NSURL* SideStoreSource_hook_altStoreSourceURL(id self, SEL cmd) {
     });
     return sourceURL;
 }
+
+static BOOL (*SSInstalledAppOriginalHasUpdate)(id self, SEL cmd);
+
+static BOOL SSInstalledAppHasUpdate(id self, SEL cmd) {
+    BOOL original = SSInstalledAppOriginalHasUpdate ? SSInstalledAppOriginalHasUpdate(self, cmd) : NO;
+    if (original) return YES;
+
+    // SideStore's semantic-version comparison can ignore CFBundleVersion-only
+    // updates. Our CI deliberately retains the marketing version between builds.
+    // Restrict this fallback to the host; keep other apps' update rules intact.
+    @try {
+        if (![[self valueForKey:@"bundleIdentifier"] isEqualToString:@"com.kdt.livecontainer"]
+            || ![[self valueForKey:@"isActive"] boolValue]) return original;
+        id storeApp = [self valueForKey:@"storeApp"];
+        id latest = [storeApp valueForKey:@"latestVersion"];
+        if (!latest) return original;
+
+        NSBundle *host = [NSBundle hook_activeBundle];
+        NSString *installedVersion = [host objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        NSString *installedBuild = [host objectForInfoDictionaryKey:@"CFBundleVersion"];
+        NSString *latestVersion = [latest valueForKey:@"version"];
+        NSString *latestBuild = [latest valueForKey:@"buildVersion"];
+        if (![latestVersion isKindOfClass:NSString.class] || ![latestVersion isEqualToString:installedVersion]
+            || ![latestBuild isKindOfClass:NSString.class] || latestBuild.length == 0
+            || installedBuild.length == 0) return original;
+
+        return [latestBuild compare:installedBuild options:NSNumericSearch] == NSOrderedDescending;
+    } @catch (NSException *exception) {
+        // A different SideStore model version must not break My Apps or Browse.
+        return original;
+    }
+}
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wundeclared-selector"
 void (*SideStoreMyAppsViewController_orig_viewDidload)(UICollectionViewController* self, SEL cmd) = nil;
@@ -137,8 +170,9 @@ static void SSInstallVersionWindow(UIWindowScene *windowScene)
     }
     
     
-    NSString* LCVersion = [NSString stringWithFormat:@"%@-%@",
+    NSString* LCVersion = [NSString stringWithFormat:@"%@ (%@)-%@",
                          NSUserDefaults.lcMainBundle.infoDictionary[@"CFBundleShortVersionString"],
+                         NSUserDefaults.lcMainBundle.infoDictionary[@"CFBundleVersion"],
                          NSUserDefaults.lcMainBundle.infoDictionary[@"LCVersionInfo"]];
     
     NSString* SSVersion = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
@@ -202,6 +236,12 @@ void installSideStoreHooks(void) {
     // replace altStoreSourceURL
     Method altStoreSourceURLMethod = class_getClassMethod(PrivClass(Source), @selector(altStoreSourceURL));
     method_setImplementation(altStoreSourceURLMethod, (IMP)SideStoreSource_hook_altStoreSourceURL);
+
+    Method hasUpdateMethod = class_getInstanceMethod(PrivClass(InstalledApp), NSSelectorFromString(@"hasUpdate"));
+    if (hasUpdateMethod && !SSInstalledAppOriginalHasUpdate) {
+        SSInstalledAppOriginalHasUpdate = (BOOL (*)(id, SEL))method_getImplementation(hasUpdateMethod);
+        method_setImplementation(hasUpdateMethod, (IMP)SSInstalledAppHasUpdate);
+    }
     
     if (!NSUserDefaults.isLiveProcess) {
         // add escape button
