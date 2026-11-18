@@ -136,7 +136,39 @@ class AppInfoProvider {
     @Published var isDockHidden: Bool = false
     @Published var settingsChanged: Bool = false
 
-    @objc public var windowHostingView = VirtualWindowsHostView()
+    private var autoCollapseTimer: Timer?
+
+    public var isAutoCollapseEnabled: Bool {
+        if LCUtils.appGroupUserDefault.object(forKey: "LCAutoCollapseDock") == nil {
+            return true
+        }
+        return LCUtils.appGroupUserDefault.bool(forKey: "LCAutoCollapseDock")
+    }
+
+    @objc public func resetAutoCollapseTimer(delay: TimeInterval = 3.5) {
+        guard isAutoCollapseEnabled, isVisible else {
+            cancelAutoCollapseTimer()
+            return
+        }
+        
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.autoCollapseTimer?.invalidate()
+            self.autoCollapseTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+                guard let self = self else { return }
+                self.autoCollapseAndHideToSide()
+            }
+        }
+    }
+    
+    @objc public func cancelAutoCollapseTimer() {
+        DispatchQueue.main.async { [weak self] in
+            self?.autoCollapseTimer?.invalidate()
+            self?.autoCollapseTimer = nil
+        }
+    }
+
+    @objc public func windowHostingView = VirtualWindowsHostView()
     internal var hostingController: UIHostingController<AnyView>?
 
     public struct Constants {
@@ -303,6 +335,8 @@ class AppInfoProvider {
     }
     
     deinit {
+        autoCollapseTimer?.invalidate()
+        autoCollapseTimer = nil
         NotificationCenter.default.removeObserver(self)
         NotificationCenter.default.removeObserver(self, name: UIDevice.orientationDidChangeNotification, object: nil)
     }
@@ -488,10 +522,12 @@ class AppInfoProvider {
                 hostingController.view.alpha = 1
                 hostingController.view.transform = .identity
             }
+            self.resetAutoCollapseTimer(delay: 4.0)
         }
     }
     
     @objc public func hideDock() {
+        self.cancelAutoCollapseTimer()
         guard isVisible, let hostingController = hostingController else { return }
         
         DispatchQueue.main.async {
@@ -597,6 +633,11 @@ class AppInfoProvider {
             if let targetView = findMultitaskView(in: window, withUUID: uuid) {
                 passURLSchemeToView(targetView)
                 animateViewAppearance(targetView, from: center, in: window)
+                if isAutoCollapseEnabled {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                        self.autoCollapseAndHideToSide()
+                    }
+                }
                 return true
             }
         }
@@ -733,6 +774,11 @@ class AppInfoProvider {
             self.isCollapsed.toggle()
             self.updateDockFrame()
             self.notifyDockCollapseChanged()
+            if self.isCollapsed {
+                self.cancelAutoCollapseTimer()
+            } else {
+                self.resetAutoCollapseTimer(delay: 4.0)
+            }
         }
     }
     
@@ -751,22 +797,69 @@ class AppInfoProvider {
         DispatchQueue.main.async {
             self.isDockHidden.toggle()
             self.updateDockFrame()
+            if self.isDockHidden {
+                self.cancelAutoCollapseTimer()
+            } else {
+                self.resetAutoCollapseTimer(delay: 4.0)
+            }
         }
     }
     
     @objc public func showDockFromHidden() {
         DispatchQueue.main.async {
             self.isDockHidden = false
+            self.isCollapsed = false
             self.updateDockFrame()
+            self.notifyDockCollapseChanged()
             self.setupEdgeGestureRecognizers()
+            self.resetAutoCollapseTimer(delay: 4.0)
         }
     }
     
     @objc public func hideDockToSide() {
         DispatchQueue.main.async {
+            self.cancelAutoCollapseTimer()
+            self.isDockHidden = true
+            self.isCollapsed = true
+            self.updateDockFrame()
+            self.notifyDockCollapseChanged()
+            self.setupEdgeGestureRecognizers()
+        }
+    }
+
+    @objc public func expandAndUnhideDock() {
+        DispatchQueue.main.async {
+            self.isCollapsed = false
+            self.isDockHidden = false
+            self.updateDockFrame()
+            self.notifyDockCollapseChanged()
+            self.setupEdgeGestureRecognizers()
+            self.resetAutoCollapseTimer(delay: 4.0)
+        }
+    }
+
+    @objc public func collapseAndHideToSide() {
+        DispatchQueue.main.async {
+            self.cancelAutoCollapseTimer()
+            self.isCollapsed = true
             self.isDockHidden = true
             self.updateDockFrame()
+            self.notifyDockCollapseChanged()
             self.setupEdgeGestureRecognizers()
+        }
+    }
+
+    @objc public func autoCollapseAndHideToSide() {
+        guard isAutoCollapseEnabled, isVisible else { return }
+        DispatchQueue.main.async {
+            guard self.isVisible else { return }
+            if !self.isCollapsed || !self.isDockHidden {
+                self.isCollapsed = true
+                self.isDockHidden = true
+                self.updateDockFrame()
+                self.notifyDockCollapseChanged()
+                self.setupEdgeGestureRecognizers()
+            }
         }
     }
     
@@ -831,18 +924,29 @@ public struct MultitaskDockSwiftView: View {
                 if dockManager.isCollapsed {
                     CollapsedDockView(isHidden: dockManager.isDockHidden)
                         .onTapGesture {
-                            dockManager.toggleDockCollapse()
+                            let impactFeedback = UIImpactFeedbackGenerator(style: .light)
+                            impactFeedback.impactOccurred()
+                            if dockManager.isDockHidden || dockManager.isCollapsed {
+                                dockManager.expandAndUnhideDock()
+                            } else {
+                                dockManager.toggleDockCollapse()
+                            }
                         }
                 } else {
                     VStack(spacing: 8) {
                         CollapseButtonView()
                             .onTapGesture {
-                                dockManager.toggleDockCollapse()
+                                let impactFeedback = UIImpactFeedbackGenerator(style: .light)
+                                impactFeedback.impactOccurred()
+                                dockManager.collapseAndHideToSide()
                             }
                         
                         MinimizeAllButtonView()
                             .onTapGesture {
+                                let impactFeedback = UIImpactFeedbackGenerator(style: .light)
+                                impactFeedback.impactOccurred()
                                 dockManager.minimizeAllWindows()
+                                dockManager.resetAutoCollapseTimer(delay: 3.5)
                             }
                         
                         ForEach(dockManager.apps) { app in
@@ -880,6 +984,7 @@ public struct MultitaskDockSwiftView: View {
             .onChanged { value in
                 self.isMoving = true
                 self.dragOffset = value.translation
+                dockManager.cancelAutoCollapseTimer()
             }
             .onEnded { value in
                 self.isMoving = true
@@ -917,6 +1022,7 @@ public struct MultitaskDockSwiftView: View {
                         self.dragOffset = .zero
                         
                         self.isMoving = false
+                        dockManager.resetAutoCollapseTimer(delay: 3.5)
                     }
                     return
                 }
@@ -962,6 +1068,7 @@ public struct MultitaskDockSwiftView: View {
                     self.dragOffset = .zero
                     
                     self.isMoving = false
+                    dockManager.resetAutoCollapseTimer(delay: 3.5)
                 }
             }
         )
@@ -1126,6 +1233,7 @@ struct AppIconView: View {
         .onPressGesture(
             onPress: { 
                 isPressed = true
+                dockManager.cancelAutoCollapseTimer()
             },
             onRelease: { location in 
                 isPressed = false

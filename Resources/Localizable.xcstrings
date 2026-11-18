@@ -33630,6 +33630,42 @@
           }
         }
       }
+    },
+    "lc.settings.autoCollapseDock": {
+      "comment": "lc.settings.autoCollapseDock",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-collapse dock to edge"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tự động thu gọn vào mép"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动靠边折叠"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動靠邊摺疊"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ドックを自動で端に格納"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
