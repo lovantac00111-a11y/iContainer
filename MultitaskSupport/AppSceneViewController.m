@@ -56,6 +56,9 @@ static BOOL LCHostPiPBackgroundEnabled;
         self.hostPiPRestoreDeactivationReasons = currentSettings.deactivationReasons;
     }
     _hostPiPBackgroundHeld = enabled;
+    // Reparenting into host PiP changes UIWindow coordinates, not the guest's
+    // logical size. Cancel resizes queued against either window before moving.
+    ++self.resizeDebounceToken;
     // If PiP ownership moved to this guest, its own PiP manager restores it.
     if (!enabled && [PiPManager.shared isPiPWithVC:self]) return;
     [self setBackgroundNotificationEnabled:!enabled];
@@ -63,6 +66,7 @@ static BOOL LCHostPiPBackgroundEnabled;
         settings.foreground = enabled ? YES : self.hostPiPRestoreForeground;
         settings.deactivationReasons = enabled ? 0 : self.hostPiPRestoreDeactivationReasons;
     }];
+    if (!enabled) [self.view setNeedsLayout];
 }
 
 
@@ -300,6 +304,9 @@ static BOOL LCHostPiPBackgroundEnabled;
             guestSettings.foreground = YES;
             guestSettings.deactivationReasons = 0;
         }];
+        // The host canvas scales all guest windows together. Forwarding PiP's
+        // scene geometry would reposition them in the smaller UIWindow again.
+        return;
     }
     UIApplicationSceneTransitionContext *newContext = [context copy];
     newContext.actions = nil;
@@ -313,9 +320,10 @@ static BOOL LCHostPiPBackgroundEnabled;
     }
 }
 - (void)updateFrameWithSettingsBlock:(void (^)(UIMutableApplicationSceneSettings *settings))block {
+    if (self.hostPiPBackgroundHeld) return;
     __block int currentDebounceToken = ++_resizeDebounceToken;
     dispatch_block_t queueBlock = ^{
-        if(currentDebounceToken != self.resizeDebounceToken) {
+        if(self.hostPiPBackgroundHeld || currentDebounceToken != self.resizeDebounceToken) {
             return;
         }
         [self updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
@@ -346,7 +354,7 @@ static BOOL LCHostPiPBackgroundEnabled;
     }
 }
 - (void)updateSettingsWithBlock:(void(^)(UIMutableApplicationSceneSettings *settings))updateSettingsBlock {
-    if(_shouldIgnoreSceneUpdates) {
+    if(_shouldIgnoreSceneUpdates || self.hostPiPBackgroundHeld) {
         // Ignore all updates when in PiP mode
         return;
     }
