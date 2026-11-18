@@ -168,7 +168,7 @@ struct LCSettingsView: View {
                         Text(error).font(.footnote).foregroundColor(.red)
                     }
                 } footer: {
-                    Text("Khung nhỏ trong ứng dụng là xem trước, chưa phải PiP hệ thống. PiP hệ thống phải nổi trên màn hình Home. Nếu không tự mở, kiểm tra Cài đặt iPhone → Cài đặt chung → Hình trong hình → Tự động bắt đầu PiP. Ảnh giữ nguyên khi xuống nền; không bảo đảm game/Auto Click tiếp tục khi khóa màn hình.")
+                    Text("Chuyển trực tiếp giao diện iContainer vào PiP theo cơ chế của cửa sổ đa nhiệm. Dùng nút khôi phục trên PiP để trở lại. Không nhận thao tác chạm trong PiP; chạy game/Auto Click khi xuống nền vẫn là thử nghiệm.")
                 }
 
                 if UserDefaults.sideStoreExist() {

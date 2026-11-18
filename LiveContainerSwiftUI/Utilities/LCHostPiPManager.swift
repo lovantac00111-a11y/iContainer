@@ -1,33 +1,43 @@
 import SwiftUI
 import AVKit
 import AVFoundation
-import CoreVideo
-import CoreMedia
 
-private final class LCHostPiPVideoView: UIView {
-    override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
-    var videoLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
+private final class LCHostPiPContentView: UIView {
+    var onLayout: (() -> Void)?
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?()
+    }
 }
 
-/// Experimental host PiP, including a scoped foreground hold for virtual guests.
+/// Moves the actual host view into video-call PiP, as guest multitask PiP does.
 @MainActor
-final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
+final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
     static let shared = LCHostPiPManager()
     @Published private(set) var isActive = false
     @Published private(set) var isPreparing = false
     @Published private(set) var lastError: String?
     @Published private(set) var statusText = "Chưa mở PiP hệ thống"
 
-    private weak var sourceWindow: UIWindow?
-    private var sourcePreview: LCHostPiPVideoView?
+    private var sourceWindow: UIWindow?
+    private var sourceAnchor: UIView?
     private var controller: AVPictureInPictureController?
+    private var contentController: AVPictureInPictureVideoCallViewController?
+    private var canvas: UIView?
+    private var hostedView: UIView?
+    private weak var originalSuperview: UIView?
+    private var originalIndex = 0
+    private var originalBounds = CGRect.zero
+    private var originalCenter = CGPoint.zero
+    private var originalTransform = CGAffineTransform.identity
+    private var originalAutoresizing: UIView.AutoresizingMask = []
+    private var originalTranslatesConstraints = true
+    private var originalConstraints: [NSLayoutConstraint] = []
     private var possibleObservation: NSKeyValueObservation?
-    private var timer: Timer?
+    private var startTask: Task<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var hasRequestedStart = false
-    private var paused = false
-    private var lastSnapshot: UIImage?
-    private var frameSize = CGSize(width: 360, height: 640)
+    private var movedHostView = false
 
     private func visibleHostWindow(preferred: UIWindow?) -> UIWindow? {
         func usable(_ window: UIWindow) -> Bool {
@@ -46,7 +56,9 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         guard controller == nil else { return }
         lastError = nil
         guard AVPictureInPictureController.isPictureInPictureSupported(),
-              let window = visibleHostWindow(preferred: window) else {
+              let window = visibleHostWindow(preferred: window),
+              let root = window.rootViewController?.view, let parent = root.superview,
+              !root.bounds.isEmpty else {
             lastError = "PiP chưa khả dụng. Hãy mở cửa sổ chính iContainer và thử lại."
             return
         }
@@ -63,176 +75,167 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
             return
         }
         sourceWindow = window
-        let factor = min(1, 480 / max(window.bounds.width, window.bounds.height))
-        frameSize = CGSize(width: max(2, floor(window.bounds.width * factor / 2) * 2),
-                           height: max(2, floor(window.bounds.height * factor / 2) * 2))
-        let preview = LCHostPiPVideoView(frame: CGRect(
-            x: window.bounds.maxX - window.safeAreaInsets.right - 124,
-            y: window.bounds.minY + window.safeAreaInsets.top + 12,
-            width: 112, height: min(190, window.bounds.height / 3)))
-        preview.backgroundColor = .black
-        preview.layer.cornerRadius = 10
-        preview.clipsToBounds = true
-        preview.isUserInteractionEnabled = false
-        preview.autoresizingMask = [.flexibleLeftMargin, .flexibleBottomMargin]
-        preview.videoLayer.videoGravity = .resizeAspect
-        window.addSubview(preview)
-        sourcePreview = preview
-        paused = false
-        hasRequestedStart = false
-        let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: preview.videoLayer, playbackDelegate: self)
+        hostedView = root
+        originalSuperview = parent
+        originalIndex = parent.subviews.firstIndex(of: root) ?? 0
+        originalBounds = root.bounds
+        originalCenter = root.center
+        originalTransform = root.transform
+        originalAutoresizing = root.autoresizingMask
+        originalTranslatesConstraints = root.translatesAutoresizingMaskIntoConstraints
+        originalConstraints = parent.constraints.filter { ($0.firstItem as? UIView) === root || ($0.secondItem as? UIView) === root }
+
+        // Keep AVKit's source in the host window while the real view is moved.
+        let anchor = UIView(frame: window.bounds)
+        anchor.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        anchor.isUserInteractionEnabled = false
+        window.addSubview(anchor)
+        sourceAnchor = anchor
+        let content = AVPictureInPictureVideoCallViewController()
+        content.preferredContentSize = originalBounds.size
+        let container = LCHostPiPContentView()
+        container.backgroundColor = .black
+        container.onLayout = { [weak self] in self?.layoutHostedView() }
+        content.view = container
+        let canvas = UIView(frame: CGRect(origin: .zero, size: originalBounds.size))
+        canvas.backgroundColor = .black
+        container.addSubview(canvas)
+        self.canvas = canvas
+        contentController = content
+        let source = AVPictureInPictureController.ContentSource(activeVideoCallSourceView: anchor, contentViewController: content)
         let pip = AVPictureInPictureController(contentSource: source)
         pip.delegate = self
-        pip.requiresLinearPlayback = true
         pip.canStartPictureInPictureAutomaticallyFromInline = true
         controller = pip
         isPreparing = true
-        statusText = "Đang hiển thị xem trước trong app, chưa mở PiP hệ thống. Có thể thử về màn hình Home."
-        renderFrame()
-        guard controller != nil else { return }
-        // Feed video before requesting PiP; a ready flag alone is not a frame.
-        timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.renderFrame() }
-        }
-        if let timer { RunLoop.main.add(timer, forMode: .common) }
+        statusText = "Đang chuyển giao diện thật của iContainer vào PiP hệ thống."
         possibleObservation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] _, _ in
-            Task { @MainActor in self?.startWhenPossible() }
+            Task { @MainActor in self?.requestStart(requirePossible: true) }
+        }
+        startTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled, let self, self.controller === pip else { return }
+            self.requestStart(requirePossible: false)
         }
         timeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 10_000_000_000)
             guard !Task.isCancelled, let self, self.controller === pip, self.isPreparing else { return }
-            self.lastError = "PiP hệ thống chưa bắt đầu sau 10 giây; khung nhỏ vừa thấy chỉ là xem trước trong iContainer. possible=\(pip.isPictureInPicturePossible), requested=\(self.hasRequestedStart), layer=\(preview.videoLayer.status.rawValue)."
+            self.lastError = "PiP chưa bắt đầu sau 10 giây. possible=\(pip.isPictureInPicturePossible), requested=\(self.hasRequestedStart)."
             self.clear()
         }
     }
 
-    private func startWhenPossible() {
-        guard isPreparing, !hasRequestedStart, let controller, controller.isPictureInPicturePossible,
-              sourcePreview?.window != nil, sourceWindow?.windowScene?.activationState == .foregroundActive else { return }
+    private func requestStart(requirePossible: Bool) {
+        guard isPreparing, !hasRequestedStart, let controller,
+              !requirePossible || controller.isPictureInPicturePossible,
+              sourceAnchor?.window != nil, sourceWindow?.windowScene?.activationState == .foregroundActive else { return }
         hasRequestedStart = true
         possibleObservation = nil
         controller.startPictureInPicture()
     }
+
+    private func moveHostView() {
+        guard !movedHostView, let root = hostedView, let canvas else { return }
+        NSLayoutConstraint.deactivate(originalConstraints)
+        root.removeFromSuperview()
+        root.translatesAutoresizingMaskIntoConstraints = true
+        root.autoresizingMask = []
+        canvas.addSubview(root)
+        // Scale a wrapper, never the game/host view or its internal scene surfaces.
+        root.bounds = originalBounds
+        root.center = CGPoint(x: originalBounds.width / 2, y: originalBounds.height / 2)
+        root.transform = originalTransform
+        movedHostView = true
+        sourceAnchor?.backgroundColor = .systemBackground
+        sourceAnchor?.isUserInteractionEnabled = true
+        if let anchor = sourceAnchor {
+            let restore = UIButton(type: .system)
+            restore.setTitle("Trở lại iContainer", for: .normal)
+            restore.addTarget(self, action: #selector(restoreTapped), for: .touchUpInside)
+            restore.frame = anchor.bounds
+            restore.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            anchor.addSubview(restore)
+        }
+        layoutHostedView()
+    }
+
+    private func layoutHostedView() {
+        guard let canvas, let target = contentController?.view, !target.bounds.isEmpty,
+              originalBounds.width > 0, originalBounds.height > 0 else { return }
+        let scale = min(target.bounds.width / originalBounds.width, target.bounds.height / originalBounds.height)
+        canvas.bounds = CGRect(origin: .zero, size: originalBounds.size)
+        canvas.transform = CGAffineTransform(scaleX: scale, y: scale)
+        canvas.center = CGPoint(x: target.bounds.midX, y: target.bounds.midY)
+    }
+
+    private func restoreHostView() {
+        guard movedHostView, let root = hostedView else { return }
+        root.removeFromSuperview()
+        root.transform = originalTransform
+        root.bounds = originalBounds
+        root.center = originalCenter
+        root.autoresizingMask = originalAutoresizing
+        root.translatesAutoresizingMaskIntoConstraints = originalTranslatesConstraints
+        if let parent = originalSuperview ?? sourceWindow {
+            parent.insertSubview(root, at: min(originalIndex, parent.subviews.count))
+            NSLayoutConstraint.activate(originalConstraints)
+            parent.setNeedsLayout()
+        }
+        movedHostView = false
+        // Keep the source attached until AVKit's stop animation completes.
+        sourceAnchor?.backgroundColor = .clear
+        sourceAnchor?.isUserInteractionEnabled = false
+        sourceAnchor?.subviews.forEach { $0.removeFromSuperview() }
+    }
+
+    @objc private func restoreTapped() { stop() }
 
     func stop() {
         if controller?.isPictureInPictureActive == true { controller?.stopPictureInPicture() }
         else { clear() }
     }
 
-    private func renderFrame() {
-        guard !paused, let preview = sourcePreview else { return }
-        if preview.videoLayer.status == .failed {
-            lastError = preview.videoLayer.error?.localizedDescription ?? "Không thể hiển thị khung hình PiP."
-            stop()
-            return
-        }
-        guard preview.videoLayer.isReadyForMoreMediaData else { return }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        let rect = CGRect(origin: .zero, size: frameSize)
-        if let window = sourceWindow, window.windowScene?.activationState == .foregroundActive,
-           let root = window.rootViewController?.view, !root.bounds.isEmpty {
-            // The preview is attached to UIWindow, outside the captured root view.
-            lastSnapshot = UIGraphicsImageRenderer(size: frameSize, format: format).image { context in
-                context.cgContext.scaleBy(x: frameSize.width / root.bounds.width, y: frameSize.height / root.bounds.height)
-                root.drawHierarchy(in: root.bounds, afterScreenUpdates: false)
-            }
-        }
-        let image = UIGraphicsImageRenderer(size: frameSize, format: format).image { _ in
-            UIColor.black.setFill()
-            UIRectFill(rect)
-            lastSnapshot?.draw(in: rect)
-            let bar = CGRect(x: 0, y: frameSize.height - 28, width: frameSize.width, height: 28)
-            UIColor.black.withAlphaComponent(0.8).setFill()
-            UIRectFill(bar)
-            let text = "iContainer • " + Date().formatted(date: .omitted, time: .standard)
-            (text as NSString).draw(at: CGPoint(x: 8, y: bar.minY + 5), withAttributes: [
-                .font: UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium), .foregroundColor: UIColor.white])
-        }
-        var pixelBuffer: CVPixelBuffer?
-        let attributes: [String: Any] = [kCVPixelBufferCGImageCompatibilityKey as String: true,
-                                         kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
-                                         kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
-        guard CVPixelBufferCreate(kCFAllocatorDefault, Int(frameSize.width), Int(frameSize.height),
-                                  kCVPixelFormatType_32BGRA, attributes as CFDictionary, &pixelBuffer) == kCVReturnSuccess,
-              let buffer = pixelBuffer, let cgImage = image.cgImage else {
-            failFrame("Không thể tạo bộ đệm video PiP.")
-            return
-        }
-        CVPixelBufferLockBaseAddress(buffer, [])
-        guard let context = CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: Int(frameSize.width),
-                                      height: Int(frameSize.height), bitsPerComponent: 8,
-                                      bytesPerRow: CVPixelBufferGetBytesPerRow(buffer), space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue) else {
-            CVPixelBufferUnlockBaseAddress(buffer, [])
-            failFrame("Không thể vẽ khung hình PiP.")
-            return
-        }
-        context.draw(cgImage, in: rect)
-        CVPixelBufferUnlockBaseAddress(buffer, [])
-        var description: CMVideoFormatDescription?
-        var sample: CMSampleBuffer?
-        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 2),
-                                        presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
-        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: buffer,
-                                                          formatDescriptionOut: &description) == noErr,
-              let description,
-              CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: buffer,
-                  formatDescription: description, sampleTiming: &timing, sampleBufferOut: &sample) == noErr,
-              let sample else {
-            failFrame("Không thể tạo sample video PiP.")
-            return
-        }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) {
-            let dictionary = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(dictionary, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
-        }
-        preview.videoLayer.enqueue(sample)
-        startWhenPossible()
-    }
-
-    private func failFrame(_ message: String) {
-        lastError = message
-        stop()
-    }
-
     private func clear() {
-        if #available(iOS 16.0, *) {
-            AppSceneViewController.setHostPiPBackgroundEnabled(false)
-        }
+        restoreHostView()
+        if #available(iOS 16.0, *) { AppSceneViewController.setHostPiPBackgroundEnabled(false) }
+        startTask?.cancel()
+        startTask = nil
         timeoutTask?.cancel()
         timeoutTask = nil
-        timer?.invalidate()
-        timer = nil
         possibleObservation = nil
         controller?.delegate = nil
         controller = nil
-        sourcePreview?.videoLayer.flushAndRemoveImage()
-        sourcePreview?.removeFromSuperview()
-        sourcePreview = nil
-        lastSnapshot = nil
+        (contentController?.view as? LCHostPiPContentView)?.onLayout = nil
+        contentController = nil
+        canvas = nil
+        hostedView = nil
+        originalSuperview = nil
+        originalConstraints = []
+        sourceAnchor?.removeFromSuperview()
+        sourceAnchor = nil
         sourceWindow = nil
         hasRequestedStart = false
         isPreparing = false
         isActive = false
         statusText = "Chưa mở PiP hệ thống"
-        // The audio session is shared with host media; do not deactivate it here.
     }
 
     func pictureInPictureControllerWillStartPictureInPicture(_ pip: AVPictureInPictureController) {
         guard controller === pip else { return }
-        if #available(iOS 16.0, *) {
-            AppSceneViewController.setHostPiPBackgroundEnabled(true)
-        }
+        if #available(iOS 16.0, *) { AppSceneViewController.setHostPiPBackgroundEnabled(true) }
+        moveHostView()
     }
-
     func pictureInPictureControllerDidStartPictureInPicture(_ pip: AVPictureInPictureController) {
         guard controller === pip else { return }
+        startTask?.cancel()
         timeoutTask?.cancel()
         isPreparing = false
         isActive = true
-        statusText = "PiP hệ thống đã mở; đang thử giữ scene của các game đa nhiệm. Cần kiểm tra game/Auto Click khi quay lại."
+        statusText = "PiP hệ thống đang hiển thị view thật của iContainer. Không nhận thao tác chạm."
+    }
+    func pictureInPictureControllerWillStopPictureInPicture(_ pip: AVPictureInPictureController) {
+        guard controller === pip else { return }
+        restoreHostView()
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ pip: AVPictureInPictureController) {
         guard controller === pip else { return }
@@ -246,18 +249,8 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     }
     func pictureInPictureController(_ pip: AVPictureInPictureController,
                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        guard controller === pip else { completionHandler(false); return }
+        restoreHostView()
         completionHandler(sourceWindow != nil)
     }
-
-    func pictureInPictureController(_ pip: AVPictureInPictureController, setPlaying playing: Bool) {
-        paused = !playing
-        pip.invalidatePlaybackState()
-    }
-    func pictureInPictureControllerTimeRangeForPlayback(_ pip: AVPictureInPictureController) -> CMTimeRange {
-        CMTimeRange(start: .zero, duration: .positiveInfinity)
-    }
-    func pictureInPictureControllerIsPlaybackPaused(_ pip: AVPictureInPictureController) -> Bool { paused }
-    func pictureInPictureController(_ pip: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
-    func pictureInPictureController(_ pip: AVPictureInPictureController, skipByInterval skipInterval: CMTime,
-                                   completion completionHandler: @escaping () -> Void) { completionHandler() }
 }

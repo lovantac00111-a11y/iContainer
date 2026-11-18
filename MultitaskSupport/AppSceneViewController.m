@@ -436,7 +436,9 @@ static BOOL LCHostPiPBackgroundEnabled;
 
 - (void)viewDidMoveToWindow:(UIWindow *)newWindow shouldAppearOrDisappear:(BOOL)appear {
     [super viewDidMoveToWindow:newWindow shouldAppearOrDisappear:appear];
-    if(!newWindow) {
+    // Host PiP reparents the entire host hierarchy. A temporary detach is not
+    // a closed guest window; retain its delegate and scene registration.
+    if(!newWindow && !self.hostPiPBackgroundHeld) {
         if(self.sceneID) {
             [self.view.window.windowScene _unregisterSettingsDiffActionArrayForKey:self.sceneID];
         }
