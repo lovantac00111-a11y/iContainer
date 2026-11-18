@@ -168,7 +168,7 @@ class AppInfoProvider {
         }
     }
 
-    @objc public func windowHostingView = VirtualWindowsHostView()
+    @objc public var windowHostingView = VirtualWindowsHostView()
     internal var hostingController: UIHostingController<AnyView>?
 
     public struct Constants {
