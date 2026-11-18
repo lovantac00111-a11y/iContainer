@@ -14,6 +14,9 @@
 #import "utils.h"
 #import "UIKitPrivate+MultitaskSupport.h"
 
+static NSHashTable<AppSceneViewController *> *LCHostPiPScenes;
+static BOOL LCHostPiPBackgroundEnabled;
+
 @interface AppSceneViewController()
 @property int resizeDebounceToken;
 @property CFTimeInterval lastResizeRequestTime;
@@ -27,9 +30,40 @@
 @property(nonatomic) NSString *sceneID;
 @property(nonatomic) NSExtension* extension;
 @property(nonatomic) bool isAppTerminationCleanUpCalled;
+@property(nonatomic) BOOL hostPiPBackgroundHeld;
+@property(nonatomic) BOOL hostPiPRestoreForeground;
+@property(nonatomic) NSUInteger hostPiPRestoreDeactivationReasons;
+- (void)setHostPiPBackgroundHeld:(BOOL)enabled;
 @end
 
 @implementation AppSceneViewController
+
++ (void)setHostPiPBackgroundEnabled:(BOOL)enabled {
+    NSAssert(NSThread.isMainThread, @"Host PiP lifecycle must run on the main thread");
+    LCHostPiPBackgroundEnabled = enabled;
+    for (AppSceneViewController *scene in LCHostPiPScenes.allObjects) {
+        [scene setHostPiPBackgroundHeld:enabled];
+    }
+}
+
+- (void)setHostPiPBackgroundHeld:(BOOL)enabled {
+    // Native iPad windows retain their system-managed lifecycle.
+    if (self.isNativeWindow || self.hostPiPBackgroundHeld == enabled) return;
+    if (enabled && (!self.presenter || !self.isAppRunning)) return;
+    if (enabled) {
+        UIMutableApplicationSceneSettings *currentSettings = self.presenter.scene.settings.mutableCopy;
+        self.hostPiPRestoreForeground = currentSettings.isForeground;
+        self.hostPiPRestoreDeactivationReasons = currentSettings.deactivationReasons;
+    }
+    _hostPiPBackgroundHeld = enabled;
+    // If PiP ownership moved to this guest, its own PiP manager restores it.
+    if (!enabled && [PiPManager.shared isPiPWithVC:self]) return;
+    [self setBackgroundNotificationEnabled:!enabled];
+    [self.presenter.scene updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+        settings.foreground = enabled ? YES : self.hostPiPRestoreForeground;
+        settings.deactivationReasons = enabled ? 0 : self.hostPiPRestoreDeactivationReasons;
+    }];
+}
 
 
 - (instancetype)initWithBundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID delegate:(id<AppSceneViewControllerDelegate>)delegate {
@@ -236,6 +270,9 @@
     self.contentView.layer.position = CGPointMake(0, 0);
     
     [self.view.window.windowScene _registerSettingsDiffActionArray:@[self] forKey:self.sceneID];
+    if (!LCHostPiPScenes) LCHostPiPScenes = [NSHashTable weakObjectsHashTable];
+    [LCHostPiPScenes addObject:self];
+    if (LCHostPiPBackgroundEnabled) [self setHostPiPBackgroundHeld:YES];
 }
 
 - (void)terminate {
@@ -254,6 +291,16 @@
     if(!diff) return;
     
     UIMutableApplicationSceneSettings *baseSettings = [diff settingsByApplyingToMutableCopyOfSettings:settings];
+    if (self.hostPiPBackgroundHeld) {
+        self.hostPiPRestoreForeground = baseSettings.isForeground;
+        self.hostPiPRestoreDeactivationReasons = baseSettings.deactivationReasons;
+        baseSettings.foreground = YES;
+        baseSettings.deactivationReasons = 0;
+        [self.presenter.scene updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *guestSettings) {
+            guestSettings.foreground = YES;
+            guestSettings.deactivationReasons = 0;
+        }];
+    }
     UIApplicationSceneTransitionContext *newContext = [context copy];
     newContext.actions = nil;
     [self.delegate appSceneVC:self didUpdateFromSettings:baseSettings transitionContext:newContext lifecycleActionType:actionType];
@@ -344,6 +391,7 @@
     }
     _isAppTerminationCleanUpCalled = true;
     dispatch_async(dispatch_get_main_queue(), ^{
+        [LCHostPiPScenes removeObject:self];
         if(self.sceneID) {
             [[PrivClass(FBSceneManager) sharedInstance] destroyScene:self.sceneID withTransitionContext:nil];
         }

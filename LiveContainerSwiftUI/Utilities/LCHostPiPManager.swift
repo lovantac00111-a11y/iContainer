@@ -9,7 +9,7 @@ private final class LCHostPiPVideoView: UIView {
     var videoLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
 }
 
-/// Experimental host preview. Does not alter guest scene lifecycle settings.
+/// Experimental host PiP, including a scoped foreground hold for virtual guests.
 @MainActor
 final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
     static let shared = LCHostPiPManager()
@@ -198,6 +198,9 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     }
 
     private func clear() {
+        if #available(iOS 16.0, *) {
+            AppSceneViewController.setHostPiPBackgroundEnabled(false)
+        }
         timeoutTask?.cancel()
         timeoutTask = nil
         timer?.invalidate()
@@ -217,12 +220,19 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         // The audio session is shared with host media; do not deactivate it here.
     }
 
+    func pictureInPictureControllerWillStartPictureInPicture(_ pip: AVPictureInPictureController) {
+        guard controller === pip else { return }
+        if #available(iOS 16.0, *) {
+            AppSceneViewController.setHostPiPBackgroundEnabled(true)
+        }
+    }
+
     func pictureInPictureControllerDidStartPictureInPicture(_ pip: AVPictureInPictureController) {
         guard controller === pip else { return }
         timeoutTask?.cancel()
         isPreparing = false
         isActive = true
-        statusText = "AVKit xác nhận PiP hệ thống đã mở. Hãy về Home để kiểm tra cửa sổ nổi."
+        statusText = "PiP hệ thống đã mở; đang thử giữ scene của các game đa nhiệm. Cần kiểm tra game/Auto Click khi quay lại."
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ pip: AVPictureInPictureController) {
         guard controller === pip else { return }

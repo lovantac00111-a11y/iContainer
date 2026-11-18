@@ -23,6 +23,7 @@ API_AVAILABLE(ios(16.0))
 
 API_AVAILABLE(ios(16.0))
 @interface AppSceneViewController : UIViewController<_UISceneSettingsDiffAction>
++ (void)setHostPiPBackgroundEnabled:(BOOL)enabled NS_SWIFT_NAME(setHostPiPBackgroundEnabled(_:));
 @property(nonatomic) NSString* bundleId;
 @property(nonatomic) NSString* dataUUID;
 @property(nonatomic) int pid;
