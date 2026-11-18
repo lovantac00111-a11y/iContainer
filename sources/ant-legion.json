@@ -1,0 +1,25 @@
+{
+  "name": "iContainer Games",
+  "identifier": "icontainer.games.lovantac009988-afk",
+  "apps": [
+    {
+      "name": "Ant Legion",
+      "bundleIdentifier": "com.global.antgame.ios",
+      "developerName": "37Games",
+      "localizedDescription": "Ant Legion",
+      "version": "5.0.153",
+      "versionDate": "2026-10-25",
+      "size": 1530771134,
+      "downloadURL": "https://pub-dc4be8431d01430fa9e462c8d649b5c6.r2.dev/com.global.antgame.ios_v5.0.153.ipa",
+      "versions": [
+        {
+          "version": "5.0.153",
+          "date": "2026-10-25",
+          "size": 1530771134,
+          "downloadURL": "https://pub-dc4be8431d01430fa9e462c8d649b5c6.r2.dev/com.global.antgame.ios_v5.0.153.ipa"
+        }
+      ]
+    }
+  ],
+  "news": []
+}
