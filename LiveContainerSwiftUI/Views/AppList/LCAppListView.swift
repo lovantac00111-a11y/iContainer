@@ -132,7 +132,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 })
                 .hidden()
                 
-                LazyVStack(spacing: 12) {
+                LazyVStack(spacing: 14) {
                     ForEach(filteredApps, id: \.self) { app in
                         VStack(alignment: .leading, spacing: 6) {
                             LCAppBanner(appModel: app, delegate: self)
@@ -157,7 +157,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 VStack {
                     if LCUtils.appGroupUserDefault.bool(forKey: "LCStrictHiding") {
                         if sharedModel.isHiddenAppUnlocked {
-                            LazyVStack(spacing: 12) {
+                            LazyVStack(spacing: 14) {
                                 HStack {
                                     Text("lc.appList.hiddenApps".loc)
                                         .font(.system(.title2).bold())

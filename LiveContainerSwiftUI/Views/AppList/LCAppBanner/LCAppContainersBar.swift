@@ -1,30 +1,55 @@
 import SwiftUI
 import UIKit
 
-/// Thanh hiển thị và chuyển đổi nhanh các container con ngay dưới banner ứng dụng
+/// Thanh hiển thị và chuyển đổi nhanh các container con ở dạng lưới (Grid) ngay dưới banner ứng dụng
 struct LCAppContainersBar: View {
     @ObservedObject var app: LCAppModel
     var onLaunch: ((LCContainer) -> Void)? = nil
     var onOpenSettings: (() -> Void)? = nil
 
+    // Cột lưới linh hoạt: tự động chia 3 hoặc 4 cột tùy kích thước màn hình
+    // Giúp hiển thị tất cả các container cùng lúc mà không cần cuộn ngang
+    private let columns = [
+        GridItem(.adaptive(minimum: 74, maximum: 140), spacing: 6)
+    ]
+
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                // Biểu tượng Containers
+        VStack(alignment: .leading, spacing: 6) {
+            // Tiêu đề thanh containers
+            HStack {
                 HStack(spacing: 4) {
                     Image(systemName: "square.stack.3d.up.fill")
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
-                    Text("Containers:")
+                    Text("Containers (\(app.uiContainers.count)):")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(.secondary)
                 }
-                .padding(.leading, 6)
 
-                // Danh sách các container
+                Spacer()
+
+                if let onOpenSettings {
+                    Button {
+                        onOpenSettings()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 11))
+                            Text("Thêm")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundColor(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 2)
+
+            // Dạng lưới (Grid): hiển thị toàn bộ container trên nhiều dòng
+            LazyVGrid(columns: columns, spacing: 6) {
                 ForEach(app.uiContainers, id: \.self) { container in
                     let isSelected = container == app.uiSelectedContainer
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         // Nút chọn container
                         Button {
                             withAnimation(.easeInOut(duration: 0.15)) {
@@ -32,22 +57,24 @@ struct LCAppContainersBar: View {
                             }
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         } label: {
-                            HStack(spacing: 5) {
+                            HStack(spacing: 4) {
                                 if isSelected {
                                     Image(systemName: "checkmark.circle.fill")
-                                        .font(.system(size: 11, weight: .bold))
+                                        .font(.system(size: 10, weight: .bold))
                                         .foregroundColor(.white)
                                 } else {
                                     Image(systemName: "circle")
-                                        .font(.system(size: 10))
+                                        .font(.system(size: 9))
                                         .foregroundColor(.secondary)
                                 }
 
                                 Text(displayContainerName(container))
-                                    .font(.system(size: 12, weight: isSelected ? .bold : .medium))
+                                    .font(.system(size: 11, weight: isSelected ? .bold : .medium))
                                     .foregroundColor(isSelected ? .white : .primary)
                                     .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .buttonStyle(.plain)
 
@@ -58,23 +85,23 @@ struct LCAppContainersBar: View {
                             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         } label: {
                             Image(systemName: "play.fill")
-                                .font(.system(size: 8))
+                                .font(.system(size: 7))
                                 .foregroundColor(isSelected ? .white : Color.accentColor)
-                                .padding(4)
+                                .padding(3)
                                 .background(isSelected ? Color.white.opacity(0.25) : Color.accentColor.opacity(0.12))
                                 .clipShape(Circle())
                         }
                         .buttonStyle(.plain)
                     }
-                    .padding(.leading, 8)
-                    .padding(.trailing, 6)
-                    .padding(.vertical, 5)
+                    .padding(.leading, 7)
+                    .padding(.trailing, 4)
+                    .padding(.vertical, 6)
                     .background(
-                        Capsule()
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(isSelected ? Color.accentColor : Color(UIColor.secondarySystemBackground))
                     )
                     .overlay(
-                        Capsule()
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .stroke(isSelected ? Color.clear : Color.gray.opacity(0.2), lineWidth: 1)
                     )
                     .contextMenu {
@@ -100,30 +127,18 @@ struct LCAppContainersBar: View {
                         }
                     }
                 }
-
-                // Nút thêm/quản lý containers
-                if let onOpenSettings {
-                    Button {
-                        onOpenSettings()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundColor(.secondary)
-                            .padding(6)
-                            .background(Color(UIColor.secondarySystemBackground))
-                            .clipShape(Circle())
-                            .overlay(
-                                Circle()
-                                    .stroke(Color.gray.opacity(0.2), lineWidth: 1)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, 4)
-                }
             }
-            .padding(.vertical, 2)
         }
-        .padding(.horizontal, 2)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(UIColor.secondarySystemGroupedBackground).opacity(0.5))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.gray.opacity(0.15), lineWidth: 0.5)
+        )
     }
 
     private func displayContainerName(_ container: LCContainer) -> String {
