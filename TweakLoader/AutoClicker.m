@@ -8,6 +8,7 @@
 #import "AutoClicker.h"
 #import <objc/runtime.h>
 #import <math.h>
+#import <stdlib.h>
 
 #define STOP_MODE_INFINITE 0
 #define STOP_MODE_TIMER 1
@@ -202,6 +203,11 @@
 - (void)updateOverlayLayout;
 - (void)keepControlInBounds:(UIView *)view;
 - (void)updateToolbarControls;
+- (void)appendTargetAtPosition:(CGPoint)position interval:(NSInteger)interval;
+- (NSURL *)configurationURL;
+- (void)saveConfiguration;
+- (void)loadConfiguration;
+- (void)showConfigurationMessage:(NSString *)message;
 
 @end
 
@@ -269,10 +275,6 @@
         [self setupMiniBubble];
         [self setupToolbar];
 
-        // Khởi tạo điểm ngắm đầu tiên
-        if (self.targets.count == 0) {
-            [self addTarget];
-        }
         // Controls may have been created after the window's first layout pass.
         self.lastOverlayBounds = CGRectZero;
         [self updateOverlayLayout];
@@ -445,6 +447,7 @@
 
 - (void)updateToolbarControls {
     if (!self.toolbarView) return;
+    self.playBtn.enabled = self.targets.count > 0;
     self.addTargetBtn.hidden = self.isPlaying || self.targetsHidden;
     self.removeTargetBtn.hidden = self.isPlaying || self.targetsHidden;
     self.settingsBtn.hidden = self.isPlaying;
@@ -487,8 +490,13 @@
     CGFloat screenW = self.overlayWindow.bounds.size.width;
     CGFloat screenH = self.overlayWindow.bounds.size.height;
     CGPoint p = CGPointMake(screenW / 2.0 + (newIndex - 1) * 20.0, screenH / 2.0 + (newIndex - 1) * 30.0);
+    if (screenW <= 0 || screenH <= 0) return;
+    [self appendTargetAtPosition:CGPointMake(p.x / screenW, p.y / screenH) interval:self.defaultIntervalMs];
+    [self updateToolbarControls];
+}
 
-    LCTargetMarker *marker = [[LCTargetMarker alloc] initWithIndex:newIndex point:p interval:self.defaultIntervalMs];
+- (void)appendTargetAtPosition:(CGPoint)position interval:(NSInteger)interval {
+    LCTargetMarker *marker = [[LCTargetMarker alloc] initWithIndex:self.targets.count + 1 point:CGPointZero interval:interval];
     marker.displayScale = self.overlayScale > 0 ? self.overlayScale : 1.0;
     
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleMarkerTap:)];
@@ -497,14 +505,16 @@
     [self.targets addObject:marker];
     marker.hidden = self.targetsHidden;
     [self.overlayWindow addSubview:marker];
-    [marker capturePosition];
+    marker.normalizedPosition = CGPointMake(MAX(0, MIN(1, position.x)), MAX(0, MIN(1, position.y)));
+    [marker updatePositionForBounds];
 }
 
 - (void)removeTarget {
-    if (self.targets.count <= 1) return;
+    if (self.targets.count == 0) return;
     LCTargetMarker *last = [self.targets lastObject];
     [last removeFromSuperview];
     [self.targets removeLastObject];
+    [self updateToolbarControls];
 }
 
 - (void)toggleTargetsVisibility {
@@ -961,6 +971,110 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
     }
 }
 
+#pragma mark - Saved Configuration
+
+- (NSURL *)configurationURL {
+    // HOME is set to the guest data container by LCBootstrap, including LiveProcess.
+    const char *guestHome = getenv("HOME");
+    NSString *home = guestHome ? [NSString stringWithUTF8String:guestHome] : NSHomeDirectory();
+    return [NSURL fileURLWithPath:[home stringByAppendingPathComponent:@"Library/Application Support/iContainer/AutoClicker.plist"]];
+}
+
+- (void)showConfigurationMessage:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Cấu hình Auto Click"
+        message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
+    UIViewController *presenter = self.overlayWindow.rootViewController;
+    if (presenter.presentedViewController) {
+        [presenter dismissViewControllerAnimated:YES completion:^{
+            [presenter presentViewController:alert animated:YES completion:nil];
+        }];
+    } else {
+        [presenter presentViewController:alert animated:YES completion:nil];
+    }
+}
+
+- (void)saveConfiguration {
+    [self.overlayWindow layoutIfNeeded];
+    [self updateOverlayLayout];
+    NSMutableArray *targets = [NSMutableArray array];
+    for (LCTargetMarker *marker in self.targets) {
+        CGPoint position = marker.normalizedPosition;
+        [targets addObject:@{@"x": @(position.x), @"y": @(position.y), @"intervalMs": @(marker.intervalMs)}];
+    }
+    NSDictionary *config = @{
+        @"version": @1, @"targets": targets,
+        @"defaultIntervalMs": @(self.defaultIntervalMs), @"stopMode": @(self.stopMode),
+        @"timerSeconds": @(self.timerSeconds), @"targetCycles": @(self.targetCycles),
+        @"targetsHidden": @(self.targetsHidden)
+    };
+    NSError *error = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:config format:NSPropertyListBinaryFormat_v1_0 options:0 error:&error];
+    NSURL *url = [self configurationURL];
+    BOOL saved = data && [NSFileManager.defaultManager createDirectoryAtURL:url.URLByDeletingLastPathComponent
+        withIntermediateDirectories:YES attributes:nil error:&error]
+        && [data writeToURL:url options:NSDataWritingAtomic error:&error];
+    [self showConfigurationMessage:saved ? @"Đã lưu cấu hình cho container này. Dùng ‘Tải cấu hình đã lưu’ để sử dụng lại."
+        : (error.localizedDescription ?: @"Không thể lưu cấu hình.")];
+}
+
+- (void)loadConfiguration {
+    NSError *error = nil;
+    NSData *data = [NSData dataWithContentsOfURL:[self configurationURL] options:0 error:&error];
+    if (!data) {
+        [self showConfigurationMessage:error.code == NSFileReadNoSuchFileError
+            ? @"Container này chưa có cấu hình đã lưu." : (error.localizedDescription ?: @"Không thể đọc cấu hình.")];
+        return;
+    }
+    id config = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:&error];
+    BOOL valid = [config isKindOfClass:NSDictionary.class];
+    for (NSString *key in @[@"version", @"defaultIntervalMs", @"stopMode", @"timerSeconds", @"targetCycles", @"targetsHidden"]) {
+        if (!valid || ![config[key] isKindOfClass:NSNumber.class]) {
+            valid = NO;
+            break;
+        }
+    }
+    if (valid) {
+        valid = [config[@"version"] integerValue] == 1 && [config[@"targets"] isKindOfClass:NSArray.class]
+            && [config[@"defaultIntervalMs"] integerValue] >= 10
+            && [config[@"stopMode"] integerValue] >= STOP_MODE_INFINITE && [config[@"stopMode"] integerValue] <= STOP_MODE_CYCLES
+            && [config[@"timerSeconds"] integerValue] > 0 && [config[@"targetCycles"] integerValue] > 0;
+    }
+    if (valid) {
+        for (id target in config[@"targets"]) {
+            if (![target isKindOfClass:NSDictionary.class] || ![target[@"x"] isKindOfClass:NSNumber.class]
+                || ![target[@"y"] isKindOfClass:NSNumber.class] || ![target[@"intervalMs"] isKindOfClass:NSNumber.class]) {
+                valid = NO;
+                break;
+            }
+            double x = [target[@"x"] doubleValue], y = [target[@"y"] doubleValue];
+            if (!isfinite(x) || !isfinite(y) || x < 0 || x > 1 || y < 0 || y > 1 || [target[@"intervalMs"] integerValue] < 10) {
+                valid = NO;
+                break;
+            }
+        }
+    }
+    if (!valid) {
+        [self showConfigurationMessage:@"Cấu hình không hợp lệ hoặc không được hỗ trợ. Các điểm hiện tại được giữ nguyên."];
+        return;
+    }
+
+    [self pauseClicking];
+    for (LCTargetMarker *marker in self.targets) [marker removeFromSuperview];
+    [self.targets removeAllObjects];
+    self.defaultIntervalMs = [config[@"defaultIntervalMs"] integerValue];
+    self.stopMode = [config[@"stopMode"] integerValue];
+    self.timerSeconds = [config[@"timerSeconds"] integerValue];
+    self.targetCycles = [config[@"targetCycles"] integerValue];
+    self.targetsHidden = [config[@"targetsHidden"] boolValue];
+    for (NSDictionary *target in config[@"targets"]) {
+        [self appendTargetAtPosition:CGPointMake([target[@"x"] doubleValue], [target[@"y"] doubleValue])
+                           interval:[target[@"intervalMs"] integerValue]];
+    }
+    [self updateToolbarControls];
+    [self showConfigurationMessage:@"Đã tải cấu hình. Bấm Start để chạy."];
+}
+
 #pragma mark - Settings Dialog
 
 - (void)showSettingsDialog {
@@ -969,6 +1083,13 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Cài đặt Auto Clicker"
                                                                    message:nil
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"Lưu cấu hình" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self saveConfiguration];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Tải cấu hình đã lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self loadConfiguration];
+    }]];
 
     // Chỉnh tốc độ mặc định
     [alert addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"⏱ Tốc độ click: %ld ms", (long)self.defaultIntervalMs]
