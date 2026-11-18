@@ -891,8 +891,13 @@ extension LCAppSettingsView : LCContainerViewDelegate {
     }
     
     func resyncContainer(container: LCContainer) {
-        model.syncLinkedContainer(container)
-        model.objectWillChange.send()
+        do {
+            try model.syncLinkedContainer(container)
+            model.objectWillChange.send()
+        } catch {
+            errorInfo = error.localizedDescription
+            errorShow = true
+        }
     }
     
     func getSettingsBundle() -> Bundle? {
@@ -964,6 +969,11 @@ extension LCAppSettingsView : LCSelectContainerViewDelegate {
 
 extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
     func createLinkedContainer(source: LCContainer, displayName: String, mode: Int, antLegionResourcesOnly: Bool) async {
+        guard mode != 1 || antLegionResourcesOnly else {
+            errorInfo = "Symlink cần bật ‘Ant Legion — chỉ lấy tài nguyên’ để tránh dùng chung dữ liệu đăng nhập."
+            errorShow = true
+            return
+        }
         let newName = NSUUID().uuidString
         let fm = FileManager.default
         let dest: URL
@@ -1057,10 +1067,6 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
         appInfo.containers = model.uiContainers
         newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: freeKeyChainGroup)
         
-        if !isClone {
-            // Synchronize all symlinks and version metadata from source for symlink mode
-            model.syncLinkedContainer(newContainer)
-        }
         model.objectWillChange.send()
     }
 }

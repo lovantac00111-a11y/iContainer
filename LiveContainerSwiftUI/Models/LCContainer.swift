@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import CryptoKit
 
 class LCContainer : ObservableObject, Hashable {
     @Published var folderName : String
@@ -223,15 +224,39 @@ class LCContainer : ObservableObject, Hashable {
         isClone = infoDict["isClone"] as? Bool ?? false
     }
     
+    private static func resourceSHA256(at file: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+            hash.update(data: chunk)
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     static func antLegionResourceReport(at root: URL) -> String {
         let fm = FileManager.default
-        var lines = ["Ant Legion resource diagnostics v1"]
+        var lines = ["Ant Legion resource diagnostics v2"]
+        if let info = NSDictionary(contentsOf: root.appendingPathComponent("LCContainerInfo.plist")) {
+            lines.append("Isolation: keychainGroup=\(info["keychainGroupId"] ?? "missing"), appGroup=\(info["isolateAppGroup"] ?? false), spoofIDFV=\(info["spoofIdentifierForVendor"] ?? false)")
+            if let identifier = info["spoofedIdentifierForVendor"] as? String {
+                let hash = SHA256.hash(data: Data(identifier.utf8)).map { String(format: "%02x", $0) }.joined()
+                lines.append("IDFV SHA256=\(hash)")
+            }
+        }
+        for path in ["Documents", "Documents/local", "Library", "Library/Preferences",
+                     "Library/Application Support", "Library/Caches", "Library/Cookies", "Library/WebKit", "LCAppGroup"] {
+            let url = root.appendingPathComponent(path).standardizedFileURL
+            let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+            lines.append("Private storage \(path): exists=\(fm.fileExists(atPath: url.path)), redirected=\(url.path != resolved.path)")
+        }
         let paths = ["Documents/ABAsset", "Documents/CustomDatas", "Documents/AB",
                      "Documents/CSDll", "Documents/DynamicDown", "Library/UnityCache"]
         for path in paths {
             let directory = root.appendingPathComponent(path).resolvingSymlinksInPath()
             var files = 0, links = 0, unreadable = 0
             var bytes: Int64 = 0
+            var fingerprints: [String] = []
             guard let enumerator = fm.enumerator(at: directory,
                 includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey],
                 errorHandler: { _, _ in unreadable += 1; return true }) else {
@@ -246,10 +271,16 @@ class LCContainer : ObservableObject, Hashable {
                     if values.isRegularFile == true {
                         files += 1
                         bytes += Int64(values.fileSize ?? 0)
+                        let relativePath = String(file.path.dropFirst(directory.path.count + 1))
+                        let digest = try resourceSHA256(at: file.resolvingSymlinksInPath())
+                        fingerprints.append("\(relativePath)\t\(digest)")
                     }
                 } catch { unreadable += 1 }
             }
             lines.append("\(path): files=\(files), bytes=\(bytes), links=\(links), readErrors=\(unreadable)")
+            let treeHash = SHA256.hash(data: Data(fingerprints.sorted().joined(separator: "\n").utf8))
+                .map { String(format: "%02x", $0) }.joined()
+            lines.append("  contentSHA256=\(treeHash), complete=\(unreadable == 0 && fingerprints.count == files)")
         }
         for path in ["Documents/local/LastGameVersion.bin", "Documents/ABAsset/ABAsset",
                      "Documents/ABAsset/Version.txt", "Documents/ABAsset/PackageVersion.txt",
@@ -257,6 +288,9 @@ class LCContainer : ObservableObject, Hashable {
             let file = root.appendingPathComponent(path).resolvingSymlinksInPath()
             let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
             lines.append("\(path): present=\(values?.isRegularFile == true), bytes=\(values?.fileSize ?? 0)")
+            if values?.isRegularFile == true {
+                lines.append("  SHA256=\((try? resourceSHA256(at: file)) ?? "READ ERROR")")
+            }
         }
         let catalog = root.appendingPathComponent("Documents/ABAsset/PackageVersion.txt")
         if let data = try? Data(contentsOf: catalog),
@@ -277,10 +311,18 @@ class LCContainer : ObservableObject, Hashable {
         }
         let preferenceFiles = (try? fm.contentsOfDirectory(at: root.appendingPathComponent("Library/Preferences"),
                                                          includingPropertiesForKeys: nil)) ?? []
-        let versionCount = preferenceFiles.filter {
-            (NSDictionary(contentsOf: $0)?["currUnityVersion"] as? String)?.isEmpty == false
-        }.count
-        lines.append("Preferences containing currUnityVersion: \(versionCount)")
+        for file in preferenceFiles.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            where file.pathExtension == "plist" {
+            guard let dict = NSDictionary(contentsOf: file),
+                  let version = dict["currUnityVersion"] as? String else { continue }
+            // Only report the engine version, never authentication preferences.
+            lines.append("Unity preference: domain=\(file.deletingPathExtension().lastPathComponent), currUnityVersion=\(version)")
+        }
+        let versionTime = root.appendingPathComponent("Documents/ABAsset/VersionTime.txt")
+        if let data = try? Data(contentsOf: versionTime), data.count <= 64,
+           let value = String(data: data, encoding: .utf8) {
+            lines.append("VersionTime=\(value.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -289,40 +331,34 @@ class LCContainer : ObservableObject, Hashable {
         let markerPath = "Documents/local/LastGameVersion.bin"
         let sourceMarker = source.appendingPathComponent(markerPath).resolvingSymlinksInPath()
         let destinationMarker = destination.appendingPathComponent(markerPath)
-        if fm.fileExists(atPath: sourceMarker.path) {
-            try? fm.createDirectory(at: destinationMarker.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? fm.removeItem(at: destinationMarker)
-            try? fm.copyItem(at: sourceMarker, to: destinationMarker)
+        if !fm.fileExists(atPath: destinationMarker.path), fm.fileExists(atPath: sourceMarker.path) {
+            try fm.createDirectory(at: destinationMarker.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(contentsOf: sourceMarker).write(to: destinationMarker, options: .atomic)
         }
 
         let preferences = source.appendingPathComponent("Library/Preferences")
         guard fm.fileExists(atPath: preferences.path) else { return }
-        for file in (try? fm.contentsOfDirectory(at: preferences, includingPropertiesForKeys: nil)) ?? []
+        for file in try fm.contentsOfDirectory(at: preferences, includingPropertiesForKeys: nil)
             where file.pathExtension == "plist" {
-            guard let values = NSDictionary(contentsOf: file) as? [String: Any] else { continue }
+            let sourceData = try Data(contentsOf: file)
+            guard let values = try PropertyListSerialization.propertyList(from: sourceData, format: nil) as? [String: Any],
+                  let version = values["currUnityVersion"] as? String, !version.isEmpty else { continue }
             let target = destination.appendingPathComponent("Library/Preferences").appendingPathComponent(file.lastPathComponent)
             var targetValues: [String: Any] = [:]
-            if fm.fileExists(atPath: target.path),
-               let data = try? Data(contentsOf: target),
-               let existing = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] {
+            if fm.fileExists(atPath: target.path) {
+                let data = try Data(contentsOf: target)
+                guard let existing = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                    throw NSError(domain: "AntLegionResources", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Invalid destination preferences: \(file.lastPathComponent)"])
+                }
                 targetValues = existing
             }
-            
-            // Copy non-account engine & version keys so game knows data is updated
-            for (key, val) in values {
-                let lowerKey = key.lowercased()
-                let isAccountKey = lowerKey.contains("token") || lowerKey.contains("account") ||
-                                   lowerKey.contains("login") || lowerKey.contains("session") ||
-                                   lowerKey.contains("password") || lowerKey.contains("auth") ||
-                                   lowerKey.contains("deviceid") || lowerKey.contains("guestid")
-                if !isAccountKey {
-                    targetValues[key] = val
-                }
-            }
-            try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if let data = try? PropertyListSerialization.data(fromPropertyList: targetValues, format: .binary, options: 0) {
-                try? data.write(to: target, options: .atomic)
-            }
+            // Bootstrap only the known engine marker. Unknown keys may identify an account.
+            guard targetValues["currUnityVersion"] == nil else { continue }
+            targetValues["currUnityVersion"] = version
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try PropertyListSerialization.data(fromPropertyList: targetValues, format: .binary, options: 0)
+            try data.write(to: target, options: .atomic)
         }
     }
 
@@ -353,33 +389,61 @@ class LCContainer : ObservableObject, Hashable {
 
     static func createAntLegionResources(from source: URL, at destination: URL, clone: Bool) throws {
         let fm = FileManager.default
-        let resourceFolders = [
-            "Documents/ABAsset",
-            "Documents/CustomDatas",
-            "Documents/AB",
-            "Documents/CSDll",
-            "Documents/DynamicDown",
-            "Library/UnityCache"
+        // A clone can contain symlinks or files written after its creation.
+        // Select known asset files, not entire trees inherited from that clone.
+        let patterns = [
+            #"^Documents/ABAsset/(?:[0-9a-fA-F]{32}\.assetbundles|ABAsset|Version\.txt|PackageVersion\.txt|VersionTime\.txt)$"#,
+            #"^Documents/CustomDatas/OpenPlot\.mp4$"#,
+            #"^Documents/CustomDatas/Audio/GeneratedSoundBanks/(?:iOS|iPhone)/(?:[A-Za-z0-9_.-]+\.(?:bnk|wem|json)|Media/[0-9]+\.wem|(?:PlatformInfo|PluginInfo|SoundbanksInfo)\.xml)$"#
         ]
-        
+        var assets: [(path: String, source: URL)] = []
+        // Walk through linked directories as well, but reject cycles. Only the
+        // original relative path determines whether a resolved file is an asset.
+        func collect(_ directory: URL, relativePath: String, ancestors: Set<String>) throws {
+            let resolved = directory.resolvingSymlinksInPath().standardizedFileURL
+            guard !ancestors.contains(resolved.path) else {
+                throw "Phát hiện vòng lặp Symlink trong tài nguyên nguồn: \(relativePath)"
+            }
+            var visited = ancestors
+            visited.insert(resolved.path)
+            for item in try fm.contentsOfDirectory(at: resolved, includingPropertiesForKeys: nil) {
+                let path = relativePath + "/" + item.lastPathComponent
+                let target = item.resolvingSymlinksInPath()
+                let values = try target.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+                if values.isDirectory == true {
+                    try collect(target, relativePath: path, ancestors: visited)
+                } else if values.isRegularFile == true,
+                          patterns.contains(where: { path.range(of: $0, options: .regularExpression) != nil }) {
+                    assets.append((path, target))
+                }
+            }
+        }
+        for path in ["Documents/ABAsset", "Documents/CustomDatas"] {
+            let directory = source.appendingPathComponent(path)
+            if fm.fileExists(atPath: directory.path) {
+                try collect(directory, relativePath: path, ancestors: [])
+            }
+        }
+        guard assets.contains(where: { $0.path.hasSuffix(".assetbundles") }) else {
+            throw "Nguồn không có AssetBundle Ant Legion phù hợp. Hãy kiểm tra báo cáo tài nguyên của container nguồn."
+        }
         try fm.createDirectory(at: destination, withIntermediateDirectories: false)
         do {
             for folder in ["Documents/local", "Library/Preferences", "tmp"] {
                 try fm.createDirectory(at: destination.appendingPathComponent(folder), withIntermediateDirectories: true)
             }
-            
-            for folderPath in resourceFolders {
-                let sourceFolder = source.appendingPathComponent(folderPath).resolvingSymlinksInPath()
-                guard fm.fileExists(atPath: sourceFolder.path) else { continue }
-                let destFolder = destination.appendingPathComponent(folderPath)
-                try fm.createDirectory(at: destFolder.deletingLastPathComponent(), withIntermediateDirectories: true)
+            for asset in assets {
+                let target = destination.appendingPathComponent(asset.path)
+                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if clone {
-                    try? fm.copyItem(at: sourceFolder, to: destFolder)
+                    // Copy the resolved file so a clone never inherits the source's links.
+                    try fm.copyItem(at: asset.source, to: target)
                 } else {
-                    try? fm.createSymbolicLink(at: destFolder, withDestinationURL: sourceFolder)
+                    // Link only this asset; new files in the source stay private.
+                    try fm.createSymbolicLink(at: target, withDestinationURL: asset.source)
                 }
             }
-            
+
             try prepareAntLegionResourceMetadata(from: source, at: destination)
         } catch {
             try? fm.removeItem(at: destination)

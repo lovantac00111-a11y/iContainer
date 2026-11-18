@@ -251,7 +251,7 @@ class LCAppModel: ObservableObject, Hashable {
         let currentDataFolder = containerFolderName ?? uiSelectedContainer?.folderName
         
         if let currentContainer = uiSelectedContainer, currentContainer.isLinked {
-            syncLinkedContainer(currentContainer)
+            try syncLinkedContainer(currentContainer)
         }
         
         let classicMode = appInfo.defaultClassicMode
@@ -292,9 +292,10 @@ class LCAppModel: ObservableObject, Hashable {
         }
         
         if let currentContainer = uiSelectedContainer,
+           currentContainer.antLegionResourcesOnly,
            let sourceFolderName = currentContainer.linkedSourceFolderName,
            let source = uiContainers.first(where: { $0.folderName == sourceFolderName }) {
-            try? LCContainer.prepareAntLegionResourceMetadata(from: source.containerURL, at: currentContainer.containerURL)
+            try LCContainer.prepareAntLegionResourceMetadata(from: source.containerURL, at: currentContainer.containerURL)
         }
 
         // find a free lc to run non-multitasking shared app. If none, ask user if they want to terminate all multitasking apps
@@ -565,114 +566,14 @@ class LCAppModel: ObservableObject, Hashable {
         }
     }
     
-    func syncLinkedContainer(_ container: LCContainer) {
-        // Resource-only links are created individually. Never link the whole sandbox.
-        if container.antLegionResourcesOnly { return }
-        guard let sourceFolderName = container.linkedSourceFolderName,
-              let source = uiContainers.first(where: { $0.folderName == sourceFolderName }) else {
-            return
+    func syncLinkedContainer(_ container: LCContainer) throws {
+        guard container.isLinked else { return }
+        // Existing broad links can expose SDK sessions outside Preferences/Keychain.
+        // Do not mutate them or claim they are repaired by changing the flag.
+        guard container.antLegionResourcesOnly else {
+            throw "Container Symlink cũ dùng chung dữ liệu đăng nhập. Hãy tạo container mới từ nguồn tin cậy và bật ‘Ant Legion — chỉ lấy tài nguyên’. Dữ liệu cũ được giữ nguyên."
         }
-        let fm = FileManager.default
-        let dest = container.containerURL
-        let sourceURL = source.containerURL
-        
-        let sourceDocs = sourceURL.appendingPathComponent("Documents")
-        let sourceLibrary = sourceURL.appendingPathComponent("Library")
-        let sourceAppSupport = sourceLibrary.appendingPathComponent("Application Support")
-        let sourceCaches = sourceLibrary.appendingPathComponent("Caches")
-        
-        // Ensure source subdirectories exist
-        if !fm.fileExists(atPath: sourceDocs.path) {
-            try? fm.createDirectory(at: sourceDocs, withIntermediateDirectories: true)
-        }
-        if !fm.fileExists(atPath: sourceLibrary.path) {
-            try? fm.createDirectory(at: sourceLibrary, withIntermediateDirectories: true)
-        }
-        if !fm.fileExists(atPath: sourceAppSupport.path) {
-            try? fm.createDirectory(at: sourceAppSupport, withIntermediateDirectories: true)
-        }
-        if !fm.fileExists(atPath: sourceCaches.path) {
-            try? fm.createDirectory(at: sourceCaches, withIntermediateDirectories: true)
-        }
-        
-        // Ensure dest Library and Preferences exist
-        let destLibrary = dest.appendingPathComponent("Library")
-        let destPreferences = destLibrary.appendingPathComponent("Preferences")
-        try? fm.createDirectory(at: destPreferences, withIntermediateDirectories: true)
-        
-        // Helper to safely ensure path is a symlink pointing to target
-        func ensureSymlink(at linkUrl: URL, pointingTo targetUrl: URL) {
-            let path = linkUrl.path
-            // Safety guard: never touch target path
-            guard path != targetUrl.path && path != targetUrl.standardized.path else { return }
-            
-            // Check if it's already a symlink using lstat (does NOT follow symlink)
-            var statBuf = stat()
-            if lstat(path, &statBuf) == 0 {
-                let isSymlink = (statBuf.st_mode & S_IFMT) == S_IFLNK
-                if isSymlink {
-                    if let destPath = try? fm.destinationOfSymbolicLink(atPath: path),
-                       (destPath == targetUrl.path || destPath == targetUrl.standardized.path) {
-                        return // Already correctly linked
-                    }
-                    // ONLY remove the symlink itself using POSIX unlink (IMPOSSIBLE to delete target directory)
-                    unlink(path)
-                } else {
-                    // It is a real directory or file, NEVER delete it
-                    return
-                }
-            }
-            
-            try? fm.createSymbolicLink(at: linkUrl, withDestinationURL: targetUrl)
-        }
-        
-        // 1. Link Documents subfolders instead of the whole Documents folder
-        let destDocs = dest.appendingPathComponent("Documents")
-        if !fm.fileExists(atPath: destDocs.path) {
-            try? fm.createDirectory(at: destDocs, withIntermediateDirectories: true)
-        }
-        
-        let privateDocFolders: Set<String> = ["local", "user", "users", "save", "saves", "account", "accounts", "profile", "profiles"]
-        if let docsContents = try? fm.contentsOfDirectory(at: sourceDocs, includingPropertiesForKeys: nil) {
-            for item in docsContents {
-                let name = item.lastPathComponent
-                if !privateDocFolders.contains(name.lowercased()) {
-                    ensureSymlink(at: destDocs.appendingPathComponent(name), pointingTo: item)
-                }
-            }
-        }
-        
-        // 2. Link Library/Application Support & Library/Caches
-        ensureSymlink(at: destLibrary.appendingPathComponent("Application Support"), pointingTo: sourceAppSupport)
-        ensureSymlink(at: destLibrary.appendingPathComponent("Caches"), pointingTo: sourceCaches)
-        
-        // Session storage must remain private for newly linked containers.
-        let privateLibraryDirectories: Set<String> = ["Preferences", "Cookies", "WebKit", "HTTPStorages"]
-
-        // 3. Link other resource directories, excluding known session storage.
-        if let libContents = try? fm.contentsOfDirectory(at: sourceLibrary, includingPropertiesForKeys: nil) {
-            for item in libContents {
-                let name = item.lastPathComponent
-                if privateLibraryDirectories.contains(name) || name == "Application Support" || name == "Caches" {
-                    continue
-                }
-                ensureSymlink(at: destLibrary.appendingPathComponent(name), pointingTo: item)
-            }
-        }
-        
-        // 4. Link any extra custom folders at root of container
-        if let rootContents = try? fm.contentsOfDirectory(at: sourceURL, includingPropertiesForKeys: nil) {
-            for item in rootContents {
-                let name = item.lastPathComponent
-                if name == "Documents" || name == "Library" || name == "tmp" || name == "LCAppGroup" || name == "LCContainerInfo.plist" {
-                    continue
-                }
-                ensureSymlink(at: dest.appendingPathComponent(name), pointingTo: item)
-            }
-        }
-        
-        // 5. Sync version metadata so destination recognizes downloaded assets
-        try? LCContainer.prepareAntLegionResourceMetadata(from: sourceURL, at: dest)
+        // Resource links are created with the container; never expand to sandbox links.
     }
     
     static func copy(fromApp: LCAppModel, toAppInfo: LCAppInfo) {

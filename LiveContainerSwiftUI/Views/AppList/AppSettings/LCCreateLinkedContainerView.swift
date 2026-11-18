@@ -59,7 +59,12 @@ struct LCCreateLinkedContainerView: View {
                 Section {
                     Toggle("Ant Legion — chỉ lấy tài nguyên", isOn: $antLegionResourcesOnly)
                 } footer: {
-                    Text("Dùng ABAsset, âm thanh và OpenPlot.mp4. Container mới có dữ liệu đăng nhập riêng; game có thể tải thêm tài nguyên.")
+                    if creationMode == 1 && !antLegionResourcesOnly {
+                        Text("Symlink cần bật ‘Chỉ lấy tài nguyên’. Liên kết toàn bộ dữ liệu sẽ dùng chung cả phiên đăng nhập.")
+                            .foregroundColor(.red)
+                    } else {
+                        Text("Dùng các thư mục tài nguyên Ant Legion. Container mới có dữ liệu đăng nhập riêng; game có thể tải thêm tài nguyên.")
+                    }
                 }
 
                 Section {
@@ -102,14 +107,15 @@ struct LCCreateLinkedContainerView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("lc.common.done".loc) {
                         let trimmed = newContainerName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty, selectedSourceIndex < containers.count else { return }
+                        guard !trimmed.isEmpty, containers.indices.contains(selectedSourceIndex),
+                              creationMode != 1 || antLegionResourcesOnly else { return }
                         let source = containers[selectedSourceIndex]
                         isPresent = false
                         Task {
                             await delegate.createLinkedContainer(source: source, displayName: trimmed, mode: creationMode, antLegionResourcesOnly: antLegionResourcesOnly)
                         }
                     }
-                    .disabled(newContainerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || containers.isEmpty)
+                    .disabled(newContainerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || containers.isEmpty || (creationMode == 1 && !antLegionResourcesOnly))
                 }
             }
         }
