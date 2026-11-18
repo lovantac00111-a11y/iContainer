@@ -53,6 +53,7 @@ struct LCSettingsView: View {
     @AppStorage("LCStrictHiding", store: LCUtils.appGroupUserDefault) var strictHiding = false
     @AppStorage("dynamicColors", store: LCUtils.appGroupUserDefault) var dynamicColors = true
     @AppStorage("darkModeIcon", store: LCUtils.appGroupUserDefault) var darkModeIcon = false
+    @AppStorage("LCShowContainersUnderBanner", store: LCUtils.appGroupUserDefault) var showContainersUnderBanner = true
     
     @AppStorage("LCSideJITServerAddress", store: LCUtils.appGroupUserDefault) var sideJITServerAddress : String = ""
     @AppStorage("LCDeviceUDID", store: LCUtils.appGroupUserDefault) var deviceUDID: String = ""
@@ -220,11 +221,13 @@ struct LCSettingsView: View {
                             Text("lc.settings.darkModeIcon".loc)
                         }
                     }
-                    
+                    Toggle(isOn: $showContainersUnderBanner) {
+                        Text("Hiện danh sách containers dưới ứng dụng")
+                    }
                 } header: {
                     Text("lc.settings.interface".loc)
                 } footer: {
-                    Text("lc.settings.dynamicColors.desc".loc)
+                    Text("Hiển thị thanh chuyển đổi nhanh các container con ngay bên dưới banner ứng dụng.")
                 }
                 Section{
                     Toggle(isOn: $frameShortIcon) {

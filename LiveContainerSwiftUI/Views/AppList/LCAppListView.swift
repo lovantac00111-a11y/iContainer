@@ -80,6 +80,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     
     @AppStorage("LCMultitaskMode", store: LCUtils.appGroupUserDefault) var multitaskMode: MultitaskMode = .virtualWindow
     @AppStorage("darkModeIcon", store: LCUtils.appGroupUserDefault) private var darkModeIcon = false
+    @AppStorage("LCShowContainersUnderBanner", store: LCUtils.appGroupUserDefault) private var showContainersUnderBanner = true
     
     @State private var isViewAppeared = false
     
@@ -131,9 +132,22 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 })
                 .hidden()
                 
-                LazyVStack {
+                LazyVStack(spacing: 12) {
                     ForEach(filteredApps, id: \.self) { app in
-                        LCAppBanner(appModel: app, delegate: self)
+                        VStack(alignment: .leading, spacing: 6) {
+                            LCAppBanner(appModel: app, delegate: self)
+                            if showContainersUnderBanner && app.uiContainers.count > 1 {
+                                LCAppContainersBar(
+                                    app: app,
+                                    onLaunch: { container in
+                                        runAppWithContainer(app: app, container: container)
+                                    },
+                                    onOpenSettings: {
+                                        openNavigationView(view: AnyView(LCAppSettingsView(model: app)))
+                                    }
+                                )
+                            }
+                        }
                     }
                     .transition(.scale)
                 }
@@ -143,7 +157,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 VStack {
                     if LCUtils.appGroupUserDefault.bool(forKey: "LCStrictHiding") {
                         if sharedModel.isHiddenAppUnlocked {
-                            LazyVStack {
+                            LazyVStack(spacing: 12) {
                                 HStack {
                                     Text("lc.appList.hiddenApps".loc)
                                         .font(.system(.title2).bold())
@@ -151,7 +165,20 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                                 }
                                 
                                 ForEach(filteredHiddenApps, id: \.self) { app in
-                                    LCAppBanner(appModel: app, delegate: self)
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        LCAppBanner(appModel: app, delegate: self)
+                                        if showContainersUnderBanner && app.uiContainers.count > 1 {
+                                            LCAppContainersBar(
+                                                app: app,
+                                                onLaunch: { container in
+                                                    runAppWithContainer(app: app, container: container)
+                                                },
+                                                onOpenSettings: {
+                                                    openNavigationView(view: AnyView(LCAppSettingsView(model: app)))
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
                                 .transition(.scale)
                                 
@@ -1124,6 +1151,33 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                     } else {
                         UIApplication.shared.open(url)
                     }
+                }
+            }
+        }
+    }
+
+    private func runAppWithContainer(app: LCAppModel, container: LCContainer) {
+        app.uiSelectedContainer = container
+        Task {
+            if app.appInfo.isLocked && !DataManager.shared.model.isHiddenAppUnlocked {
+                do {
+                    if !(try await LCUtils.authenticateUser()) {
+                        return
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self.errorInfo = error.localizedDescription
+                        self.errorShow = true
+                    }
+                    return
+                }
+            }
+            do {
+                try await app.runApp()
+            } catch {
+                DispatchQueue.main.async {
+                    self.errorInfo = error.localizedDescription
+                    self.errorShow = true
                 }
             }
         }
