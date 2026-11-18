@@ -2,14 +2,18 @@ name: Xcode - Build
 
 on: 
   push:
+    branches:
+      - main
   pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs: 
       release__nightly:
         description: Publish IPA and SideStore source to Releases (optional)
         type: boolean
         required: false
-        default: false
+        default: true
 
 jobs:
   build:
