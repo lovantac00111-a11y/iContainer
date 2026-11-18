@@ -104,7 +104,7 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
     
     enum CodingKeys: String, CodingKey {
         case version
-        case buildVersion = "buildNumber"
+        case buildVersion
         case date
         case localizedDescription
         case downloadURL
@@ -449,6 +449,11 @@ enum AltStoreSourceLoader {
     
     private static func parseDate(_ value: String?) -> Date? {
         guard let value else { return nil }
+        let fractionalFormatter = ISO8601DateFormatter()
+        fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractionalFormatter.date(from: value) {
+            return date
+        }
         if let isoDate = ISO8601DateFormatter().date(from: value) {
             return isoDate
         }

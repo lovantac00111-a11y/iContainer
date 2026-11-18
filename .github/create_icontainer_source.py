@@ -24,7 +24,7 @@ def generate(ipa, repository, tag, commit):
     if '$(' in bundle:
         raise ValueError('Unresolved bundle identifier')
     url = f'https://github.com/{repository}/releases/download/{quote(tag, safe="")}/{quote(ipa.name, safe="")}'
-    date = datetime.now(timezone.utc).isoformat()
+    date = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
     description = f'iContainer build {build} ({commit[:7]})'
     entry = dict(version=version, buildVersion=build, date=date,
                  localizedDescription=description, downloadURL=url, size=ipa.stat().st_size,
