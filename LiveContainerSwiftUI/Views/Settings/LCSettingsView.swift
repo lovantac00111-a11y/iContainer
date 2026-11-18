@@ -148,6 +148,18 @@ struct LCSettingsView: View {
                     }
                 }
                 
+                if UserDefaults.sideStoreExist() {
+                    Section {
+                        Button {
+                            LCUtils.openSideStore()
+                        } label: {
+                            Label("Cập nhật iContainer", systemImage: "arrow.down.circle")
+                        }
+                    } footer: {
+                        Text("Mở SideStore tích hợp, vào My Apps để kiểm tra và cài bản cập nhật iContainer.")
+                    }
+                }
+
                 Section {
                     NavigationLink {
                         LCAutoRefreshView()

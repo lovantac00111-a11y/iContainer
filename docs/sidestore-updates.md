@@ -5,7 +5,11 @@ After this change is pushed to the default branch, a successful build publishes
 
 https://github.com/lovantac009988-afk/iContainer/releases/download/icontainer-source/icontainer-source.json
 
-Add that URL in the built-in SideStore's Sources screen. Install/update the
+The bundled SideStore uses this URL as its default source through
+`SideStoreSource_hook_altStoreSourceURL`. Settings → “Cập nhật iContainer” opens
+the bundled SideStore; use My Apps to check/install updates. Existing SideStore
+databases may retain the old source: add the URL in Sources once if necessary.
+Install/update the
 iContainer + SideStore entry using the same Apple account and keep extensions.
 Do not delete the existing app. If the existing installation is not associated
 with this source, install its entry once to associate it.
