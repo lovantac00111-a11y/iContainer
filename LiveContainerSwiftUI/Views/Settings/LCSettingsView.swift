@@ -33,6 +33,8 @@ enum JITEnablerType : Int, CaseIterable, Identifiable {
 }
 
 struct LCSettingsView: View {
+    @StateObject private var hostPiP = LCHostPiPManager.shared
+    @EnvironmentObject private var hostSceneDelegate: SceneDelegate
     @State var errorShow = false
     @State var errorInfo = ""
     @State var successShow = false
@@ -148,6 +150,24 @@ struct LCSettingsView: View {
                     }
                 }
                 
+                Section {
+                    Button {
+                        if hostPiP.isActive || hostPiP.isPreparing {
+                            hostPiP.stop()
+                        } else {
+                            hostPiP.start(window: hostSceneDelegate.window)
+                        }
+                    } label: {
+                        Label(hostPiP.isActive ? "Dừng PiP iContainer" : (hostPiP.isPreparing ? "Hủy mở PiP iContainer" : "PiP iContainer (thử nghiệm)"),
+                              systemImage: hostPiP.isActive ? "pip.exit" : "pip.enter")
+                    }
+                    if let error = hostPiP.lastError {
+                        Text(error).font(.footnote).foregroundColor(.red)
+                    }
+                } footer: {
+                    Text("Hiển thị ảnh giao diện iContainer và đồng hồ trong PiP. Ảnh được giữ nguyên khi xuống nền; đồng hồ giúp kiểm tra tiến trình còn chạy. Không nhận thao tác chạm và không bảo đảm game/Auto Click tiếp tục khi khóa màn hình.")
+                }
+
                 if UserDefaults.sideStoreExist() {
                     Section {
                         Button {

@@ -13,6 +13,7 @@ public final class DownloadHelper : ObservableObject {
     @Published var totalSize : Int64 = 0
     @Published var isDownloading = false
     @Published var cancelled = false
+    @Published var isMinimized = false
     private var downloadTask: URLSessionDownloadTask?
     private var continuation: UnsafeContinuation<(), Never>?
     private var activeDownloadID: UUID?
@@ -21,8 +22,12 @@ public final class DownloadHelper : ObservableObject {
         var ansError: Error? = nil
         let downloadID = UUID()
 
-        await MainActor.run {
+        try await MainActor.run {
+            guard !isDownloading else {
+                throw NSError(domain: "Download", code: 1, userInfo: [NSLocalizedDescriptionKey: "Đang có một lượt tải. Hãy chờ hoàn tất hoặc hủy lượt tải hiện tại."])
+            }
             cancelled = false
+            isMinimized = false
             
             downloadProgress = 0.0
             downloadedSize = 0
@@ -89,35 +94,43 @@ public final class DownloadHelper : ObservableObject {
 }
 
 struct DownloadAlert : View {
-    @StateObject var helper : DownloadHelper
+    @ObservedObject var helper : DownloadHelper
     var body: some View {
-        
-        Color.black.opacity(0.2) // Semi-transparent grey background
-            .edgesIgnoringSafeArea(.all) // Covers entire screen
-        
-        VStack {
-            Text("lc.download.downloading".loc)
-                .font(.headline)
-                .padding(.top)
-            
-            ProgressView(value: helper.downloadProgress, total: 1)
-                .padding()
-            
-            Text("\(formatBytes(helper.downloadedSize)) / \(formatBytes(helper.totalSize))")
-                .font(.subheadline)
-                .padding(.bottom)
-            
-            Button(action: cancelDownload) {
-                Text("lc.common.cancel".loc)
-                    .foregroundColor(.red)
+        ZStack {
+            Color.black.opacity(0.2) // Semi-transparent grey background
+                .edgesIgnoringSafeArea(.all) // Covers entire screen
+
+            VStack {
+                Text("lc.download.downloading".loc)
+                    .font(.headline)
+                    .padding(.top)
+
+                ProgressView(value: helper.downloadProgress, total: 1)
+                    .padding()
+
+                Text("\(formatBytes(helper.downloadedSize)) / \(formatBytes(helper.totalSize))")
+                    .font(.subheadline)
                     .padding(.bottom)
+
+                HStack(spacing: 32) {
+                    Button {
+                        withAnimation { helper.isMinimized = true }
+                    } label: {
+                        Label("Thu gọn", systemImage: "arrow.down.right.and.arrow.up.left")
+                    }
+                    Button(action: cancelDownload) {
+                        Text("lc.common.cancel".loc)
+                            .foregroundColor(.red)
+                    }
+                }
+                .padding(.bottom)
             }
+            .frame(width: 300)
+            .background(Color(UIColor.secondarySystemBackground))
+            .cornerRadius(12)
+            .shadow(radius: 10)
+            .padding()
         }
-        .frame(width: 300)
-        .background(Color(UIColor.secondarySystemBackground))
-        .cornerRadius(12)
-        .shadow(radius: 10)
-        .padding()
     }
     
     private func formatBytes(_ bytes: Int64) -> String {
@@ -134,21 +147,52 @@ struct DownloadAlert : View {
 
 public struct DownloadAlertModifier: ViewModifier {
     @ObservedObject var helper : DownloadHelper
-    @State var show = false
     
     public func body(content: Content) -> some View {
 
         ZStack {
             content
-            if show {
+            if helper.isDownloading && !helper.isMinimized {
                 DownloadAlert(helper: helper)
                 
             }
             
         }
-        .onChange(of: helper.isDownloading) { newVal in
-            withAnimation(.easeInOut(duration: 0.1)) {
-                show = newVal
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if helper.isDownloading && helper.isMinimized {
+                HStack(spacing: 16) {
+                    Button {
+                        withAnimation { helper.isMinimized = false }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack {
+                                Image(systemName: "arrow.down.circle")
+                                Text("lc.download.downloading".loc)
+                                Spacer()
+                                Text(helper.totalSize > 0 ? "\(Int(helper.downloadProgress * 100))%" : "…")
+                                    .monospacedDigit()
+                            }
+                            ProgressView(value: helper.downloadProgress, total: 1)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Mở tiến độ tải")
+
+                    Button(role: .destructive) {
+                        helper.cancel()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title2)
+                    }
+                    .accessibilityLabel("lc.common.cancel".loc)
+                }
+                .font(.subheadline)
+                .padding(12)
+                .background(Color(UIColor.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .padding(.horizontal)
+                .padding(.vertical, 6)
             }
         }
     }
