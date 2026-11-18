@@ -5,6 +5,9 @@
 #import <LocalAuthentication/LocalAuthentication.h>
 #import "Localization.h"
 #import "AutoClicker.h"
+#import "../LiveContainer/AutoClickerNotification.h"
+#import <notify.h>
+#import <unistd.h>
 
 UIInterfaceOrientation LCOrientationLock = UIInterfaceOrientationUnknown;
 NSMutableArray<NSString*>* LCSupportedUrlSchemes = nil;
@@ -42,6 +45,14 @@ static void UIKitGuestHooksInit() {
 
     }
     
+    // Register even when launch-time Auto Click is disabled, so the window menu
+    // can show it later without restarting the guest.
+    static int autoClickerNotificationToken;
+    notify_register_dispatch(LCAutoClickerToggleNotificationName(getpid()).UTF8String,
+                             &autoClickerNotificationToken, dispatch_get_main_queue(), ^(int token) {
+        [LCAutoClicker.shared toggleAutoClicker];
+    });
+
     if ([NSUserDefaults.guestAppInfo[@"enableAutoClicker"] boolValue]) {
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
                                                           object:nil

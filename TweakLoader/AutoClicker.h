@@ -13,5 +13,6 @@
 + (instancetype)shared;
 - (void)showAutoClicker;
 - (void)hideAutoClicker;
+- (void)toggleAutoClicker;
 
 @end

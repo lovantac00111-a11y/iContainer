@@ -7,6 +7,8 @@
 #import "VirtualWindowsHostView.h"
 #import "../LiveContainer/Localization.h"
 #import "utils.h"
+#import "../LiveContainer/AutoClickerNotification.h"
+#import <notify.h>
 
 // The app content keeps a portrait 9:20 ratio; window controls sit outside it.
 static const CGFloat LCWindowContentAspectRatio = 9.0 / 20.0;
@@ -89,7 +91,12 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     UIBarButtonItem *closeButton = [[UIBarButtonItem alloc] initWithImage:closeImage style:UIBarButtonItemStylePlain target:self action:@selector(closeWindow)];
     closeButton.tintColor = [UIColor systemRedColor];
     
-    NSArray *barButtonItems = @[closeButton, self.maximizeButton, minimizeButton];
+    UIImage *autoClickerImage = [[UIImage systemImageNamed:@"hand.tap"] imageWithConfiguration:minimizeConfig];
+    UIBarButtonItem *autoClickerButton = [[UIBarButtonItem alloc] initWithImage:autoClickerImage style:UIBarButtonItemStylePlain target:self action:@selector(toggleAutoClicker)];
+    autoClickerButton.tintColor = [UIColor systemBlueColor];
+    autoClickerButton.accessibilityLabel = @"lc.multitask.toggleAutoClicker".loc;
+
+    NSArray *barButtonItems = @[closeButton, self.maximizeButton, minimizeButton, autoClickerButton];
     if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
         // resize handle overlaps the close button, so put the buttons on the left
         self.navigationItem.leftBarButtonItems = barButtonItems;
@@ -102,6 +109,13 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     });
 
     return self;
+}
+
+- (void)toggleAutoClicker {
+    int pid = self.appSceneVC.pid;
+    if (pid > 0 && self.appSceneVC.isAppRunning) {
+        notify_post(LCAutoClickerToggleNotificationName(pid).UTF8String);
+    }
 }
 
 - (void)setupDecoratedView {

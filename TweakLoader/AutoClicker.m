@@ -66,11 +66,14 @@
 @property (nonatomic, assign) NSInteger intervalMs;
 @property (nonatomic, strong) UILabel *label;
 @property (nonatomic, assign) CGPoint normalizedPosition;
+@property (nonatomic, assign) CGFloat displayScale;
+@property (nonatomic, assign) BOOL active;
 - (instancetype)initWithIndex:(NSInteger)index point:(CGPoint)point interval:(NSInteger)interval;
 - (void)setActive:(BOOL)active;
 - (CGPoint)centerInWindow;
 - (void)capturePosition;
 - (void)updatePositionForBounds;
+- (void)updateDisplayTransform;
 @end
 
 @implementation LCTargetMarker
@@ -81,6 +84,7 @@
     if (self) {
         _index = index;
         _intervalMs = interval;
+        _displayScale = 1.0;
         self.backgroundColor = [UIColor colorWithRed:0.0 green:0.48 blue:1.0 alpha:0.85];
         self.layer.cornerRadius = size / 2.0;
         self.layer.borderWidth = 2.0;
@@ -111,10 +115,11 @@
 
     // Giữ marker trong màn hình
     CGRect bounds = superview.bounds;
-    CGFloat halfW = self.bounds.size.width / 2.0;
-    CGFloat halfH = self.bounds.size.height / 2.0;
+    CGFloat halfW = self.bounds.size.width * self.displayScale / 2.0;
+    CGFloat halfH = self.bounds.size.height * self.displayScale / 2.0;
     newCenter.x = MAX(CGRectGetMinX(bounds) + halfW, MIN(CGRectGetMaxX(bounds) - halfW, newCenter.x));
-    newCenter.y = MAX(CGRectGetMinY(bounds) + halfH + 20, MIN(CGRectGetMaxY(bounds) - halfH - 20, newCenter.y));
+    CGFloat margin = 20.0 * self.displayScale;
+    newCenter.y = MAX(CGRectGetMinY(bounds) + halfH + margin, MIN(CGRectGetMaxY(bounds) - halfH - margin, newCenter.y));
 
     self.center = newCenter;
     [self capturePosition];
@@ -137,13 +142,23 @@
 }
 
 - (void)setActive:(BOOL)active {
+    _active = active;
     if (active) {
         self.backgroundColor = [UIColor colorWithRed:1.0 green:0.23 blue:0.19 alpha:0.9]; // Đỏ khi đang click
-        self.transform = CGAffineTransformMakeScale(1.15, 1.15);
     } else {
         self.backgroundColor = [UIColor colorWithRed:0.0 green:0.48 blue:1.0 alpha:0.85]; // Xanh khi nghỉ
-        self.transform = CGAffineTransformIdentity;
     }
+    [self updateDisplayTransform];
+}
+
+- (void)setDisplayScale:(CGFloat)displayScale {
+    _displayScale = displayScale;
+    [self updateDisplayTransform];
+}
+
+- (void)updateDisplayTransform {
+    CGFloat scale = self.displayScale * (self.active ? 1.15 : 1.0);
+    self.transform = CGAffineTransformMakeScale(scale, scale);
 }
 
 - (CGPoint)centerInWindow {
@@ -161,6 +176,8 @@
 @property (nonatomic, strong) UIView *toolbarView;
 @property (nonatomic, strong) UIButton *playBtn;
 @property (nonatomic, strong) UIButton *miniBubbleBtn;
+@property (nonatomic, strong) UIButton *addTargetBtn;
+@property (nonatomic, strong) UIButton *removeTargetBtn;
 @property (nonatomic, strong) NSMutableArray<LCTargetMarker *> *targets;
 
 @property (nonatomic, assign) BOOL isPlaying;
@@ -177,8 +194,11 @@
 
 @property (nonatomic, assign) NSUInteger playbackGeneration;
 @property (nonatomic, assign) CGRect lastOverlayBounds;
+@property (nonatomic, assign) CGSize referenceOverlaySize;
+@property (nonatomic, assign) CGFloat overlayScale;
 
 - (void)updateOverlayLayout;
+- (void)keepControlInBounds:(UIView *)view;
 
 @end
 
@@ -235,7 +255,8 @@
         self.overlayWindow.backgroundColor = [UIColor clearColor];
         self.overlayWindow.rootViewController = [LCOverlayViewController new];
         self.overlayWindow.rootViewController.view.backgroundColor = [UIColor clearColor];
-        self.lastOverlayBounds = self.overlayWindow.bounds;
+        self.referenceOverlaySize = (activeScene ? activeScene.screen : screen).bounds.size;
+        self.lastOverlayBounds = CGRectZero;
         __weak typeof(self) weakSelf = self;
         self.overlayWindow.layoutHandler = ^{
             [weakSelf updateOverlayLayout];
@@ -249,6 +270,9 @@
         if (self.targets.count == 0) {
             [self addTarget];
         }
+        // Controls may have been created after the window's first layout pass.
+        self.lastOverlayBounds = CGRectZero;
+        [self updateOverlayLayout];
     });
 }
 
@@ -257,13 +281,29 @@
     self.overlayWindow.hidden = YES;
 }
 
+- (void)toggleAutoClicker {
+    if (self.overlayWindow && !self.overlayWindow.hidden) {
+        [self hideAutoClicker];
+    } else {
+        [self showAutoClicker];
+    }
+}
+
 #pragma mark - Setup Toolbar & Floating Bubble
 
 - (void)updateOverlayLayout {
     CGRect bounds = self.overlayWindow.bounds;
     if (CGRectIsEmpty(bounds) || CGRectEqualToRect(bounds, self.lastOverlayBounds)) return;
+    CGRect previousBounds = self.lastOverlayBounds;
     self.lastOverlayBounds = bounds;
+    // Compare short/long edges so rotating a full-size window does not shrink the UI.
+    CGFloat referenceShort = MIN(self.referenceOverlaySize.width, self.referenceOverlaySize.height);
+    CGFloat referenceLong = MAX(self.referenceOverlaySize.width, self.referenceOverlaySize.height);
+    self.overlayScale = referenceShort > 0 && referenceLong > 0
+        ? MIN(1.0, MIN(MIN(bounds.size.width, bounds.size.height) / referenceShort,
+                       MAX(bounds.size.width, bounds.size.height) / referenceLong)) : 1.0;
     for (LCTargetMarker *marker in self.targets) {
+        marker.displayScale = self.overlayScale;
         [marker updatePositionForBounds];
     }
 
@@ -272,11 +312,21 @@
     if (self.toolbarView) [controls addObject:self.toolbarView];
     if (self.miniBubbleBtn) [controls addObject:self.miniBubbleBtn];
     for (UIView *view in controls) {
-        CGFloat halfW = MIN(view.bounds.size.width, bounds.size.width) / 2.0;
-        CGFloat halfH = MIN(view.bounds.size.height, bounds.size.height) / 2.0;
-        view.center = CGPointMake(MAX(CGRectGetMinX(bounds) + halfW, MIN(CGRectGetMaxX(bounds) - halfW, view.center.x)),
-                                  MAX(CGRectGetMinY(bounds) + halfH, MIN(CGRectGetMaxY(bounds) - halfH, view.center.y)));
+        view.transform = CGAffineTransformMakeScale(self.overlayScale, self.overlayScale);
+        if (!CGRectIsEmpty(previousBounds)) {
+            view.center = CGPointMake(bounds.origin.x + (view.center.x - previousBounds.origin.x) * bounds.size.width / previousBounds.size.width,
+                                      bounds.origin.y + (view.center.y - previousBounds.origin.y) * bounds.size.height / previousBounds.size.height);
+        }
+        [self keepControlInBounds:view];
     }
+}
+
+- (void)keepControlInBounds:(UIView *)view {
+    CGRect bounds = self.overlayWindow.bounds;
+    CGFloat halfW = MIN(view.frame.size.width, bounds.size.width) / 2.0;
+    CGFloat halfH = MIN(view.frame.size.height, bounds.size.height) / 2.0;
+    view.center = CGPointMake(MAX(CGRectGetMinX(bounds) + halfW, MIN(CGRectGetMaxX(bounds) - halfW, view.center.x)),
+                              MAX(CGRectGetMinY(bounds) + halfH, MIN(CGRectGetMaxY(bounds) - halfH, view.center.y)));
 }
 
 - (void)setupMiniBubble {
@@ -305,6 +355,7 @@
 - (void)handleBubblePan:(UIPanGestureRecognizer *)pan {
     CGPoint trans = [pan translationInView:self.overlayWindow];
     pan.view.center = CGPointMake(pan.view.center.x + trans.x, pan.view.center.y + trans.y);
+    [self keepControlInBounds:pan.view];
     [pan setTranslation:CGPointZero inView:self.overlayWindow];
 }
 
@@ -324,6 +375,7 @@
 
     // Stack dọc chứa các nút điều khiển
     UIStackView *stack = [[UIStackView alloc] initWithFrame:self.toolbarView.bounds];
+    stack.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     stack.axis = UILayoutConstraintAxisVertical;
     stack.distribution = UIStackViewDistributionFillEqually;
     stack.alignment = UIStackViewAlignmentCenter;
@@ -339,6 +391,7 @@
 
     // 2. Add Target (+)
     UIButton *addBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.addTargetBtn = addBtn;
     [addBtn setTitle:@"+" forState:UIControlStateNormal];
     addBtn.titleLabel.font = [UIFont boldSystemFontOfSize:22];
     [addBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -347,6 +400,7 @@
 
     // 3. Remove Target (-)
     UIButton *removeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.removeTargetBtn = removeBtn;
     [removeBtn setTitle:@"−" forState:UIControlStateNormal];
     removeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:22];
     [removeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -387,13 +441,8 @@
     CGPoint trans = [pan translationInView:self.overlayWindow];
     CGPoint newCenter = CGPointMake(self.toolbarView.center.x + trans.x, self.toolbarView.center.y + trans.y);
 
-    CGRect bounds = self.overlayWindow.bounds;
-    CGFloat halfW = self.toolbarView.bounds.size.width / 2.0;
-    CGFloat halfH = self.toolbarView.bounds.size.height / 2.0;
-    newCenter.x = MAX(halfW, MIN(bounds.size.width - halfW, newCenter.x));
-    newCenter.y = MAX(halfH + 30, MIN(bounds.size.height - halfH - 30, newCenter.y));
-
     self.toolbarView.center = newCenter;
+    [self keepControlInBounds:self.toolbarView];
     [pan setTranslation:CGPointZero inView:self.overlayWindow];
 }
 
@@ -401,12 +450,14 @@
     self.toolbarView.hidden = YES;
     self.miniBubbleBtn.center = self.toolbarView.center;
     self.miniBubbleBtn.hidden = NO;
+    [self keepControlInBounds:self.miniBubbleBtn];
 }
 
 - (void)expandToolbar {
     self.miniBubbleBtn.hidden = YES;
     self.toolbarView.center = self.miniBubbleBtn.center;
     self.toolbarView.hidden = NO;
+    [self keepControlInBounds:self.toolbarView];
 }
 
 #pragma mark - Targets Management
@@ -418,6 +469,7 @@
     CGPoint p = CGPointMake(screenW / 2.0 + (newIndex - 1) * 20.0, screenH / 2.0 + (newIndex - 1) * 30.0);
 
     LCTargetMarker *marker = [[LCTargetMarker alloc] initWithIndex:newIndex point:p interval:self.defaultIntervalMs];
+    marker.displayScale = self.overlayScale > 0 ? self.overlayScale : 1.0;
     
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleMarkerTap:)];
     [marker addGestureRecognizer:tap];
@@ -437,6 +489,12 @@
 
 - (void)toggleTargetsVisibility {
     self.targetsHidden = !self.targetsHidden;
+    self.addTargetBtn.hidden = self.targetsHidden;
+    self.removeTargetBtn.hidden = self.targetsHidden;
+    // Hidden arranged subviews leave the stack; keep the remaining buttons at their usual size.
+    self.toolbarView.bounds = CGRectMake(0, 0, 44.0, 260.0 * (self.targetsHidden ? 4.0 / 6.0 : 1.0));
+    [self.toolbarView layoutIfNeeded];
+    [self keepControlInBounds:self.toolbarView];
     for (LCTargetMarker *marker in self.targets) {
         marker.hidden = self.targetsHidden;
     }
