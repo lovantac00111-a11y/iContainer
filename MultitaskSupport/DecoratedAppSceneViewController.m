@@ -28,13 +28,14 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 @property(nonatomic) NSString* dataUUID;
 @property(nonatomic) int pid;
 @property(nonatomic) CGRect originalFrame;
-@property(nonatomic) UIBarButtonItem *maximizeButton;
-@property(nonatomic) NSArray<UIBarButtonItem *> *windowButtons;
-@property(nonatomic) NSMutableArray<NSLayoutConstraint *> *windowButtonSizeConstraints;
+@property(nonatomic) UIButton *maximizeButton;
+@property(nonatomic) NSArray<UIButton *> *windowButtons;
+@property(nonatomic) UIView *windowControlsView;
+@property(nonatomic) UIButton *windowTitleButton;
 @property(nonatomic) CGFloat windowControlScale;
 @property(nonatomic) BOOL controlsShowMaximized;
 @property(nonatomic) bool isAppTerminationRequested;
-- (UIBarButtonItem *)windowButtonWithSymbol:(NSString *)symbol color:(UIColor *)color action:(SEL)action;
+- (UIButton *)windowButtonWithSymbol:(NSString *)symbol color:(UIColor *)color action:(SEL)action;
 - (void)updateWindowControls;
 @end
 
@@ -64,47 +65,34 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
             } else {
                 [PiPManager.shared startPiPWithVC:self.appSceneVC];
             }
-        }],
-        [UICustomViewMenuElement elementWithViewProvider:^UIView *(UICustomViewMenuElement *element) {
-            return [self scaleSliderViewWithTitle:@"lc.multitask.scale".loc min:0.5 max:2.0 value:self.scaleRatio stepInterval:0.01];
         }]
     ];
     
 
     __weak typeof(self) weakSelf = self;
-    [self.navigationItem setTitleMenuProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions){
+    UIDeferredMenuElement *windowMenu = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
         if(!weakSelf.appSceneVC.isAppRunning) {
-            return [UIMenu menuWithTitle:NSLocalizedString(@"lc.multitaskAppWindow.appTerminated", nil) children:@[]];
+            completion(@[]);
         } else {
-            NSString *pidText = [NSString stringWithFormat:@"PID: %d", weakSelf.pid];
-            return [UIMenu menuWithTitle:pidText children:menuItems];
+            completion(menuItems);
         }
     }];
+    self.windowTitleButton.menu = [UIMenu menuWithTitle:windowName children:@[windowMenu]];
+    self.windowTitleButton.showsMenuAsPrimaryAction = YES;
     
-    self.windowButtonSizeConstraints = [NSMutableArray array];
-    UIBarButtonItem *minimizeButton = [self windowButtonWithSymbol:@"minus.circle" color:UIColor.systemYellowColor action:@selector(minimizeWindow)];
+    UIButton *minimizeButton = [self windowButtonWithSymbol:@"minus.circle" color:UIColor.systemYellowColor action:@selector(minimizeWindow)];
     
     NSString *maximizeImageName = _isMaximized ? @"arrow.down.right.and.arrow.up.left.circle" : @"arrow.up.left.and.arrow.down.right.circle";
     self.maximizeButton = [self windowButtonWithSymbol:maximizeImageName color:UIColor.systemGreenColor action:@selector(maximizeWindow)];
 
-    UIBarButtonItem *closeButton = [self windowButtonWithSymbol:@"xmark.circle" color:UIColor.systemRedColor action:@selector(closeWindow)];
+    UIButton *closeButton = [self windowButtonWithSymbol:@"xmark.circle" color:UIColor.systemRedColor action:@selector(closeWindow)];
 
-    UIBarButtonItem *autoClickerButton = [self windowButtonWithSymbol:@"hand.tap" color:UIColor.systemBlueColor action:@selector(toggleAutoClicker)];
-    autoClickerButton.customView.accessibilityLabel = @"lc.multitask.toggleAutoClicker".loc;
+    UIButton *autoClickerButton = [self windowButtonWithSymbol:@"hand.tap" color:UIColor.systemBlueColor action:@selector(toggleAutoClicker)];
+    autoClickerButton.accessibilityLabel = @"lc.multitask.toggleAutoClicker".loc;
 
-    NSArray *barButtonItems = @[closeButton, self.maximizeButton, minimizeButton, autoClickerButton];
-    self.windowButtons = barButtonItems;
-    if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
-        // resize handle overlaps the close button, so put the buttons on the left
-        self.navigationItem.leftBarButtonItems = barButtonItems;
-    } else {
-        self.navigationItem.rightBarButtonItems = barButtonItems;
-    }
+    self.windowButtons = @[closeButton, self.maximizeButton, minimizeButton, autoClickerButton];
 
     [self updateWindowControls];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 * self.windowControlScale rightMargin:-4.0 * self.windowControlScale];
-    });
 
     return self;
 }
@@ -116,7 +104,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     }
 }
 
-- (UIBarButtonItem *)windowButtonWithSymbol:(NSString *)symbol color:(UIColor *)color action:(SEL)action {
+- (UIButton *)windowButtonWithSymbol:(NSString *)symbol color:(UIColor *)color action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     button.tintColor = color;
     button.backgroundColor = UIColor.tertiarySystemFillColor;
@@ -124,19 +112,8 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     button.clipsToBounds = YES;
     [button setImage:[UIImage systemImageNamed:symbol] forState:UIControlStateNormal];
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    NSArray *constraints = @[[button.widthAnchor constraintEqualToConstant:LCWindowBarHeight],
-                             [button.heightAnchor constraintEqualToConstant:LCWindowBarHeight]];
-    [self.windowButtonSizeConstraints addObjectsFromArray:constraints];
-    [NSLayoutConstraint activateConstraints:constraints];
-    UIBarButtonItem *item = [[UIBarButtonItem alloc] initWithCustomView:button];
-    // UIKit's shared glass background has its own minimum size, independent of
-    // the custom button. Draw the background on the resizable button instead.
-    SEL hideBackground = NSSelectorFromString(@"setHidesSharedBackground:");
-    if ([item respondsToSelector:hideBackground]) {
-        ((void (*)(id, SEL, BOOL))[item methodForSelector:hideBackground])(item, hideBackground, YES);
-    }
-    return item;
+    [self.windowControlsView addSubview:button];
+    return button;
 }
 
 - (void)viewDidLayoutSubviews {
@@ -146,24 +123,38 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 
 - (void)updateWindowControls {
     if (self.windowButtons.count == 0 || self.view.bounds.size.width <= 0) return;
+    self.windowControlsView.frame = self.navigationBar.bounds;
+    [self.navigationBar bringSubviewToFront:self.windowControlsView];
     CGFloat scale = MIN(1.0, self.view.bounds.size.width / 320.0);
-    if (fabs(scale - self.windowControlScale) < 0.0001 && self.controlsShowMaximized == self.isMaximized) return;
-    self.windowControlScale = scale;
-    self.controlsShowMaximized = self.isMaximized;
-    UIImageConfiguration *configuration = [UIImageSymbolConfiguration configurationWithPointSize:LCWindowButtonPointSize * scale weight:UIImageSymbolWeightMedium];
-    NSArray<NSString *> *symbols = @[@"xmark.circle",
-        self.isMaximized ? @"arrow.down.right.and.arrow.up.left.circle" : @"arrow.up.left.and.arrow.down.right.circle",
-        @"minus.circle", @"hand.tap"];
+    if (fabs(scale - self.windowControlScale) >= 0.0001 || self.controlsShowMaximized != self.isMaximized) {
+        self.windowControlScale = scale;
+        self.controlsShowMaximized = self.isMaximized;
+        UIImageConfiguration *configuration = [UIImageSymbolConfiguration configurationWithPointSize:LCWindowButtonPointSize * scale weight:UIImageSymbolWeightMedium];
+        NSArray<NSString *> *symbols = @[@"xmark.circle",
+            self.isMaximized ? @"arrow.down.right.and.arrow.up.left.circle" : @"arrow.up.left.and.arrow.down.right.circle",
+            @"minus.circle", @"hand.tap"];
+        for (NSUInteger index = 0; index < self.windowButtons.count; index++) {
+            UIButton *button = self.windowButtons[index];
+            button.layer.cornerRadius = LCWindowBarHeight * scale / 2.0;
+            [button setImage:[[UIImage systemImageNamed:symbols[index]] imageWithConfiguration:configuration] forState:UIControlStateNormal];
+        }
+        self.windowTitleButton.titleLabel.font = [UIFont systemFontOfSize:12.0 * scale weight:UIFontWeightSemibold];
+    }
+    // Lay out the entire row ourselves so UIKit cannot move custom views into
+    // an overflow menu that cannot represent their touch handlers.
+    CGFloat width = self.windowControlsView.bounds.size.width;
+    CGFloat height = self.windowControlsView.bounds.size.height;
+    CGFloat size = LCWindowBarHeight * scale;
+    CGFloat gap = 4.0 * scale;
+    CGFloat margin = 4.0 * scale;
+    CGFloat groupWidth = self.windowButtons.count * size + (self.windowButtons.count - 1) * gap;
+    BOOL bottomBar = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"];
     for (NSUInteger index = 0; index < self.windowButtons.count; index++) {
-        UIButton *button = (UIButton *)self.windowButtons[index].customView;
-        button.layer.cornerRadius = LCWindowBarHeight * scale / 2.0;
-        [button setImage:[[UIImage systemImageNamed:symbols[index]] imageWithConfiguration:configuration] forState:UIControlStateNormal];
+        CGFloat x = bottomBar ? margin + index * (size + gap) : width - margin - size - index * (size + gap);
+        self.windowButtons[index].frame = CGRectMake(x, (height - size) / 2.0, size, size);
     }
-    for (NSLayoutConstraint *constraint in self.windowButtonSizeConstraints) {
-        constraint.constant = LCWindowBarHeight * scale;
-    }
-    self.navigationBar.titleTextAttributes = @{NSFontAttributeName: [UIFont systemFontOfSize:12.0 * scale weight:UIFontWeightSemibold]};
-    [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 * scale rightMargin:-4.0 * scale];
+    CGFloat titleX = bottomBar ? margin + groupWidth + gap : margin;
+    self.windowTitleButton.frame = CGRectMake(titleX, 0, MAX(0, width - groupWidth - 2 * margin - gap), height);
 }
 
 - (void)setupDecoratedView {
@@ -189,7 +180,8 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     navigationBar.prefersLargeTitles = NO;
     navigationBar.titleTextAttributes = @{NSFontAttributeName: [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold]};
     navigationBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    UINavigationItem *navigationItem = [[UINavigationItem alloc] initWithTitle:self.title];
+    // Leave navigation items empty: their automatic overflow hides custom controls.
+    UINavigationItem *navigationItem = [[UINavigationItem alloc] initWithTitle:@""];
     navigationBar.items = @[navigationItem];
     
     self.view.axis = UILayoutConstraintAxisVertical;
@@ -199,6 +191,15 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 
     self.navigationBar = navigationBar;
     self.navigationItem = navigationBar.items.firstObject;
+    self.windowControlsView = [[UIView alloc] initWithFrame:navigationBar.bounds];
+    self.windowControlsView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [navigationBar addSubview:self.windowControlsView];
+    self.windowTitleButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.windowTitleButton setTitle:self.title forState:UIControlStateNormal];
+    [self.windowTitleButton setTitleColor:UIColor.labelColor forState:UIControlStateNormal];
+    self.windowTitleButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    self.windowTitleButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.windowControlsView addSubview:self.windowTitleButton];
     if (!self.navigationBar.superview) {
         [self.view addArrangedSubview:self.navigationBar];
     }
@@ -253,67 +254,6 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     [self updateOriginalFrame];
 }
 
-
-// Stolen from UIKitester
-- (UIView *)scaleSliderViewWithTitle:(NSString *)title min:(CGFloat)minValue max:(CGFloat)maxValue value:(CGFloat)initialValue stepInterval:(CGFloat)step {
-    UIView *containerView = [[UIView alloc] init];
-    containerView.translatesAutoresizingMaskIntoConstraints = NO;
-    containerView.exclusiveTouch = YES;
-
-    UIStackView *stackView = [[UIStackView alloc] init];
-    stackView.axis = UILayoutConstraintAxisVertical;
-    stackView.spacing = 0.0;
-    stackView.translatesAutoresizingMaskIntoConstraints = NO;
-    [containerView addSubview:stackView];
-    
-    [NSLayoutConstraint activateConstraints:@[
-        [stackView.topAnchor constraintEqualToAnchor:containerView.topAnchor constant:10.0],
-        [stackView.bottomAnchor constraintEqualToAnchor:containerView.bottomAnchor constant:-8.0],
-        [stackView.leadingAnchor constraintEqualToAnchor:containerView.leadingAnchor constant:16.0],
-        [stackView.trailingAnchor constraintEqualToAnchor:containerView.trailingAnchor constant:-16.0]
-    ]];
-    
-    UILabel *label = [[UILabel alloc] init];
-    label.text = title;
-    label.translatesAutoresizingMaskIntoConstraints = NO;
-    label.font = [UIFont boldSystemFontOfSize:12.0];
-    [stackView addArrangedSubview:label];
-    
-    _UIPrototypingMenuSlider *slider = [[_UIPrototypingMenuSlider alloc] init];
-    slider.minimumValue = minValue;
-    slider.maximumValue = maxValue;
-    slider.value = initialValue;
-    slider.stepSize = step;
-    
-    NSLayoutConstraint *sliderHeight = [slider.heightAnchor constraintEqualToConstant:40.0];
-    sliderHeight.active = YES;
-    
-    [stackView addArrangedSubview:slider];
-    
-    [slider addTarget:self action:@selector(scaleSliderChanged:) forControlEvents:UIControlEventValueChanged];
-    
-    return containerView;
-}
-
-- (void)scaleSliderChanged:(_UIPrototypingMenuSlider *)slider {
-    self.scaleRatio = slider.value;
-    self.appSceneVC.scaleRatio = _scaleRatio;
-    if(self.appSceneVC.usesHostingControllerAPI) {
-        self.appSceneVC.contentView.transform = CGAffineTransformMakeScale(_scaleRatio, _scaleRatio);
-    } else {
-        self.appSceneVC.contentView.layer.sublayerTransform = CATransform3DMakeScale(_scaleRatio, _scaleRatio, 1.0);
-    }
-    __weak typeof(self) weakSelf = self;
-    [self.appSceneVC updateFrameWithSettingsBlock:^(UIMutableApplicationSceneSettings *settings) {
-        if(weakSelf.isMaximized) {
-            [weakSelf updateMaximizedSafeAreaWithSettings:settings];
-        } else {
-            // it seems some apps don't honor these settings so we don't cover the top of the app
-            settings.peripheryInsets = UIEdgeInsetsZero;
-            settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
-        }
-    }];
-}
 
 - (void)closeWindow {
     _isAppTerminationRequested = true;
@@ -471,55 +411,18 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     }];
 }
 
-- (void)adjustNavigationBarButtonSpacingWithNegativeSpacing:(CGFloat)spacing rightMargin:(CGFloat)margin {
-    if (!self.navigationBar) return;
-    [self findAndAdjustButtonBarStackView:self.navigationBar withSpacing:spacing rightMargin:margin];
-}
-
-- (void)findAndAdjustButtonBarStackView:(UIView *)view withSpacing:(CGFloat)spacing rightMargin:(CGFloat)margin {
-    for (UIView *subview in view.subviews) {
-        if ([subview isKindOfClass:NSClassFromString(@"_UIButtonBarStackView")]) {
-            if ([subview respondsToSelector:@selector(setSpacing:)]) {
-                [(_UIButtonBarStackView *)subview setSpacing:spacing];
-            }
-            
-            if (subview.superview) {
-                for (NSLayoutConstraint *constraint in subview.superview.constraints) {
-                    if ((constraint.firstItem == subview && constraint.firstAttribute == NSLayoutAttributeTrailing) ||
-                        (constraint.secondItem == subview && constraint.secondAttribute == NSLayoutAttributeTrailing)) {
-                        constraint.constant = (constraint.firstItem == subview) ? -margin : margin;
-                        break;
-                    }
-                }
-                
-                [subview setNeedsLayout];
-                [subview.superview setNeedsLayout];
-            }
-            
-            return;
-        }
-        
-        [self findAndAdjustButtonBarStackView:subview withSpacing:spacing rightMargin:margin];
-    }
-}
-
-
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     [self.view layoutIfNeeded];
     [UIView animateWithDuration:0.3 animations:^{
         BOOL bottomWindowBar = [change[NSKeyValueChangeNewKey] boolValue];
         if(bottomWindowBar) {
-            self.navigationItem.leftBarButtonItems = self.navigationItem.rightBarButtonItems;
-            self.navigationItem.rightBarButtonItems = nil;
             [self.view addArrangedSubview:self.navigationBar];
         } else {
-            self.navigationItem.rightBarButtonItems = self.navigationItem.leftBarButtonItems;
-            self.navigationItem.leftBarButtonItems = nil;
             [self.view insertArrangedSubview:self.navigationBar atIndex:0];
         }
         
         [self updateVerticalConstraints];
-        [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 * self.windowControlScale rightMargin:-4.0 * self.windowControlScale];
+        [self updateWindowControls];
         
         if(_isMaximized) {
             [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
