@@ -1,5 +1,5 @@
 {
-  "name": "iContainer Games",
+  "name": "Games",
   "identifier": "icontainer.games.lovantac009988-afk",
   "apps": [
     {
@@ -11,12 +11,14 @@
       "versionDate": "2026-10-25",
       "size": 1530771134,
       "downloadURL": "https://pub-dc4be8431d01430fa9e462c8d649b5c6.r2.dev/com.global.antgame.ios_v5.0.153.ipa",
+      "iconURL": "https://is1-ssl.mzstatic.com/image/thumb/PurpleSource211/v4/5b/8a/de/5b8ade88-74cc-d7cc-0e0e-7ab9f99403b3/Placeholder.mil",
       "versions": [
         {
           "version": "5.0.153",
           "date": "2026-10-25",
           "size": 1530771134,
-          "downloadURL": "https://pub-dc4be8431d01430fa9e462c8d649b5c6.r2.dev/com.global.antgame.ios_v5.0.153.ipa"
+          "downloadURL": "https://pub-dc4be8431d01430fa9e462c8d649b5c6.r2.dev/com.global.antgame.ios_v5.0.153.ipa",
+          "iconURL": "https://is1-ssl.mzstatic.com/image/thumb/PurpleSource211/v4/5b/8a/de/5b8ade88-74cc-d7cc-0e0e-7ab9f99403b3/Placeholder.mil"
         }
       ]
     }
