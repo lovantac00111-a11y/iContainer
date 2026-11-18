@@ -1,26 +1,32 @@
 import SwiftUI
 import AVKit
 import AVFoundation
+import CoreVideo
+import CoreMedia
 
-/// Experimental PiP for the host UI. Does not change guest scene lifecycle settings.
+private final class LCHostPiPVideoView: UIView {
+    override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
+    var videoLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
+}
+
+/// Experimental host preview. Does not alter guest scene lifecycle settings.
 @MainActor
-final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
+final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
     static let shared = LCHostPiPManager()
     @Published private(set) var isActive = false
     @Published private(set) var isPreparing = false
     @Published private(set) var lastError: String?
 
     private weak var sourceWindow: UIWindow?
-    private var sourcePreview: UIImageView?
+    private var sourcePreview: LCHostPiPVideoView?
     private var controller: AVPictureInPictureController?
-    private var contentController: AVPictureInPictureVideoCallViewController?
-    private var imageView: UIImageView?
-    private var statusLabel: UILabel?
     private var possibleObservation: NSKeyValueObservation?
     private var timer: Timer?
     private var timeoutTask: Task<Void, Never>?
-    private var startTask: Task<Void, Never>?
     private var hasRequestedStart = false
+    private var paused = false
+    private var lastSnapshot: UIImage?
+    private var frameSize = CGSize(width: 360, height: 640)
 
     private func visibleHostWindow(preferred: UIWindow?) -> UIWindow? {
         func usable(_ window: UIWindow) -> Bool {
@@ -29,10 +35,8 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
                 && window.windowScene?.activationState == .foregroundActive
         }
         if let preferred, usable(preferred) { return preferred }
-        let windows = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .filter { $0.activationState == .foregroundActive }
-            .flatMap { $0.windows }
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive }.flatMap { $0.windows }
             .filter { usable($0) && $0.windowLevel == .normal }
         return windows.first(where: { $0.isKeyWindow }) ?? windows.first
     }
@@ -57,117 +61,141 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
             lastError = error.localizedDescription
             return
         }
-
         sourceWindow = window
-        // Use an attached, visible preview as AVKit's source rather than the
-        // entire root view, which also hosts foreign multitask scene surfaces.
-        let previewWidth = min(112, window.bounds.width / 3)
-        let previewHeight = min(190, window.bounds.height / 3)
-        let preview = UIImageView(frame: CGRect(
-            x: window.bounds.maxX - window.safeAreaInsets.right - previewWidth - 12,
+        let factor = min(1, 480 / max(window.bounds.width, window.bounds.height))
+        frameSize = CGSize(width: max(2, floor(window.bounds.width * factor / 2) * 2),
+                           height: max(2, floor(window.bounds.height * factor / 2) * 2))
+        let preview = LCHostPiPVideoView(frame: CGRect(
+            x: window.bounds.maxX - window.safeAreaInsets.right - 124,
             y: window.bounds.minY + window.safeAreaInsets.top + 12,
-            width: previewWidth, height: previewHeight))
-        preview.contentMode = .scaleAspectFit
+            width: 112, height: min(190, window.bounds.height / 3)))
         preview.backgroundColor = .black
         preview.layer.cornerRadius = 10
         preview.clipsToBounds = true
         preview.isUserInteractionEnabled = false
         preview.autoresizingMask = [.flexibleLeftMargin, .flexibleBottomMargin]
+        preview.videoLayer.videoGravity = .resizeAspect
         window.addSubview(preview)
-        window.bringSubviewToFront(preview)
         sourcePreview = preview
-        let content = AVPictureInPictureVideoCallViewController()
-        content.preferredContentSize = window.bounds.size
-        let image = UIImageView()
-        image.contentMode = .scaleAspectFit
-        image.backgroundColor = .black
-        image.translatesAutoresizingMaskIntoConstraints = false
-        content.view.addSubview(image)
-        let label = UILabel()
-        label.textColor = .white
-        label.backgroundColor = UIColor.black.withAlphaComponent(0.7)
-        label.font = .monospacedDigitSystemFont(ofSize: 15, weight: .medium)
-        label.textAlignment = .center
-        label.translatesAutoresizingMaskIntoConstraints = false
-        content.view.addSubview(label)
-        NSLayoutConstraint.activate([
-            image.leadingAnchor.constraint(equalTo: content.view.leadingAnchor),
-            image.trailingAnchor.constraint(equalTo: content.view.trailingAnchor),
-            image.topAnchor.constraint(equalTo: content.view.topAnchor),
-            image.bottomAnchor.constraint(equalTo: content.view.bottomAnchor),
-            label.leadingAnchor.constraint(equalTo: content.view.leadingAnchor),
-            label.trailingAnchor.constraint(equalTo: content.view.trailingAnchor),
-            label.bottomAnchor.constraint(equalTo: content.view.bottomAnchor),
-            label.heightAnchor.constraint(equalToConstant: 28)
-        ])
-        contentController = content
-        imageView = image
-        statusLabel = label
-        refreshPreview()
-        window.layoutIfNeeded()
-        let source = AVPictureInPictureController.ContentSource(activeVideoCallSourceView: preview, contentViewController: content)
+        paused = false
+        hasRequestedStart = false
+        let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: preview.videoLayer, playbackDelegate: self)
         let pip = AVPictureInPictureController(contentSource: source)
         pip.delegate = self
+        pip.requiresLinearPlayback = true
         pip.canStartPictureInPictureAutomaticallyFromInline = false
         controller = pip
         isPreparing = true
+        renderFrame()
+        guard controller != nil else { return }
+        // Feed video before requesting PiP; a ready flag alone is not a frame.
+        timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.renderFrame() }
+        }
+        if let timer { RunLoop.main.add(timer, forMode: .common) }
         possibleObservation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] _, _ in
             Task { @MainActor in self?.startWhenPossible() }
         }
-        // Some hosted scene configurations do not update the readiness flag.
-        // Match the guest PiP path: request a start after layout and let AVKit
-        // report the actual failure instead of timing out without attempting it.
-        startTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled, let self, self.controller === pip else { return }
-            self.startWhenPossible(attemptAfterLayout: true)
-        }
         timeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 10_000_000_000)
-            guard !Task.isCancelled, let self, self.isPreparing else { return }
-            self.lastError = "Đã gửi yêu cầu mở PiP nhưng chưa nhận phản hồi sau 10 giây. isPictureInPicturePossible=\(self.controller?.isPictureInPicturePossible == true)."
+            guard !Task.isCancelled, let self, self.controller === pip, self.isPreparing else { return }
+            self.lastError = "PiP video chưa bắt đầu sau 10 giây. possible=\(pip.isPictureInPicturePossible), requested=\(self.hasRequestedStart), layer=\(preview.videoLayer.status.rawValue)."
             self.clear()
         }
     }
 
-    private func startWhenPossible(attemptAfterLayout: Bool = false) {
-        guard isPreparing, !hasRequestedStart, let controller,
-              controller.isPictureInPicturePossible || attemptAfterLayout,
-              sourcePreview?.window != nil,
-              sourceWindow?.windowScene?.activationState == .foregroundActive else { return }
+    private func startWhenPossible() {
+        guard isPreparing, !hasRequestedStart, let controller, controller.isPictureInPicturePossible,
+              sourcePreview?.window != nil, sourceWindow?.windowScene?.activationState == .foregroundActive else { return }
         hasRequestedStart = true
         possibleObservation = nil
         controller.startPictureInPicture()
     }
 
     func stop() {
-        if controller?.isPictureInPictureActive == true {
-            controller?.stopPictureInPicture()
-        } else {
-            clear()
-        }
+        if controller?.isPictureInPictureActive == true { controller?.stopPictureInPicture() }
+        else { clear() }
     }
 
-    private func refreshPreview() {
-        statusLabel?.text = "iContainer • " + Date().formatted(date: .omitted, time: .standard)
-        // Reuse the last foreground image once backgrounded. Offscreen UIKit
-        // rendering cannot reliably capture remote guest surfaces.
-        guard let window = sourceWindow, window.windowScene?.activationState == .foregroundActive,
-              let rootView = window.rootViewController?.view, !rootView.bounds.isEmpty else { return }
+    private func renderFrame() {
+        guard !paused, let preview = sourcePreview else { return }
+        if preview.videoLayer.status == .failed {
+            lastError = preview.videoLayer.error?.localizedDescription ?? "Không thể hiển thị khung hình PiP."
+            stop()
+            return
+        }
+        guard preview.videoLayer.isReadyForMoreMediaData else { return }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
-        // Capture only the root hierarchy so the source thumbnail is not
-        // captured recursively. Virtual guest windows remain in that hierarchy.
-        let image = UIGraphicsImageRenderer(bounds: rootView.bounds, format: format).image { _ in
-            rootView.drawHierarchy(in: rootView.bounds, afterScreenUpdates: false)
+        let rect = CGRect(origin: .zero, size: frameSize)
+        if let window = sourceWindow, window.windowScene?.activationState == .foregroundActive,
+           let root = window.rootViewController?.view, !root.bounds.isEmpty {
+            // The preview is attached to UIWindow, outside the captured root view.
+            lastSnapshot = UIGraphicsImageRenderer(size: frameSize, format: format).image { context in
+                context.cgContext.scaleBy(x: frameSize.width / root.bounds.width, y: frameSize.height / root.bounds.height)
+                root.drawHierarchy(in: root.bounds, afterScreenUpdates: false)
+            }
         }
-        imageView?.image = image
-        sourcePreview?.image = image
+        let image = UIGraphicsImageRenderer(size: frameSize, format: format).image { _ in
+            UIColor.black.setFill()
+            UIRectFill(rect)
+            lastSnapshot?.draw(in: rect)
+            let bar = CGRect(x: 0, y: frameSize.height - 28, width: frameSize.width, height: 28)
+            UIColor.black.withAlphaComponent(0.8).setFill()
+            UIRectFill(bar)
+            let text = "iContainer • " + Date().formatted(date: .omitted, time: .standard)
+            (text as NSString).draw(at: CGPoint(x: 8, y: bar.minY + 5), withAttributes: [
+                .font: UIFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium), .foregroundColor: UIColor.white])
+        }
+        var pixelBuffer: CVPixelBuffer?
+        let attributes: [String: Any] = [kCVPixelBufferCGImageCompatibilityKey as String: true,
+                                         kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+                                         kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, Int(frameSize.width), Int(frameSize.height),
+                                  kCVPixelFormatType_32BGRA, attributes as CFDictionary, &pixelBuffer) == kCVReturnSuccess,
+              let buffer = pixelBuffer, let cgImage = image.cgImage else {
+            failFrame("Không thể tạo bộ đệm video PiP.")
+            return
+        }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        guard let context = CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: Int(frameSize.width),
+                                      height: Int(frameSize.height), bitsPerComponent: 8,
+                                      bytesPerRow: CVPixelBufferGetBytesPerRow(buffer), space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue) else {
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            failFrame("Không thể vẽ khung hình PiP.")
+            return
+        }
+        context.draw(cgImage, in: rect)
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        var description: CMVideoFormatDescription?
+        var sample: CMSampleBuffer?
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 2),
+                                        presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: buffer,
+                                                          formatDescriptionOut: &description) == noErr,
+              let description,
+              CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: buffer,
+                  formatDescription: description, sampleTiming: &timing, sampleBufferOut: &sample) == noErr,
+              let sample else {
+            failFrame("Không thể tạo sample video PiP.")
+            return
+        }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) {
+            let dictionary = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(dictionary, Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        preview.videoLayer.enqueue(sample)
+        startWhenPossible()
+    }
+
+    private func failFrame(_ message: String) {
+        lastError = message
+        stop()
     }
 
     private func clear() {
-        startTask?.cancel()
-        startTask = nil
         timeoutTask?.cancel()
         timeoutTask = nil
         timer?.invalidate()
@@ -175,43 +203,47 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         possibleObservation = nil
         controller?.delegate = nil
         controller = nil
-        contentController = nil
-        imageView = nil
-        statusLabel = nil
+        sourcePreview?.videoLayer.flushAndRemoveImage()
         sourcePreview?.removeFromSuperview()
         sourcePreview = nil
+        lastSnapshot = nil
         sourceWindow = nil
         hasRequestedStart = false
         isPreparing = false
         isActive = false
-        // Audio session is shared with host PiP/media: do not deactivate it here.
+        // The audio session is shared with host media; do not deactivate it here.
     }
 
-    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        guard controller === pictureInPictureController else { return }
-        startTask?.cancel()
+    func pictureInPictureControllerDidStartPictureInPicture(_ pip: AVPictureInPictureController) {
+        guard controller === pip else { return }
         timeoutTask?.cancel()
         isPreparing = false
         isActive = true
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshPreview() }
-        }
     }
-
-    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        guard controller === pictureInPictureController else { return }
+    func pictureInPictureControllerDidStopPictureInPicture(_ pip: AVPictureInPictureController) {
+        guard controller === pip else { return }
         clear()
     }
-
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
-        guard controller === pictureInPictureController else { return }
+    func pictureInPictureController(_ pip: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        guard controller === pip else { return }
         let failure = error as NSError
         lastError = "\(failure.localizedDescription) [\(failure.domain): \(failure.code)]"
         clear()
     }
-
-    func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
+    func pictureInPictureController(_ pip: AVPictureInPictureController,
                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
         completionHandler(sourceWindow != nil)
     }
+
+    func pictureInPictureController(_ pip: AVPictureInPictureController, setPlaying playing: Bool) {
+        paused = !playing
+        pip.invalidatePlaybackState()
+    }
+    func pictureInPictureControllerTimeRangeForPlayback(_ pip: AVPictureInPictureController) -> CMTimeRange {
+        CMTimeRange(start: .zero, duration: .positiveInfinity)
+    }
+    func pictureInPictureControllerIsPlaybackPaused(_ pip: AVPictureInPictureController) -> Bool { paused }
+    func pictureInPictureController(_ pip: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+    func pictureInPictureController(_ pip: AVPictureInPictureController, skipByInterval skipInterval: CMTime,
+                                   completion completionHandler: @escaping () -> Void) { completionHandler() }
 }
