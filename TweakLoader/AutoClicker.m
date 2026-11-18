@@ -35,9 +35,15 @@
 @end
 
 @interface LCPassthroughWindow : UIWindow
+@property (nonatomic, copy) void (^layoutHandler)(void);
 @end
 
 @implementation LCPassthroughWindow
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (self.layoutHandler) self.layoutHandler();
+}
 
 - (BOOL)canBecomeKeyWindow {
     return NO;
@@ -59,9 +65,12 @@
 @property (nonatomic, assign) NSInteger index;
 @property (nonatomic, assign) NSInteger intervalMs;
 @property (nonatomic, strong) UILabel *label;
+@property (nonatomic, assign) CGPoint normalizedPosition;
 - (instancetype)initWithIndex:(NSInteger)index point:(CGPoint)point interval:(NSInteger)interval;
 - (void)setActive:(BOOL)active;
 - (CGPoint)centerInWindow;
+- (void)capturePosition;
+- (void)updatePositionForBounds;
 @end
 
 @implementation LCTargetMarker
@@ -104,11 +113,27 @@
     CGRect bounds = superview.bounds;
     CGFloat halfW = self.bounds.size.width / 2.0;
     CGFloat halfH = self.bounds.size.height / 2.0;
-    newCenter.x = MAX(halfW, MIN(bounds.size.width - halfW, newCenter.x));
-    newCenter.y = MAX(halfH + 20, MIN(bounds.size.height - halfH - 20, newCenter.y));
+    newCenter.x = MAX(CGRectGetMinX(bounds) + halfW, MIN(CGRectGetMaxX(bounds) - halfW, newCenter.x));
+    newCenter.y = MAX(CGRectGetMinY(bounds) + halfH + 20, MIN(CGRectGetMaxY(bounds) - halfH - 20, newCenter.y));
 
     self.center = newCenter;
+    [self capturePosition];
     [pan setTranslation:CGPointZero inView:superview];
+}
+
+- (void)capturePosition {
+    CGRect bounds = self.superview.bounds;
+    if (!self.superview || CGRectIsEmpty(bounds)) return;
+    self.normalizedPosition = CGPointMake((self.center.x - bounds.origin.x) / bounds.size.width,
+                                          (self.center.y - bounds.origin.y) / bounds.size.height);
+}
+
+- (void)updatePositionForBounds {
+    CGRect bounds = self.superview.bounds;
+    if (!self.superview || CGRectIsEmpty(bounds)) return;
+    // Keep the logical target independent of the temporary marker animation/size.
+    self.center = CGPointMake(bounds.origin.x + self.normalizedPosition.x * bounds.size.width,
+                              bounds.origin.y + self.normalizedPosition.y * bounds.size.height);
 }
 
 - (void)setActive:(BOOL)active {
@@ -151,6 +176,9 @@
 @property (nonatomic, assign) NSInteger targetCycles;
 
 @property (nonatomic, assign) NSUInteger playbackGeneration;
+@property (nonatomic, assign) CGRect lastOverlayBounds;
+
+- (void)updateOverlayLayout;
 
 @end
 
@@ -207,6 +235,11 @@
         self.overlayWindow.backgroundColor = [UIColor clearColor];
         self.overlayWindow.rootViewController = [LCOverlayViewController new];
         self.overlayWindow.rootViewController.view.backgroundColor = [UIColor clearColor];
+        self.lastOverlayBounds = self.overlayWindow.bounds;
+        __weak typeof(self) weakSelf = self;
+        self.overlayWindow.layoutHandler = ^{
+            [weakSelf updateOverlayLayout];
+        };
         self.overlayWindow.hidden = NO;
 
         [self setupMiniBubble];
@@ -225,6 +258,26 @@
 }
 
 #pragma mark - Setup Toolbar & Floating Bubble
+
+- (void)updateOverlayLayout {
+    CGRect bounds = self.overlayWindow.bounds;
+    if (CGRectIsEmpty(bounds) || CGRectEqualToRect(bounds, self.lastOverlayBounds)) return;
+    self.lastOverlayBounds = bounds;
+    for (LCTargetMarker *marker in self.targets) {
+        [marker updatePositionForBounds];
+    }
+
+    // Keep the controls reachable after shrinking the guest window.
+    NSMutableArray<UIView *> *controls = [NSMutableArray array];
+    if (self.toolbarView) [controls addObject:self.toolbarView];
+    if (self.miniBubbleBtn) [controls addObject:self.miniBubbleBtn];
+    for (UIView *view in controls) {
+        CGFloat halfW = MIN(view.bounds.size.width, bounds.size.width) / 2.0;
+        CGFloat halfH = MIN(view.bounds.size.height, bounds.size.height) / 2.0;
+        view.center = CGPointMake(MAX(CGRectGetMinX(bounds) + halfW, MIN(CGRectGetMaxX(bounds) - halfW, view.center.x)),
+                                  MAX(CGRectGetMinY(bounds) + halfH, MIN(CGRectGetMaxY(bounds) - halfH, view.center.y)));
+    }
+}
 
 - (void)setupMiniBubble {
     CGFloat size = 44.0;
@@ -372,6 +425,7 @@
     [self.targets addObject:marker];
     marker.hidden = self.targetsHidden;
     [self.overlayWindow addSubview:marker];
+    [marker capturePosition];
 }
 
 - (void)removeTarget {
@@ -490,6 +544,8 @@
 
     NSInteger idx = self.currentTargetIndex % self.targets.count;
     LCTargetMarker *target = self.targets[idx];
+    [self.overlayWindow layoutIfNeeded];
+    [self updateOverlayLayout];
     CGPoint tapPoint = [target centerInWindow];
 
     // Hiệu ứng nhấp nháy marker
@@ -646,6 +702,21 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
 }
 
 - (UIWindow *)findAppKeyWindow {
+    // The overlay belongs to the guest scene. Never send its targets to another scene.
+    UIWindowScene *overlayScene = self.overlayWindow.windowScene;
+    if (overlayScene) {
+        for (UIWindow *window in overlayScene.windows) {
+            if (window != self.overlayWindow && !window.hidden && window.alpha > 0.01 && window.isKeyWindow) {
+                return window;
+            }
+        }
+        for (UIWindow *window in overlayScene.windows) {
+            if (window != self.overlayWindow && !window.hidden && window.alpha > 0.01 && window.windowLevel == UIWindowLevelNormal) {
+                return window;
+            }
+        }
+        return nil;
+    }
     if (@available(iOS 13.0, *)) {
         for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
             if ([scene isKindOfClass:[UIWindowScene class]] && scene.activationState == UISceneActivationStateForegroundActive) {
