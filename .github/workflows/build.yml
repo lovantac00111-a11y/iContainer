@@ -61,11 +61,6 @@ jobs:
         run: |
           set -o pipefail
           xcodebuild archive -archivePath "$archive_path" -scheme "$scheme" -"$filetype_parameter" "$file_to_build" -sdk iphoneos -arch arm64 -configuration Release
-      - name: Check embedded iContainer tunnel
-        run: |
-          test -f "$archive_path.xcarchive/Products/Applications/LiveContainer.app/PlugIns/iContainerTunnel.appex/Info.plist"
-          /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' \
-            "$archive_path.xcarchive/Products/Applications/LiveContainer.app/PlugIns/iContainerTunnel.appex/Info.plist"
 
       - name: Tar Build Artifact
         run: tar -cvf "$archive_path.xcarchive.tar" "$archive_path.xcarchive"

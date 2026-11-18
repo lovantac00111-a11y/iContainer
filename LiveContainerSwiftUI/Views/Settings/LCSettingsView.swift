@@ -149,12 +149,12 @@ struct LCSettingsView: View {
                 
                 Section {
                     NavigationLink {
-                        LCLocalVPNView()
+                        LCAutoRefreshView()
                     } label: {
-                        Label("LiveContainer Local VPN", systemImage: "lock.shield")
+                        Label("Tự động làm mới (Auto-Refresh)", systemImage: "arrow.clockwise.circle")
                     }
                 } footer: {
-                    Text("VPN tích hợp cần được Apple cấp quyền Network Extension khi ký ứng dụng.")
+                    Text("Tự động làm mới chứng chỉ 7 ngày bằng SideStore CoreDevice và LocalDevVPN.")
                 }
 
                 if #available(iOS 16.1, *) {
