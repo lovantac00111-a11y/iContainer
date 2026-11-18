@@ -7,6 +7,10 @@ struct LCAppContainersBar: View {
     var onLaunch: ((LCContainer) -> Void)? = nil
     var onOpenSettings: (() -> Void)? = nil
 
+    @State private var renamingContainer: LCContainer? = nil
+    @State private var newNameText: String = ""
+    @State private var showRenameAlert: Bool = false
+
     // Cột lưới linh hoạt: tự động chia 3 hoặc 4 cột tùy kích thước màn hình
     // Giúp hiển thị tất cả các container cùng lúc mà không cần cuộn ngang
     private let columns = [
@@ -106,6 +110,18 @@ struct LCAppContainersBar: View {
                     )
                     .contextMenu {
                         Button {
+                            renamingContainer = container
+                            if UUID(uuidString: container.name) != nil || (container.name.count > 20 && container.name.contains("-")) {
+                                newNameText = ""
+                            } else {
+                                newNameText = container.name
+                            }
+                            showRenameAlert = true
+                        } label: {
+                            Label("Đổi tên container", systemImage: "pencil")
+                        }
+
+                        Button {
                             app.uiSelectedContainer = container
                             onLaunch?(container)
                         } label: {
@@ -139,14 +155,42 @@ struct LCAppContainersBar: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(Color.gray.opacity(0.15), lineWidth: 0.5)
         )
+        .alert("Đổi tên Container", isPresented: $showRenameAlert) {
+            TextField("Nhập tên mới (ví dụ: Acc Chính, Farm 1...)", text: $newNameText)
+            Button("Hủy", role: .cancel) {}
+            Button("Lưu") {
+                if let container = renamingContainer {
+                    saveRenamedContainer(container: container, newName: newNameText)
+                }
+            }
+        } message: {
+            Text("Tên này sẽ được hiển thị trên các ô trong lưới Containers.")
+        }
     }
 
     private func displayContainerName(_ container: LCContainer) -> String {
         let name = container.name
-        // Nếu tên là UUID dài, hiển thị Gốc (1)
+        // Nếu tên là UUID dài do hệ thống tự sinh ban đầu, hiển thị Gốc (1)
         if UUID(uuidString: name) != nil || (name.count > 20 && name.contains("-")) {
             return "Gốc (1)"
         }
         return name
+    }
+
+    private func saveRenamedContainer(container: LCContainer, newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        container.name = trimmed
+
+        var groupId = container.keychainGroupId
+        if groupId <= 0 || groupId >= SharedModel.keychainAccessGroupCount {
+            groupId = 1
+        }
+        if let bundleId = app.appInfo.bundleIdentifier() {
+            container.makeLCContainerInfoPlist(appIdentifier: bundleId, keychainGroupId: groupId)
+        }
+        app.appInfo.containers = app.uiContainers
+        app.objectWillChange.send()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 }

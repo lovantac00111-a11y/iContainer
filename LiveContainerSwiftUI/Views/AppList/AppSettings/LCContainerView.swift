@@ -62,6 +62,10 @@ struct LCContainerView : View {
                                 container.name = typingContainerName
                                 saveContainer()
                             }
+                            .onChange(of: typingContainerName) { newValue in
+                                container.name = newValue
+                                saveContainer()
+                            }
                     }
                     HStack {
                         Text("lc.container.containerFolderName".loc)
