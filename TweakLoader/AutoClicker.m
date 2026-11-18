@@ -178,6 +178,8 @@
 @property (nonatomic, strong) UIButton *miniBubbleBtn;
 @property (nonatomic, strong) UIButton *addTargetBtn;
 @property (nonatomic, strong) UIButton *removeTargetBtn;
+@property (nonatomic, strong) UIButton *settingsBtn;
+@property (nonatomic, strong) UIButton *minimizeBtn;
 @property (nonatomic, strong) NSMutableArray<LCTargetMarker *> *targets;
 
 @property (nonatomic, assign) BOOL isPlaying;
@@ -199,6 +201,7 @@
 
 - (void)updateOverlayLayout;
 - (void)keepControlInBounds:(UIView *)view;
+- (void)updateToolbarControls;
 
 @end
 
@@ -417,6 +420,7 @@
 
     // 5. Settings (Gear)
     UIButton *gearBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.settingsBtn = gearBtn;
     [gearBtn setTitle:@"⚙" forState:UIControlStateNormal];
     gearBtn.titleLabel.font = [UIFont systemFontOfSize:18];
     [gearBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -425,6 +429,7 @@
 
     // 6. Minimize (Close to bubble)
     UIButton *minBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.minimizeBtn = minBtn;
     [minBtn setTitle:@"✕" forState:UIControlStateNormal];
     minBtn.titleLabel.font = [UIFont boldSystemFontOfSize:16];
     [minBtn setTitleColor:[UIColor colorWithWhite:0.7 alpha:1.0] forState:UIControlStateNormal];
@@ -435,6 +440,21 @@
     [self.toolbarView addGestureRecognizer:pan];
 
     [self.overlayWindow addSubview:self.toolbarView];
+    [self updateToolbarControls];
+}
+
+- (void)updateToolbarControls {
+    if (!self.toolbarView) return;
+    self.addTargetBtn.hidden = self.isPlaying || self.targetsHidden;
+    self.removeTargetBtn.hidden = self.isPlaying || self.targetsHidden;
+    self.settingsBtn.hidden = self.isPlaying;
+    self.minimizeBtn.hidden = self.isPlaying;
+
+    // Keep Pause and visibility available while playing, with the same button size.
+    NSInteger visibleButtonCount = self.isPlaying ? 2 : (self.targetsHidden ? 4 : 6);
+    self.toolbarView.bounds = CGRectMake(0, 0, 44.0, 260.0 * visibleButtonCount / 6.0);
+    [self.toolbarView layoutIfNeeded];
+    [self keepControlInBounds:self.toolbarView];
 }
 
 - (void)handleToolbarPan:(UIPanGestureRecognizer *)pan {
@@ -489,12 +509,7 @@
 
 - (void)toggleTargetsVisibility {
     self.targetsHidden = !self.targetsHidden;
-    self.addTargetBtn.hidden = self.targetsHidden;
-    self.removeTargetBtn.hidden = self.targetsHidden;
-    // Hidden arranged subviews leave the stack; keep the remaining buttons at their usual size.
-    self.toolbarView.bounds = CGRectMake(0, 0, 44.0, 260.0 * (self.targetsHidden ? 4.0 / 6.0 : 1.0));
-    [self.toolbarView layoutIfNeeded];
-    [self keepControlInBounds:self.toolbarView];
+    [self updateToolbarControls];
     for (LCTargetMarker *marker in self.targets) {
         marker.hidden = self.targetsHidden;
     }
@@ -565,6 +580,7 @@
 
     [self.playBtn setTitle:@"⏸" forState:UIControlStateNormal];
     [self.playBtn setTitleColor:[UIColor colorWithRed:1.0 green:0.25 blue:0.25 alpha:1.0] forState:UIControlStateNormal];
+    [self updateToolbarControls];
 
     [self runClickLoop];
 }
@@ -575,6 +591,7 @@
 
     [self.playBtn setTitle:@"▶" forState:UIControlStateNormal];
     [self.playBtn setTitleColor:[UIColor colorWithRed:0.2 green:0.85 blue:0.4 alpha:1.0] forState:UIControlStateNormal];
+    [self updateToolbarControls];
 
     for (LCTargetMarker *m in self.targets) {
         [m setActive:NO];
