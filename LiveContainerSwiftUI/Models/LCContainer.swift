@@ -362,32 +362,7 @@ class LCContainer : ObservableObject, Hashable {
         }
     }
 
-    static func cleanAccountPreferences(in preferencesURL: URL) {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: preferencesURL.path),
-              let files = try? fm.contentsOfDirectory(at: preferencesURL, includingPropertiesForKeys: nil) else { return }
-        for file in files where file.pathExtension == "plist" {
-            guard let dict = NSDictionary(contentsOf: file) as? [String: Any] else { continue }
-            var cleanedDict = dict
-            var modified = false
-            for (key, _) in dict {
-                let lowerKey = key.lowercased()
-                let isAccountKey = lowerKey.contains("token") || lowerKey.contains("account") ||
-                                   lowerKey.contains("login") || lowerKey.contains("session") ||
-                                   lowerKey.contains("password") || lowerKey.contains("auth") ||
-                                   lowerKey.contains("deviceid") || lowerKey.contains("guestid")
-                if isAccountKey {
-                    cleanedDict.removeValue(forKey: key)
-                    modified = true
-                }
-            }
-            if modified, let data = try? PropertyListSerialization.data(fromPropertyList: cleanedDict, format: .binary, options: 0) {
-                try? data.write(to: file, options: .atomic)
-            }
-        }
-    }
-
-    static func createAntLegionResources(from source: URL, at destination: URL, clone: Bool) throws {
+    static func createAntLegionResources(from source: URL, at destination: URL) throws {
         let fm = FileManager.default
         // A clone can contain symlinks or files written after its creation.
         // Select known asset files, not entire trees inherited from that clone.
@@ -435,13 +410,8 @@ class LCContainer : ObservableObject, Hashable {
             for asset in assets {
                 let target = destination.appendingPathComponent(asset.path)
                 try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if clone {
-                    // Copy the resolved file so a clone never inherits the source's links.
-                    try fm.copyItem(at: asset.source, to: target)
-                } else {
-                    // Link only this asset; new files in the source stay private.
-                    try fm.createSymbolicLink(at: target, withDestinationURL: asset.source)
-                }
+                // Link only this asset; new files in the source stay private.
+                try fm.createSymbolicLink(at: target, withDestinationURL: asset.source)
             }
 
             try prepareAntLegionResourceMetadata(from: source, at: destination)

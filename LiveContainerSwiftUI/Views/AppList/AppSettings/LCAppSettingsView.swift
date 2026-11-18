@@ -968,14 +968,8 @@ extension LCAppSettingsView : LCSelectContainerViewDelegate {
 }
 
 extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
-    func createLinkedContainer(source: LCContainer, displayName: String, mode: Int, antLegionResourcesOnly: Bool) async {
-        guard mode != 1 || antLegionResourcesOnly else {
-            errorInfo = "Symlink cần bật ‘Ant Legion — chỉ lấy tài nguyên’ để tránh dùng chung dữ liệu đăng nhập."
-            errorShow = true
-            return
-        }
+    func createLinkedContainer(source: LCContainer, displayName: String) async {
         let newName = NSUUID().uuidString
-        let fm = FileManager.default
         let dest: URL
         if model.uiIsShared {
             dest = LCPath.lcGroupDataPath.appendingPathComponent(newName)
@@ -997,52 +991,14 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
             return
         }
 
-        let isClone = (mode == 0)
-        if antLegionResourcesOnly {
-            do {
-                try LCContainer.createAntLegionResources(from: source.containerURL, at: dest, clone: isClone)
-            } catch {
-                errorInfo = error.localizedDescription
-                errorShow = true
-                return
-            }
-        } else if isClone {
-            // Mode 0: APFS Clone (0 MB Copy-on-Write, instant, 100% native game support)
-            do {
-                try fm.copyItem(at: source.containerURL, to: dest)
-            } catch {
-                errorInfo = error.localizedDescription
-                errorShow = true
-                return
-            }
-            
-            // Re-create clean tmp directory in destination
-            let destTmp = dest.appendingPathComponent("tmp")
-            try? fm.removeItem(at: destTmp)
-            try? fm.createDirectory(at: destTmp, withIntermediateDirectories: true)
-            
-            // Remove source's LCContainerInfo.plist so destination container writes its own
-            let destInfo = dest.appendingPathComponent("LCContainerInfo.plist")
-            try? fm.removeItem(at: destInfo)
-
-            // Clear session & account storage so destination gets a fresh login session
-            for sub in ["Library/WebKit", "Library/Cookies", "Library/HTTPStorages", "Library/Caches/WebKit", "LCAppGroup"] {
-                try? fm.removeItem(at: dest.appendingPathComponent(sub))
-            }
-            
-            // Clean account-specific tokens from Preferences while keeping game version & config
-            LCContainer.cleanAccountPreferences(in: dest.appendingPathComponent("Library/Preferences"))
-        } else {
-            // Mode 1: Symlink
-            do {
-                try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-            } catch {
-                errorInfo = error.localizedDescription
-                errorShow = true
-                return
-            }
+        do {
+            try LCContainer.createAntLegionResources(from: source.containerURL, at: dest)
+        } catch {
+            errorInfo = error.localizedDescription
+            errorShow = true
+            return
         }
-        
+
         sharedModel.appDataFolderNames.append(newName)
         let newContainer = LCContainer(
             folderName: newName,
@@ -1050,12 +1006,11 @@ extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
             isShared: model.uiIsShared,
             isolateAppGroup: true,
             spoofIdentifierForVendor: true,
-            linkedSourceFolderName: isClone ? nil : source.folderName,
-            linkedSourceName: source.name,
-            isClone: isClone
+            linkedSourceFolderName: source.folderName,
+            linkedSourceName: source.name
         )
         
-        newContainer.antLegionResourcesOnly = antLegionResourcesOnly
+        newContainer.antLegionResourcesOnly = true
 
         model.uiContainers.append(newContainer)
         // Automatically switch active container to the newly created container
