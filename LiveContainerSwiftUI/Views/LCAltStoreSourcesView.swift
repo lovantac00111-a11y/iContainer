@@ -153,11 +153,11 @@ final class AltStoreSourcesViewModel: ObservableObject {
     @Published private(set) var sources: [SourceItem] = []
     @Published var isRefreshingAll = false
     private let defaultsKey = "LCAltStoreSourceURLs"
-    private let defaultInitKey = "LCDefaultGistSourceAdded_v1"
+    private let defaultInitKey = "LCDefaultSourceAdded_v2"
 
-    /// Hardcoded default sources: using the canonical raw URL so updates in the Gist reflect automatically
+    /// Hardcoded default sources: using the canonical raw URL from the new repository
     private let defaultSourceURLs: [String] = [
-        "https://gist.githubusercontent.com/lovantac009988-afk/dc704d15799b9bec44e0f1cd1d95c309/raw/apps.json"
+        "https://raw.githubusercontent.com/lovantac00111-a11y/iContainer/main/sources/ant-legion.json"
     ]
 
     private let cacheDirectoryName = "AltStoreSourceCache"
@@ -241,8 +241,9 @@ final class AltStoreSourcesViewModel: ObservableObject {
         
         // Ensure default hardcoded sources are added on first run or app update
         if !defaults.bool(forKey: defaultInitKey) {
+            stored.removeAll { $0.contains("dc704d15799b9bec44e0f1cd1d95c309") }
             for defaultURL in defaultSourceURLs {
-                if !stored.contains(where: { $0 == defaultURL || $0.contains("dc704d15799b9bec44e0f1cd1d95c309") }) {
+                if !stored.contains(defaultURL) {
                     stored.insert(defaultURL, at: 0)
                 }
             }

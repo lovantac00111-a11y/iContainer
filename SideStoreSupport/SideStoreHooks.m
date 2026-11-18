@@ -99,7 +99,7 @@ NSURL* SideStoreSource_hook_altStoreSourceURL(id self, SEL cmd) {
     static NSURL* sourceURL = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        sourceURL = [NSURL URLWithString:@"https://github.com/lovantac009988-afk/iContainer/releases/download/icontainer-source/icontainer-source.json"];
+        sourceURL = [NSURL URLWithString:@"https://github.com/lovantac00111-a11y/iContainer/releases/download/icontainer-source/icontainer-source.json"];
     });
     return sourceURL;
 }

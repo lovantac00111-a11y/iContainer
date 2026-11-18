@@ -17,7 +17,7 @@ and Xcode configuration are retained.
 When starting a manual run, enable “Publish IPA and SideStore source to Releases
 (optional)” only if you want to publish a release. This updates:
 
-https://github.com/lovantac009988-afk/iContainer/releases/download/icontainer-source/icontainer-source.json
+https://github.com/lovantac00111-a11y/iContainer/releases/download/icontainer-source/icontainer-source.json
 
 Artifacts-only builds do not update that source. The built-in SideStore's custom
 update source requires a separately published, publicly accessible JSON and IPA.
