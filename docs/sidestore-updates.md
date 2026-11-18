@@ -1,27 +1,24 @@
-# iContainer + SideStore updates
+# Downloading iContainer builds
 
-After this change is pushed to the default branch, a successful build publishes
-`LiveContainer+SideStore.ipa` to a versioned GitHub release and then updates:
+Default builds upload IPA files to GitHub Actions Artifacts.
+
+1. Open Actions → Xcode - Build and select a successful run.
+2. Under Artifacts, download `LiveContainer+SideStore.ipa`.
+3. Extract the downloaded ZIP to obtain the IPA.
+4. Install over the existing app with the same Apple account and bundle ID,
+   keeping required extensions. Do not delete the existing app.
+
+Pushes, pull requests and default manual runs build and upload artifacts only.
+No source URL is required to download artifacts. The existing xcode-27 runner
+and Xcode configuration are retained.
+
+## Optional release publication
+
+When starting a manual run, enable “Publish IPA and SideStore source to Releases
+(optional)” only if you want to publish a release. This updates:
 
 https://github.com/lovantac009988-afk/iContainer/releases/download/icontainer-source/icontainer-source.json
 
-The bundled SideStore uses this URL as its default source through
-`SideStoreSource_hook_altStoreSourceURL`. Settings → “Cập nhật iContainer” opens
-the bundled SideStore; use My Apps to check/install updates. Existing SideStore
-databases may retain the old source: add the URL in Sources once if necessary.
-Install/update the
-iContainer + SideStore entry using the same Apple account and keep extensions.
-Do not delete the existing app. If the existing installation is not associated
-with this source, install its entry once to associate it.
-
-The source URL becomes available only after the first successful publication.
-The repository and release assets must be public for SideStore to download them.
-Pushes to the default branch publish automatically; pull requests only build.
-Manual builds publish when “Create a nightly release” is selected.
-
-Each build receives a unique CFBundleVersion; the source reads the actual bundle
-ID, version, build number and size from the finished IPA. Bundle ID is preserved.
-IPA URLs are immutable per run/attempt. The existing macOS runner and Xcode
-configuration are retained; the `xcode-27` runner must be online.
-
-The older upstream source workflow does not manage this separate source URL.
+Artifacts-only builds do not update that source. The built-in SideStore's custom
+update source requires a separately published, publicly accessible JSON and IPA.
+Downloading an Actions artifact is separate from SideStore refresh/signing.
