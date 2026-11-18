@@ -9,6 +9,7 @@
 #import "utils.h"
 #import "../LiveContainer/AutoClickerNotification.h"
 #import <notify.h>
+#import <math.h>
 
 // The app content keeps a portrait 9:20 ratio; window controls sit outside it.
 static const CGFloat LCWindowContentAspectRatio = 9.0 / 20.0;
@@ -28,7 +29,13 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 @property(nonatomic) int pid;
 @property(nonatomic) CGRect originalFrame;
 @property(nonatomic) UIBarButtonItem *maximizeButton;
+@property(nonatomic) NSArray<UIBarButtonItem *> *windowButtons;
+@property(nonatomic) NSMutableArray<NSLayoutConstraint *> *windowButtonSizeConstraints;
+@property(nonatomic) CGFloat windowControlScale;
+@property(nonatomic) BOOL controlsShowMaximized;
 @property(nonatomic) bool isAppTerminationRequested;
+- (UIBarButtonItem *)windowButtonWithSymbol:(NSString *)symbol color:(UIColor *)color action:(SEL)action;
+- (void)updateWindowControls;
 @end
 
 @implementation DecoratedAppSceneViewController
@@ -74,31 +81,19 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
         }
     }];
     
-    UIImage *minimizeImage = [UIImage systemImageNamed:@"minus.circle"];
-    UIImageConfiguration *minimizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:LCWindowButtonPointSize weight:UIImageSymbolWeightMedium];
-    minimizeImage = [minimizeImage imageWithConfiguration:minimizeConfig];
-    UIBarButtonItem *minimizeButton = [[UIBarButtonItem alloc] initWithImage:minimizeImage style:UIBarButtonItemStylePlain target:self action:@selector(minimizeWindow)];
-    minimizeButton.tintColor = [UIColor systemYellowColor];
+    self.windowButtonSizeConstraints = [NSMutableArray array];
+    UIBarButtonItem *minimizeButton = [self windowButtonWithSymbol:@"minus.circle" color:UIColor.systemYellowColor action:@selector(minimizeWindow)];
     
     NSString *maximizeImageName = _isMaximized ? @"arrow.down.right.and.arrow.up.left.circle" : @"arrow.up.left.and.arrow.down.right.circle";
-    UIImage *maximizeImage = [UIImage systemImageNamed:maximizeImageName];
-    UIImageConfiguration *maximizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:LCWindowButtonPointSize weight:UIImageSymbolWeightMedium];
-    maximizeImage = [maximizeImage imageWithConfiguration:maximizeConfig];
-    self.maximizeButton = [[UIBarButtonItem alloc] initWithImage:maximizeImage style:UIBarButtonItemStylePlain target:self action:@selector(maximizeWindow)];
-    self.maximizeButton.tintColor = [UIColor systemGreenColor];
-    
-    UIImage *closeImage = [UIImage systemImageNamed:@"xmark.circle"];
-    UIImageConfiguration *closeConfig = [UIImageSymbolConfiguration configurationWithPointSize:LCWindowButtonPointSize weight:UIImageSymbolWeightMedium];
-    closeImage = [closeImage imageWithConfiguration:closeConfig];
-    UIBarButtonItem *closeButton = [[UIBarButtonItem alloc] initWithImage:closeImage style:UIBarButtonItemStylePlain target:self action:@selector(closeWindow)];
-    closeButton.tintColor = [UIColor systemRedColor];
-    
-    UIImage *autoClickerImage = [[UIImage systemImageNamed:@"hand.tap"] imageWithConfiguration:minimizeConfig];
-    UIBarButtonItem *autoClickerButton = [[UIBarButtonItem alloc] initWithImage:autoClickerImage style:UIBarButtonItemStylePlain target:self action:@selector(toggleAutoClicker)];
-    autoClickerButton.tintColor = [UIColor systemBlueColor];
-    autoClickerButton.accessibilityLabel = @"lc.multitask.toggleAutoClicker".loc;
+    self.maximizeButton = [self windowButtonWithSymbol:maximizeImageName color:UIColor.systemGreenColor action:@selector(maximizeWindow)];
+
+    UIBarButtonItem *closeButton = [self windowButtonWithSymbol:@"xmark.circle" color:UIColor.systemRedColor action:@selector(closeWindow)];
+
+    UIBarButtonItem *autoClickerButton = [self windowButtonWithSymbol:@"hand.tap" color:UIColor.systemBlueColor action:@selector(toggleAutoClicker)];
+    autoClickerButton.customView.accessibilityLabel = @"lc.multitask.toggleAutoClicker".loc;
 
     NSArray *barButtonItems = @[closeButton, self.maximizeButton, minimizeButton, autoClickerButton];
+    self.windowButtons = barButtonItems;
     if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
         // resize handle overlaps the close button, so put the buttons on the left
         self.navigationItem.leftBarButtonItems = barButtonItems;
@@ -106,8 +101,9 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
         self.navigationItem.rightBarButtonItems = barButtonItems;
     }
 
+    [self updateWindowControls];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 rightMargin:-4.0];
+        [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 * self.windowControlScale rightMargin:-4.0 * self.windowControlScale];
     });
 
     return self;
@@ -118,6 +114,45 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     if (pid > 0 && self.appSceneVC.isAppRunning) {
         notify_post(LCAutoClickerToggleNotificationName(pid).UTF8String);
     }
+}
+
+- (UIBarButtonItem *)windowButtonWithSymbol:(NSString *)symbol color:(UIColor *)color action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.tintColor = color;
+    [button setImage:[UIImage systemImageNamed:symbol] forState:UIControlStateNormal];
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    NSArray *constraints = @[[button.widthAnchor constraintEqualToConstant:LCWindowBarHeight],
+                             [button.heightAnchor constraintEqualToConstant:LCWindowBarHeight]];
+    [self.windowButtonSizeConstraints addObjectsFromArray:constraints];
+    [NSLayoutConstraint activateConstraints:constraints];
+    return [[UIBarButtonItem alloc] initWithCustomView:button];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self updateWindowControls];
+}
+
+- (void)updateWindowControls {
+    if (self.windowButtons.count == 0 || self.view.bounds.size.width <= 0) return;
+    CGFloat scale = MIN(1.0, self.view.bounds.size.width / 320.0);
+    if (fabs(scale - self.windowControlScale) < 0.0001 && self.controlsShowMaximized == self.isMaximized) return;
+    self.windowControlScale = scale;
+    self.controlsShowMaximized = self.isMaximized;
+    UIImageConfiguration *configuration = [UIImageSymbolConfiguration configurationWithPointSize:LCWindowButtonPointSize * scale weight:UIImageSymbolWeightMedium];
+    NSArray<NSString *> *symbols = @[@"xmark.circle",
+        self.isMaximized ? @"arrow.down.right.and.arrow.up.left.circle" : @"arrow.up.left.and.arrow.down.right.circle",
+        @"minus.circle", @"hand.tap"];
+    for (NSUInteger index = 0; index < self.windowButtons.count; index++) {
+        UIButton *button = (UIButton *)self.windowButtons[index].customView;
+        [button setImage:[[UIImage systemImageNamed:symbols[index]] imageWithConfiguration:configuration] forState:UIControlStateNormal];
+    }
+    for (NSLayoutConstraint *constraint in self.windowButtonSizeConstraints) {
+        constraint.constant = LCWindowBarHeight * scale;
+    }
+    self.navigationBar.titleTextAttributes = @{NSFontAttributeName: [UIFont systemFontOfSize:12.0 * scale weight:UIFontWeightSemibold]};
+    [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 * scale rightMargin:-4.0 * scale];
 }
 
 - (void)setupDecoratedView {
@@ -326,9 +361,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
             [self.view layoutIfNeeded];
         } completion:^(BOOL finished) {
             self.isMaximized = NO;
-            UIImage *maximizeImage = [UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right.circle"];
-            UIImageConfiguration *maximizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:LCWindowButtonPointSize weight:UIImageSymbolWeightMedium];
-            self.maximizeButton.image = [maximizeImage imageWithConfiguration:maximizeConfig];
+            [self updateWindowControls];
         }];
     } else {
         updateSettingsBlock = ^(UIMutableApplicationSceneSettings *settings) {
@@ -346,9 +379,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
             
             [self.view layoutIfNeeded];
         } completion:^(BOOL finished) {
-            UIImage *restoreImage = [UIImage systemImageNamed:@"arrow.down.right.and.arrow.up.left.circle"];
-            UIImageConfiguration *restoreConfig = [UIImageSymbolConfiguration configurationWithPointSize:LCWindowButtonPointSize weight:UIImageSymbolWeightMedium];
-            self.maximizeButton.image = [restoreImage imageWithConfiguration:restoreConfig];
+            [self updateWindowControls];
         }];
     }
 }
@@ -477,7 +508,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
         }
         
         [self updateVerticalConstraints];
-        [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 rightMargin:-4.0];
+        [self adjustNavigationBarButtonSpacingWithNegativeSpacing:-8.0 * self.windowControlScale rightMargin:-4.0 * self.windowControlScale];
         
         if(_isMaximized) {
             [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
