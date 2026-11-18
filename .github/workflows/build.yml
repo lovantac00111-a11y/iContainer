@@ -53,6 +53,16 @@ jobs:
           file_to_build=`ls -A | grep -i \\.xcworkspace\$ || ls -A | grep -i \\.xcodeproj\$`
           file_to_build=`echo $file_to_build | awk '{$1=$1;print}'`
           echo "file_to_build=$file_to_build" >> $GITHUB_OUTPUT
+      - name: Set unique build number
+        run: |
+          python3 - <<'PY'
+          import os, plistlib
+          from pathlib import Path
+          p = Path('LiveContainer/Info.plist')
+          data = plistlib.loads(p.read_bytes())
+          data['CFBundleVersion'] = os.environ['GITHUB_RUN_NUMBER'] + '.' + os.environ['GITHUB_RUN_ATTEMPT']
+          p.write_bytes(plistlib.dumps(data))
+          PY
       - name: Archive
         env:
           scheme: ${{ steps.scheme.outputs.scheme }}
@@ -86,62 +96,39 @@ jobs:
           path: ${{ env.scheme }}+SideStore.ipa
 
   release__nightly:
-    name: Nightly Release
+    name: Publish iContainer update
     permissions:
       contents: write
-    if: inputs.release__nightly
+    if: (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) || (github.event_name == 'workflow_dispatch' && inputs.release__nightly)
     runs-on: ubuntu-latest
     needs: [build]
     concurrency:
-      group: release__nightly
-      cancel-in-progress: true
-
+      group: icontainer-source
+      cancel-in-progress: false
     steps:
-      - name: Checkout
-        uses: actions/checkout@v3
-      - name: Download a Build Artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.build.outputs.artifact }}
-      - name: Download a Build Artifact2
-        uses: actions/download-artifact@v8
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
         with:
           name: ${{ needs.build.outputs.artifact2 }}
-      - name: Get Commit Info
-        id: commit_info
-        run: |
-          COMMIT_SHA=$(git rev-parse HEAD)
-          COMMIT_MSG=$(git log -1 --pretty=%s)
-          echo "COMMIT_SHA=$COMMIT_SHA" >> $GITHUB_ENV
-          echo "COMMIT_MSG=$COMMIT_MSG" >> $GITHUB_ENV
-      - name: Update AltStore source
-        id: update_source
+      - name: Generate source from IPA
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NIGHTLY_LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
-          commit_sha: ${{ env.COMMIT_SHA }}
-          commit_msg: ${{ env.COMMIT_MSG }}
+          RELEASE_TAG: build-${{ github.run_number }}-${{ github.run_attempt }}
         run: |
-          python .github/update_json.py
-      - name: Nightly Release
-        uses: andelf/nightly-release@5834076edc55cc05975561c9722043f072ac5c26
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with: 
-          body: |
-            **Commit:** [${{ github.sha }}](https://github.com/${{ github.repository }}/commit/${{ github.sha }})
-            **Message:** ${{ github.event.head_commit.message }}
-            
-            This is a nightly release [created automatically with GitHub Actions workflow](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}).
-          files: |
-            ${{ needs.build.outputs.artifact }}
-            ${{ needs.build.outputs.artifact2 }}
-            .github/apps_nightly.json
-      - name: Update apps.json in Release 1.0
+          python3 .github/create_icontainer_source.py --ipa 'LiveContainer+SideStore.ipa' --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --commit "$GITHUB_SHA"
+      - name: Publish versioned IPA
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: "1.0"
-          files: |
-            .github/apps_ss_lc.json
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: build-${{ github.run_number }}-${{ github.run_attempt }}
+          target_commitish: ${{ github.sha }}
+          name: iContainer build ${{ github.run_number }}.${{ github.run_attempt }}
+          prerelease: true
+          files: LiveContainer+SideStore.ipa
+          fail_on_unmatched_files: true
+      - name: Publish stable source URL
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: icontainer-source
+          name: iContainer SideStore Source
+          prerelease: true
+          files: icontainer-source.json
+          fail_on_unmatched_files: true
