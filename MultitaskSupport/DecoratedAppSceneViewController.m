@@ -119,6 +119,9 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 - (UIBarButtonItem *)windowButtonWithSymbol:(NSString *)symbol color:(UIColor *)color action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     button.tintColor = color;
+    button.backgroundColor = UIColor.tertiarySystemFillColor;
+    button.layer.cornerRadius = LCWindowBarHeight / 2.0;
+    button.clipsToBounds = YES;
     [button setImage:[UIImage systemImageNamed:symbol] forState:UIControlStateNormal];
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     button.translatesAutoresizingMaskIntoConstraints = NO;
@@ -126,7 +129,14 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
                              [button.heightAnchor constraintEqualToConstant:LCWindowBarHeight]];
     [self.windowButtonSizeConstraints addObjectsFromArray:constraints];
     [NSLayoutConstraint activateConstraints:constraints];
-    return [[UIBarButtonItem alloc] initWithCustomView:button];
+    UIBarButtonItem *item = [[UIBarButtonItem alloc] initWithCustomView:button];
+    // UIKit's shared glass background has its own minimum size, independent of
+    // the custom button. Draw the background on the resizable button instead.
+    SEL hideBackground = NSSelectorFromString(@"setHidesSharedBackground:");
+    if ([item respondsToSelector:hideBackground]) {
+        ((void (*)(id, SEL, BOOL))[item methodForSelector:hideBackground])(item, hideBackground, YES);
+    }
+    return item;
 }
 
 - (void)viewDidLayoutSubviews {
@@ -146,6 +156,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
         @"minus.circle", @"hand.tap"];
     for (NSUInteger index = 0; index < self.windowButtons.count; index++) {
         UIButton *button = (UIButton *)self.windowButtons[index].customView;
+        button.layer.cornerRadius = LCWindowBarHeight * scale / 2.0;
         [button setImage:[[UIImage systemImageNamed:symbols[index]] imageWithConfiguration:configuration] forState:UIControlStateNormal];
     }
     for (NSLayoutConstraint *constraint in self.windowButtonSizeConstraints) {
