@@ -136,21 +136,7 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
         let appInfo = model.appInfo
         var menuChildren: [UIMenuElement] = []
 
-        // 1. Containers Picker (Equivalent to a Menu with single selection)
-        if model.uiContainers.count > 1 {
-            let containerActions = model.uiContainers.map { [weak self] container in
-                UIAction(
-                    title: container.name,
-                    state: container == model.uiSelectedContainer ? .on : .off
-                ) { _ in
-                    model.uiSelectedContainer = container
-                    self?.refreshView()
-                }
-            }
-            menuChildren.append(UIMenu(title: "Containers", options: .displayInline, children: containerActions))
-        }
-
-        // 2. Main Section
+        // 1. Main Action Section (Mở, Thêm vào Màn hình Chính, Cài đặt...) - Đưa lên trên cùng
         var sectionChildren: [UIMenuElement] = []
         if !model.uiIsShared, model.uiSelectedContainer != nil {
             sectionChildren.append(UIAction(
@@ -161,7 +147,7 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
             })
         }
 
-        // Multitask Toggle
+        // Multitask Toggle / Run
         if #available(iOS 16.0, *) {
             let shouldLaunchInMultitaskMode = model.shouldLaunchInMultitaskMode
             sectionChildren.append(UIAction(
@@ -219,6 +205,21 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
             options: .displayInline,
             children: sectionChildren
         ))
+
+        // 2. Containers Picker Section (Nằm phía dưới các nút thao tác chính)
+        if model.uiContainers.count > 1 {
+            let containerActions = model.uiContainers.map { [weak self] container in
+                UIAction(
+                    title: container.name,
+                    state: container == model.uiSelectedContainer ? .on : .off
+                ) { _ in
+                    model.uiSelectedContainer = container
+                    self?.refreshView()
+                }
+            }
+            menuChildren.append(UIMenu(title: "Containers", options: .displayInline, children: containerActions))
+        }
+
         return UIMenu(title: "", children: menuChildren)
     }
 
