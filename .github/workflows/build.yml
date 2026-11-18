@@ -58,16 +58,9 @@ jobs:
           file_to_build=`ls -A | grep -i \\.xcworkspace\$ || ls -A | grep -i \\.xcodeproj\$`
           file_to_build=`echo $file_to_build | awk '{$1=$1;print}'`
           echo "file_to_build=$file_to_build" >> $GITHUB_OUTPUT
-      - name: Set unique build number
+      - name: Set unique release version and build number
         run: |
-          python3 - <<'PY'
-          import os, plistlib
-          from pathlib import Path
-          p = Path('LiveContainer/Info.plist')
-          data = plistlib.loads(p.read_bytes())
-          data['CFBundleVersion'] = os.environ['GITHUB_RUN_NUMBER'] + '.' + os.environ['GITHUB_RUN_ATTEMPT']
-          p.write_bytes(plistlib.dumps(data))
-          PY
+          python3 .github/prepare_build_version.py
       - name: Archive
         env:
           scheme: ${{ steps.scheme.outputs.scheme }}
