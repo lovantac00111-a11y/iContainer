@@ -134,9 +134,16 @@ struct LCLocalVPNView: View {
                         .foregroundColor(.secondary)
                 }
                 if let error = vpn.lastError {
-                    Text(error)
-                        .foregroundColor(.red)
-                        .font(.footnote)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(error)
+                            .foregroundColor(.red)
+                            .font(.footnote)
+                        if error.contains("mã 5") || error.contains("permission denied") {
+                            Text("⚠️ Lưu ý: Tài khoản Apple miễn phí (Free Apple ID) bị iOS chặn quyền Network Extension nên không thể lưu cấu hình VPN trực tiếp trong app. Hãy xem giải pháp LocalDevVPN từ App Store ở bên dưới.")
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        }
+                    }
                 }
                 Button("Tạo / cập nhật cấu hình VPN") {
                     Task { await vpn.configure() }
@@ -151,15 +158,56 @@ struct LCLocalVPNView: View {
                 }
                 .disabled(vpn.busy)
             } header: {
-                Text("LocalDevVPN tích hợp")
+                Text("LocalDevVPN tích hợp (Yêu cầu Apple Dev trả phí)")
             } footer: {
-                Text("Yêu cầu Network Extension entitlement hợp lệ trên cả LiveContainer và Tunnel Provider. Lần đầu iOS sẽ hỏi quyền cấu hình VPN. Không tự tắt VPN của ứng dụng khác.")
+                Text("Dành cho tài khoản Apple Developer có cấp quyền Network Extension packet-tunnel-provider.")
             }
 
             Section {
-                Text("Sau khi VPN kết nối, sử dụng chức năng Refresh tích hợp sẵn của SideStore. Kết nối VPN không tự đảm bảo Refresh thành công.")
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Đây là phương pháp chuẩn được SideStore và repo sidestore-auto-refresh sử dụng để vượt qua giới hạn của tài khoản Apple miễn phí:")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    if let appStoreURL = URL(string: "https://apps.apple.com/app/localdevvpn/id6738554763") {
+                        Link(destination: appStoreURL) {
+                            HStack {
+                                Image(systemName: "arrow.down.app.fill")
+                                Text("Tải LocalDevVPN trên App Store")
+                                Spacer()
+                                Image(systemName: "arrow.up.forward.app")
+                            }
+                            .font(.body.weight(.medium))
+                        }
+                    }
+
+                    Divider()
+
+                    Text("Hướng dẫn cấu hình từng bước:")
+                        .font(.caption.bold())
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("1. Kết nối Wi-Fi trên iPhone (Vào Cài đặt > Wi-Fi > chữ ⓘ để xem IP hiện tại, ví dụ 192.168.1.15).")
+                        Text("2. Mở ứng dụng LocalDevVPN vừa tải từ App Store.")
+                        Text("3. Vào Settings > Network Configuration.")
+                        Text("4. Điền 2 địa chỉ IP chưa dùng cùng dải Wi-Fi (kèm /32):\n   • Tunnel IP: 192.168.1.200/32\n   • Device IP: 192.168.1.201/32")
+                        Text("5. Bật tuỳ chọn 'Allow Intermediate Addresses'.")
+                        Text("6. Nhấn Done > Save & Apply, sau đó gạt bật VPN.")
+                        Text("7. Mở SideStore và bấm Refresh! Chứng chỉ sẽ được làm mới tự động trên máy.")
+                    }
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                }
             } header: {
-                Text("SideStore")
+                Text("Giải pháp cho tài khoản miễn phí (Khuyên dùng)")
+            }
+
+            Section {
+                Text("Sau khi VPN kết nối (qua app LocalDevVPN hoặc VPN tích hợp), sử dụng chức năng Refresh tích hợp sẵn của SideStore.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            } header: {
+                Text("Làm mới ứng dụng (SideStore)")
             }
         }
         .navigationTitle("LiveContainer Local VPN")
