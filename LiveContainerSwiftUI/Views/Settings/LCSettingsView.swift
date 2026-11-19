@@ -158,7 +158,7 @@ struct LCSettingsView: View {
                             hostPiP.start(window: hostSceneDelegate.window)
                         }
                     } label: {
-                        Label(hostPiP.isActive ? "Dừng PiP hệ thống" : (hostPiP.isPreparing ? "Hủy chuẩn bị PiP" : "PiP iContainer (thử nghiệm)"),
+                        Label(hostPiP.isActive ? "Dừng PiP iContainer" : (hostPiP.isPreparing ? "Hủy chuẩn bị PiP" : "PiP iContainer"),
                               systemImage: hostPiP.isActive ? "pip.exit" : "pip.enter")
                     }
                     if hostPiP.isPreparing || hostPiP.isActive {
@@ -168,7 +168,7 @@ struct LCSettingsView: View {
                         Text(error).font(.footnote).foregroundColor(.red)
                     }
                 } footer: {
-                    Text("Chuyển trực tiếp giao diện iContainer vào PiP theo cơ chế của cửa sổ đa nhiệm. Dùng nút khôi phục trên PiP để trở lại. Không nhận thao tác chạm trong PiP; chạy game/Auto Click khi xuống nền vẫn là thử nghiệm.")
+                    Text("Hiển thị iContainer trong cửa sổ nổi khi sử dụng ứng dụng khác. Dùng nút khôi phục trên PiP để trở lại iContainer và thao tác. Cửa sổ PiP không nhận thao tác chạm trực tiếp vào game.")
                 }
 
                 if UserDefaults.sideStoreExist() {

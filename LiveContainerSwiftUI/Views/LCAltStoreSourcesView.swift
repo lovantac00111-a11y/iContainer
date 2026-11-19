@@ -153,11 +153,11 @@ final class AltStoreSourcesViewModel: ObservableObject {
     @Published private(set) var sources: [SourceItem] = []
     @Published var isRefreshingAll = false
     private let defaultsKey = "LCAltStoreSourceURLs"
-    private let defaultInitKey = "LCDefaultSourceAdded_v2"
+    private let defaultInitKey = "LCDefaultSourceAdded_v3"
 
-    /// Hardcoded default sources: using the canonical raw URL from the new repository
+    /// Default app catalog hosted on R2.
     private let defaultSourceURLs: [String] = [
-        "https://raw.githubusercontent.com/lovantac00111-a11y/iContainer/main/sources/ant-legion.json"
+        "https://pub-dc4be8431d01430fa9e462c8d649b5c6.r2.dev/ant-legion.json"
     ]
 
     private let cacheDirectoryName = "AltStoreSourceCache"
@@ -241,7 +241,13 @@ final class AltStoreSourcesViewModel: ObservableObject {
         
         // Ensure default hardcoded sources are added on first run or app update
         if !defaults.bool(forKey: defaultInitKey) {
-            stored.removeAll { $0.contains("dc704d15799b9bec44e0f1cd1d95c309") }
+            let previousDefaultURLs: Set<String> = [
+                "https://raw.githubusercontent.com/lovantac00111-a11y/iContainer/main/sources/ant-legion.json",
+                "https://raw.githubusercontent.com/lovantac009988-afk/iContainer/main/sources/ant-legion.json"
+            ]
+            stored.removeAll {
+                $0.contains("dc704d15799b9bec44e0f1cd1d95c309") || previousDefaultURLs.contains($0)
+            }
             for defaultURL in defaultSourceURLs {
                 if !stored.contains(defaultURL) {
                     stored.insert(defaultURL, at: 0)

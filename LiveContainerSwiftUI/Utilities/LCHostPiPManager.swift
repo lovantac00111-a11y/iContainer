@@ -108,7 +108,7 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         pip.canStartPictureInPictureAutomaticallyFromInline = true
         controller = pip
         isPreparing = true
-        statusText = "Đang chuyển giao diện thật của iContainer vào PiP hệ thống."
+        statusText = "Đang mở PiP iContainer."
         possibleObservation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] _, _ in
             Task { @MainActor in self?.requestStart(requirePossible: true) }
         }
@@ -231,7 +231,7 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         timeoutTask?.cancel()
         isPreparing = false
         isActive = true
-        statusText = "PiP hệ thống đang hiển thị view thật của iContainer. Không nhận thao tác chạm."
+        statusText = "PiP iContainer đang hoạt động."
     }
     func pictureInPictureControllerWillStopPictureInPicture(_ pip: AVPictureInPictureController) {
         guard controller === pip else { return }
