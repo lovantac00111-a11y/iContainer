@@ -51,6 +51,9 @@ class LCAppModel: ObservableObject, Hashable {
             appInfo.enableAutoClicker = uiEnableAutoClicker
         }
     }
+    @Published var uiEnableXepGach: Bool {
+        didSet { appInfo.enableXepGach = uiEnableXepGach }
+    }
     @Published var uiDoSymlinkInbox : Bool {
         didSet {
             appInfo.doSymlinkInbox = uiDoSymlinkInbox
@@ -193,6 +196,7 @@ class LCAppModel: ObservableObject, Hashable {
         self.uiContainers = appInfo.containers
         self.uiTweakFolder = appInfo.tweakFolder
         self.uiEnableAutoClicker = appInfo.enableAutoClicker
+        self.uiEnableXepGach = appInfo.enableXepGach
         self.uiDoSymlinkInbox = appInfo.doSymlinkInbox
         self.uiOrientationLock = appInfo.orientationLock
         self.uiIsMultitaskModeSpecificed = appInfo.multitaskSpecified
@@ -587,6 +591,7 @@ class LCAppModel: ObservableObject, Hashable {
         toAppInfo.containerInfo = fromApp.appInfo.containerInfo
         toAppInfo.tweakFolder = fromApp.appInfo.tweakFolder
         toAppInfo.enableAutoClicker = fromApp.appInfo.enableAutoClicker
+        toAppInfo.enableXepGach = fromApp.appInfo.enableXepGach
         toAppInfo.dataUUID = fromApp.appInfo.dataUUID
         
         toAppInfo.spoofSDKVersion = fromApp.appInfo.spoofSDKVersion

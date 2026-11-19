@@ -5,6 +5,7 @@
 #import <LocalAuthentication/LocalAuthentication.h>
 #import "Localization.h"
 #import "AutoClicker.h"
+#import "XepGach.h"
 #import "../LiveContainer/AutoClickerNotification.h"
 #import <notify.h>
 #import <unistd.h>
@@ -52,6 +53,20 @@ static void UIKitGuestHooksInit() {
                              &autoClickerNotificationToken, dispatch_get_main_queue(), ^(int token) {
         [LCAutoClicker.shared toggleAutoClicker];
     });
+    static int xepGachNotificationToken;
+    notify_register_dispatch(LCXepGachToggleNotificationName(getpid()).UTF8String,
+                             &xepGachNotificationToken, dispatch_get_main_queue(), ^(int token) {
+        [LCXepGach.shared toggle];
+    });
+    if ([NSUserDefaults.guestAppInfo[@"enableXepGach"] boolValue]) {
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
+                                                          object:nil queue:NSOperationQueue.mainQueue
+                                                      usingBlock:^(NSNotification *note) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                [LCXepGach.shared toggle];
+            });
+        }];
+    }
 
     if ([NSUserDefaults.guestAppInfo[@"enableAutoClicker"] boolValue]) {
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification

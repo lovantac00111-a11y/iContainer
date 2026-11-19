@@ -90,7 +90,9 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     UIButton *autoClickerButton = [self windowButtonWithSymbol:@"hand.tap" color:UIColor.systemBlueColor action:@selector(toggleAutoClicker)];
     autoClickerButton.accessibilityLabel = @"lc.multitask.toggleAutoClicker".loc;
 
-    self.windowButtons = @[closeButton, self.maximizeButton, minimizeButton, autoClickerButton];
+    UIButton *xepGachButton = [self windowButtonWithSymbol:@"square.grid.3x3" color:UIColor.systemPurpleColor action:@selector(toggleXepGach)];
+    xepGachButton.accessibilityLabel = @"Xếp Gạch";
+    self.windowButtons = @[closeButton, self.maximizeButton, minimizeButton, autoClickerButton, xepGachButton];
 
     [self updateWindowControls];
 
@@ -101,6 +103,12 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     int pid = self.appSceneVC.pid;
     if (pid > 0 && self.appSceneVC.isAppRunning) {
         notify_post(LCAutoClickerToggleNotificationName(pid).UTF8String);
+    }
+}
+
+- (void)toggleXepGach {
+    if (self.appSceneVC.pid > 0 && self.appSceneVC.isAppRunning) {
+        notify_post(LCXepGachToggleNotificationName(self.appSceneVC.pid).UTF8String);
     }
 }
 
@@ -132,7 +140,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
         UIImageConfiguration *configuration = [UIImageSymbolConfiguration configurationWithPointSize:LCWindowButtonPointSize * scale weight:UIImageSymbolWeightMedium];
         NSArray<NSString *> *symbols = @[@"xmark.circle",
             self.isMaximized ? @"arrow.down.right.and.arrow.up.left.circle" : @"arrow.up.left.and.arrow.down.right.circle",
-            @"minus.circle", @"hand.tap"];
+            @"minus.circle", @"hand.tap", @"square.grid.3x3"];
         for (NSUInteger index = 0; index < self.windowButtons.count; index++) {
             UIButton *button = self.windowButtons[index];
             button.layer.cornerRadius = LCWindowBarHeight * scale / 2.0;

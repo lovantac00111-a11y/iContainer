@@ -560,6 +560,12 @@
     [self save];
 }
 
+- (bool)enableXepGach { return [_info[@"enableXepGach"] boolValue]; }
+- (void)setEnableXepGach:(bool)enableXepGach {
+    _info[@"enableXepGach"] = @(enableXepGach);
+    [self save];
+}
+
 - (bool)doSymlinkInbox {
     if(_info[@"doSymlinkInbox"] != nil) {
         return [_info[@"doSymlinkInbox"] boolValue];

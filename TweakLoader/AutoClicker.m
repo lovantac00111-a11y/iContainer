@@ -184,6 +184,8 @@
 @property (nonatomic, strong) NSMutableArray<LCTargetMarker *> *targets;
 
 @property (nonatomic, assign) BOOL isPlaying;
+@property (nonatomic, assign) BOOL externalAutomationActive;
+@property (nonatomic, assign) BOOL externalOverlayWasVisible;
 @property (nonatomic, assign) BOOL targetsHidden;
 @property (nonatomic, assign) NSInteger currentTargetIndex;
 @property (nonatomic, assign) NSInteger completedCycles;
@@ -237,6 +239,7 @@
 }
 
 - (void)showAutoClicker {
+    if (self.externalAutomationActive) return;
     if (self.overlayWindow) {
         self.overlayWindow.hidden = NO;
         return;
@@ -580,6 +583,7 @@
 }
 
 - (void)startClicking {
+    if (self.externalAutomationActive) return;
     if (self.targets.count == 0) return;
 
     self.playbackGeneration++;
@@ -957,6 +961,71 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         }
         if (completion) completion();
     });
+}
+
+- (UIWindow *)automationTargetWindow { return [self findAppKeyWindow]; }
+
+- (void)setExternalAutomationActive:(BOOL)active {
+    if (_externalAutomationActive == active) return;
+    _externalAutomationActive = active;
+    if (active) {
+        self.externalOverlayWasVisible = self.overlayWindow && !self.overlayWindow.hidden;
+        [self pauseClicking];
+        self.overlayWindow.hidden = YES;
+    } else if (self.externalOverlayWasVisible) {
+        self.overlayWindow.hidden = NO;
+        self.externalOverlayWasVisible = NO;
+    }
+}
+
+- (void)dragInWindow:(UIWindow *)window from:(CGPoint)start to:(CGPoint)end
+           duration:(NSTimeInterval)duration shouldCancel:(BOOL (^)(void))shouldCancel
+         completion:(void (^)(NSError *error))completion {
+    NSAssert(NSThread.isMainThread, @"Synthetic input must run on the main thread");
+    if (!window || !CGRectContainsPoint(window.bounds, start) || !CGRectContainsPoint(window.bounds, end)) {
+        completion([NSError errorWithDomain:@"XepGach" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Điểm kéo nằm ngoài cửa sổ game."}]);
+        return;
+    }
+    UIView *target = [window hitTest:start withEvent:nil] ?: window;
+    UITouch *touch = [UITouch new];
+    @try {
+        LCSetTouchLocation(touch, start, window, target);
+        LCSetTouchPhase(touch, UITouchPhaseBegan);
+        [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)];
+    } @catch (NSException *exception) {
+        @try {
+            LCSetTouchPhase(touch, UITouchPhaseCancelled);
+            [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)];
+        } @catch (NSException *ignored) {}
+        completion([NSError errorWithDomain:@"XepGach" code:2 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"Không gửi được thao tác kéo."}]);
+        return;
+    }
+    CGRect originalBounds = window.bounds;
+    NSTimeInterval began = NSProcessInfo.processInfo.systemUptime;
+    [NSTimer scheduledTimerWithTimeInterval:1.0/60.0 repeats:YES block:^(NSTimer *timer) {
+        BOOL cancelled = shouldCancel() || window.hidden || !CGRectEqualToRect(window.bounds, originalBounds);
+        double t = MIN(1, (NSProcessInfo.processInfo.systemUptime-began)/MAX(.2,duration));
+        CGPoint point = CGPointMake(start.x+(end.x-start.x)*t, start.y+(end.y-start.y)*t);
+        @try {
+            SEL selector = NSSelectorFromString(@"_setLocationInWindow:resetPrevious:");
+            if (![touch respondsToSelector:selector])
+                [NSException raise:@"XepGachTouch" format:@"iOS không hỗ trợ cập nhật vị trí kéo."];
+            ((void (*)(id, SEL, CGPoint, BOOL))[touch methodForSelector:selector])(touch,selector,point,NO);
+            LCSetTouchPhase(touch, cancelled ? UITouchPhaseCancelled : (t>=1 ? UITouchPhaseEnded : UITouchPhaseMoved));
+            [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)];
+            if (cancelled || t>=1) {
+                [timer invalidate];
+                completion(cancelled ? [NSError errorWithDomain:@"XepGach" code:3 userInfo:@{NSLocalizedDescriptionKey:@"Đã dừng kéo hoặc cửa sổ game thay đổi."}] : nil);
+            }
+        } @catch (NSException *exception) {
+            [timer invalidate];
+            @try {
+                LCSetTouchPhase(touch, UITouchPhaseCancelled);
+                [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)];
+            } @catch (NSException *ignored) {}
+            completion([NSError errorWithDomain:@"XepGach" code:4 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"Kéo thất bại."}]);
+        }
+    }];
 }
 
 - (void)reportTouchFailure:(NSException *)exception {

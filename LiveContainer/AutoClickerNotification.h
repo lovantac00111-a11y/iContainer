@@ -6,3 +6,7 @@
 static inline NSString *LCAutoClickerToggleNotificationName(int pid) {
     return [NSString stringWithFormat:@"com.livecontainer.autoclicker.toggle.%d", pid];
 }
+
+static inline NSString *LCXepGachToggleNotificationName(int pid) {
+    return [NSString stringWithFormat:@"com.livecontainer.xepgach.toggle.%d", pid];
+}

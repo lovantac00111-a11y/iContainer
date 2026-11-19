@@ -347,6 +347,7 @@ struct LCAppSettingsView: View {
             }
             
             Section {
+                Toggle("Mở công cụ Xếp Gạch khi chạy game", isOn: $model.uiEnableXepGach)
                 Toggle(isOn: $model.uiEnableAutoClicker) {
                     HStack {
                         Text("lc.appSettings.autoClicker".loc)
@@ -359,6 +360,7 @@ struct LCAppSettingsView: View {
                 Text("lc.appSettings.utilities".loc)
             } footer: {
                 Text("lc.appSettings.autoClickerDesc".loc)
+                Text("Xếp Gạch hỗ trợ bàn 9×9, xóa hàng, cột và khối 3×3. Cần căn vùng và kiểm tra nhận diện trước khi chạy.")
             }
             
             if SharedModel.isPhone {
