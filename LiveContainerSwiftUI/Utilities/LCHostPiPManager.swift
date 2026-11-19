@@ -1,6 +1,7 @@
 import SwiftUI
 import AVKit
 import AVFoundation
+import QuartzCore
 
 private final class LCHostPiPContentView: UIView {
     var onLayout: (() -> Void)?
@@ -57,13 +58,27 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     private weak var automaticWindow: UIWindow?
     private var suppressAutomaticUntilForeground = false
     private var rearmTask: Task<Void, Never>?
+    private var isRestoringInterface = false
+    private var isStopping = false
+    private var pipTransitionSnapshot: UIView?
+    private var pendingHostSnapshot: UIView?
+    private var restorationCover: UIView?
+    private var restoreDisplayLink: CADisplayLink?
+    private var restorationFrames = 0
 
     func hostBecameActive(window: UIWindow?) {
         automaticWindow = visibleHostWindow(preferred: window)
         suppressAutomaticUntilForeground = false
         if controller?.isPictureInPictureActive == true {
             // Opening iContainer restores its full interface; didStop rearms PiP.
-            controller?.stopPictureInPicture()
+            if !isRestoringInterface {
+                isRestoringInterface = true
+                restoreHostView()
+            }
+            if !isStopping {
+                isStopping = true
+                controller?.stopPictureInPicture()
+            }
         } else {
             armAutomaticPiP()
         }
@@ -73,6 +88,7 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         guard let window, window === automaticWindow || window === sourceWindow else { return }
         automaticWindow = nil
         stop()
+        finishRestorationVisuals()
     }
 
     private func armAutomaticPiP() {
@@ -268,23 +284,78 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     }
 
     private func restoreHostView() {
-        guard movedHostView, let root = hostedView else { return }
-        root.removeFromSuperview()
-        root.transform = originalTransform
-        root.bounds = originalBounds
-        root.center = originalCenter
-        root.autoresizingMask = originalAutoresizing
-        root.translatesAutoresizingMaskIntoConstraints = originalTranslatesConstraints
-        if let parent = originalSuperview ?? sourceWindow {
-            parent.insertSubview(root, at: min(originalIndex, parent.subviews.count))
-            NSLayoutConstraint.activate(originalConstraints)
-            parent.setNeedsLayout()
+        guard let root = hostedView else { return }
+        guard movedHostView else {
+            // AVKit may ask to restore its UI after willStop has already moved it.
+            showRestorationCover(for: root)
+            return
+        }
+        // AVKit still renders the outgoing PiP during the restore animation.
+        // Leave a compositor snapshot there instead of exposing the black canvas.
+        if let canvas, let snapshot = canvas.snapshotView(afterScreenUpdates: false) {
+            snapshot.frame = canvas.bounds
+            canvas.addSubview(snapshot)
+            pipTransitionSnapshot = snapshot
+        }
+        pendingHostSnapshot = root.snapshotView(afterScreenUpdates: false)
+        UIView.performWithoutAnimation {
+            root.removeFromSuperview()
+            root.transform = originalTransform
+            root.bounds = originalBounds
+            root.center = originalCenter
+            root.autoresizingMask = originalAutoresizing
+            root.translatesAutoresizingMaskIntoConstraints = originalTranslatesConstraints
+            if let parent = originalSuperview ?? sourceWindow {
+                parent.insertSubview(root, at: min(originalIndex, parent.subviews.count))
+                NSLayoutConstraint.activate(originalConstraints)
+                parent.setNeedsLayout()
+                parent.layoutIfNeeded()
+                root.layoutIfNeeded()
+            }
         }
         movedHostView = false
         // Keep the source attached until AVKit's stop animation completes.
         sourceAnchor?.backgroundColor = .clear
         sourceAnchor?.isUserInteractionEnabled = false
         sourceAnchor?.subviews.forEach { $0.removeFromSuperview() }
+        showRestorationCover(for: root)
+    }
+
+    private func showRestorationCover(for root: UIView) {
+        guard restorationCover == nil, let cover = pendingHostSnapshot, let window = sourceWindow,
+              root.window === window,
+              isRestoringInterface || window.windowScene?.activationState == .foregroundActive else { return }
+        cover.frame = root.convert(root.bounds, to: window)
+        cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        cover.isUserInteractionEnabled = false
+        window.addSubview(cover)
+        restorationCover = cover
+        pendingHostSnapshot = nil
+        restorationFrames = 0
+        let link = CADisplayLink(target: self, selector: #selector(restorationFrameDidDisplay))
+        restoreDisplayLink = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    @objc private func restorationFrameDidDisplay() {
+        guard let window = restorationCover?.window else {
+            finishRestorationVisuals()
+            return
+        }
+        guard window.windowScene?.activationState == .foregroundActive else { return }
+        // Give remote game surfaces time to commit in their restored window.
+        restorationFrames += 1
+        if restorationFrames >= 3 { finishRestorationVisuals() }
+    }
+
+    private func finishRestorationVisuals() {
+        restoreDisplayLink?.invalidate()
+        restoreDisplayLink = nil
+        restorationCover?.removeFromSuperview()
+        restorationCover = nil
+        if !movedHostView, #available(iOS 16.0, *) {
+            AppSceneViewController.setHostPiPBackgroundEnabled(false)
+        }
     }
 
     @objc private func restoreTapped() { stop() }
@@ -293,7 +364,12 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         suppressAutomaticUntilForeground = true
         rearmTask?.cancel()
         controller?.canStartPictureInPictureAutomaticallyFromInline = false
-        if controller?.isPictureInPictureActive == true { controller?.stopPictureInPicture() }
+        if controller?.isPictureInPictureActive == true {
+            if !isStopping {
+                isStopping = true
+                controller?.stopPictureInPicture()
+            }
+        }
         else { clear() }
     }
 
@@ -301,7 +377,9 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         rearmTask?.cancel()
         rearmTask = nil
         restoreHostView()
-        if #available(iOS 16.0, *) { AppSceneViewController.setHostPiPBackgroundEnabled(false) }
+        if restorationCover == nil, #available(iOS 16.0, *) {
+            AppSceneViewController.setHostPiPBackgroundEnabled(false)
+        }
         startTask?.cancel()
         startTask = nil
         timeoutTask?.cancel()
@@ -312,6 +390,8 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         (contentController?.view as? LCHostPiPContentView)?.onLayout = nil
         contentController = nil
         canvas = nil
+        pipTransitionSnapshot = nil
+        pendingHostSnapshot = nil
         hostedView = nil
         originalSuperview = nil
         originalConstraints = []
@@ -322,6 +402,8 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         isPreparing = false
         isReadyForAutomaticStart = false
         isActive = false
+        isRestoringInterface = false
+        isStopping = false
         statusText = "Chưa mở PiP hệ thống"
         if automaticEnabled && suppressAutomaticUntilForeground {
             statusText = "Đã dừng PiP. Tự mở sẽ sẵn sàng khi bạn mở lại iContainer."
@@ -330,6 +412,7 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
 
     func pictureInPictureControllerWillStartPictureInPicture(_ pip: AVPictureInPictureController) {
         guard controller === pip else { return }
+        finishRestorationVisuals()
         hasRequestedStart = true
         isPreparing = true
         isReadyForAutomaticStart = false
@@ -347,6 +430,7 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     }
     func pictureInPictureControllerWillStopPictureInPicture(_ pip: AVPictureInPictureController) {
         guard controller === pip else { return }
+        isStopping = true
         restoreHostView()
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ pip: AVPictureInPictureController) {
@@ -364,7 +448,10 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     func pictureInPictureController(_ pip: AVPictureInPictureController,
                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
         guard controller === pip else { completionHandler(false); return }
+        isRestoringInterface = true
         restoreHostView()
-        completionHandler(sourceWindow != nil)
+        let restored = sourceWindow != nil && hostedView?.window === sourceWindow
+        // Let UIKit commit the restored layout before AVKit reveals the host.
+        DispatchQueue.main.async { completionHandler(restored) }
     }
 }
