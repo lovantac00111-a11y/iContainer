@@ -125,6 +125,13 @@ static bool pixel(XGImage image, int x, int y, bool piece) {
     const uint8_t *p=image.rgba+y*image.stride+x*4;
     return piece ? XGPiecePixel(p[0],p[1],p[2]) : XGBoardPixel(p[0],p[1],p[2]);
 }
+XGRect XGGameViewport(double width, double height) {
+    if(!isfinite(width) || !isfinite(height) || width<=0 || height<=0) return (XGRect){0};
+    double gameWidth=width, gameHeight=height;
+    if(width/height>XG_GAME_ASPECT) gameWidth=height*XG_GAME_ASPECT;
+    else gameHeight=width/XG_GAME_ASPECT;
+    return (XGRect){(width-gameWidth)/(2*width),(height-gameHeight)/(2*height),gameWidth/width,gameHeight/height};
+}
 static bool validArea(XGImage image, XGRect a) {
     return image.rgba && image.width>0 && image.height>0 && image.stride>=image.width*4 &&
         isfinite(a.x) && isfinite(a.y) && isfinite(a.width) && isfinite(a.height) &&

@@ -16,6 +16,22 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     static let shared = LCHostPiPManager()
     @Published private(set) var isActive = false
     @Published private(set) var isPreparing = false
+    @Published private(set) var isReadyForAutomaticStart = false
+    @Published var automaticEnabled = UserDefaults.standard.bool(forKey: "LCHostPiPAutomatic") {
+        didSet {
+            guard automaticEnabled != oldValue else { return }
+            UserDefaults.standard.set(automaticEnabled, forKey: "LCHostPiPAutomatic")
+            controller?.canStartPictureInPictureAutomaticallyFromInline = automaticEnabled
+            if automaticEnabled {
+                suppressAutomaticUntilForeground = false
+                armAutomaticPiP()
+            } else {
+                rearmTask?.cancel()
+                isReadyForAutomaticStart = false
+                if !isActive && !isPreparing { clear() }
+            }
+        }
+    }
     @Published private(set) var lastError: String?
     @Published private(set) var statusText = "Chưa mở PiP hệ thống"
 
@@ -38,6 +54,43 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     private var timeoutTask: Task<Void, Never>?
     private var hasRequestedStart = false
     private var movedHostView = false
+    private weak var automaticWindow: UIWindow?
+    private var suppressAutomaticUntilForeground = false
+    private var rearmTask: Task<Void, Never>?
+
+    func hostBecameActive(window: UIWindow?) {
+        automaticWindow = visibleHostWindow(preferred: window)
+        suppressAutomaticUntilForeground = false
+        if controller?.isPictureInPictureActive == true {
+            // Opening iContainer restores its full interface; didStop rearms PiP.
+            controller?.stopPictureInPicture()
+        } else {
+            armAutomaticPiP()
+        }
+    }
+
+    func hostDisconnected(window: UIWindow?) {
+        guard let window, window === automaticWindow || window === sourceWindow else { return }
+        automaticWindow = nil
+        stop()
+    }
+
+    private func armAutomaticPiP() {
+        guard automaticEnabled, !suppressAutomaticUntilForeground, controller == nil,
+              let window = automaticWindow, !window.isHidden, !window.bounds.isEmpty,
+              window.windowScene?.activationState == .foregroundActive else { return }
+        prepare(window: window, automatic: true)
+    }
+
+    private func scheduleAutomaticPreparation() {
+        guard automaticEnabled, !suppressAutomaticUntilForeground else { return }
+        rearmTask?.cancel()
+        rearmTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            self?.armAutomaticPiP()
+        }
+    }
 
     private func visibleHostWindow(preferred: UIWindow?) -> UIWindow? {
         func usable(_ window: UIWindow) -> Bool {
@@ -53,6 +106,15 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     }
 
     func start(window: UIWindow?) {
+        suppressAutomaticUntilForeground = false
+        if let controller {
+            if !isActive && !isPreparing { beginManualStart(controller) }
+            return
+        }
+        prepare(window: window, automatic: false)
+    }
+
+    private func prepare(window: UIWindow?, automatic: Bool) {
         guard controller == nil else { return }
         lastError = nil
         guard AVPictureInPictureController.isPictureInPictureSupported(),
@@ -63,7 +125,7 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
             return
         }
         if #available(iOS 16.0, *), PiPManager.shared?.isPiP == true {
-            lastError = "Hãy dừng PiP của app đang mở trước khi bật PiP iContainer."
+            if !automatic { lastError = "Hãy dừng PiP của app đang mở trước khi bật PiP iContainer." }
             return
         }
         do {
@@ -75,15 +137,9 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
             return
         }
         sourceWindow = window
+        automaticWindow = window
         hostedView = root
-        originalSuperview = parent
-        originalIndex = parent.subviews.firstIndex(of: root) ?? 0
-        originalBounds = root.bounds
-        originalCenter = root.center
-        originalTransform = root.transform
-        originalAutoresizing = root.autoresizingMask
-        originalTranslatesConstraints = root.translatesAutoresizingMaskIntoConstraints
-        originalConstraints = parent.constraints.filter { ($0.firstItem as? UIView) === root || ($0.secondItem as? UIView) === root }
+        rememberHostGeometry(root, parent: parent)
 
         // Keep AVKit's source in the host window while the real view is moved.
         let anchor = UIView(frame: window.bounds)
@@ -105,23 +161,63 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         let source = AVPictureInPictureController.ContentSource(activeVideoCallSourceView: anchor, contentViewController: content)
         let pip = AVPictureInPictureController(contentSource: source)
         pip.delegate = self
-        pip.canStartPictureInPictureAutomaticallyFromInline = true
+        pip.canStartPictureInPictureAutomaticallyFromInline = automaticEnabled
         controller = pip
-        isPreparing = true
-        statusText = "Đang mở PiP iContainer."
-        possibleObservation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] _, _ in
-            Task { @MainActor in self?.requestStart(requirePossible: true) }
+        possibleObservation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] observed, _ in
+            Task { @MainActor in
+                guard let self, self.controller === observed else { return }
+                if self.isPreparing {
+                    self.requestStart(requirePossible: true)
+                } else if !self.isActive && !self.movedHostView {
+                    self.isReadyForAutomaticStart = self.automaticEnabled && observed.isPictureInPicturePossible
+                    self.statusText = self.isReadyForAutomaticStart
+                        ? "Sẵn sàng tự mở PiP khi về Home hoặc chuyển ứng dụng."
+                        : "Đang chờ iOS cho phép tự mở PiP."
+                }
+            }
         }
+        if automatic {
+            isReadyForAutomaticStart = pip.isPictureInPicturePossible
+            statusText = isReadyForAutomaticStart
+                ? "Sẵn sàng tự mở PiP khi về Home hoặc chuyển ứng dụng."
+                : "Đang chờ iOS cho phép tự mở PiP."
+        } else {
+            beginManualStart(pip)
+        }
+    }
+
+    private func rememberHostGeometry(_ root: UIView, parent: UIView) {
+        originalSuperview = parent
+        originalIndex = parent.subviews.firstIndex(of: root) ?? 0
+        originalBounds = root.bounds
+        originalCenter = root.center
+        originalTransform = root.transform
+        originalAutoresizing = root.autoresizingMask
+        originalTranslatesConstraints = root.translatesAutoresizingMaskIntoConstraints
+        originalConstraints = parent.constraints.filter { ($0.firstItem as? UIView) === root || ($0.secondItem as? UIView) === root }
+    }
+
+    private func beginManualStart(_ pip: AVPictureInPictureController) {
+        isPreparing = true
+        isReadyForAutomaticStart = false
+        statusText = "Đang mở PiP iContainer."
+        requestStart(requirePossible: true)
         startTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled, let self, self.controller === pip else { return }
             self.requestStart(requirePossible: false)
         }
+        installStartTimeout(pip)
+    }
+
+    private func installStartTimeout(_ pip: AVPictureInPictureController) {
+        timeoutTask?.cancel()
         timeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 10_000_000_000)
             guard !Task.isCancelled, let self, self.controller === pip, self.isPreparing else { return }
             self.lastError = "PiP chưa bắt đầu sau 10 giây. possible=\(pip.isPictureInPicturePossible), requested=\(self.hasRequestedStart)."
             self.clear()
+            self.scheduleAutomaticPreparation()
         }
     }
 
@@ -135,7 +231,10 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     }
 
     private func moveHostView() {
-        guard !movedHostView, let root = hostedView, let canvas else { return }
+        guard !movedHostView, let root = hostedView, let canvas, let parent = root.superview else { return }
+        // An automatic controller may have waited through resizing/rotation.
+        rememberHostGeometry(root, parent: parent)
+        contentController?.preferredContentSize = originalBounds.size
         NSLayoutConstraint.deactivate(originalConstraints)
         root.removeFromSuperview()
         root.translatesAutoresizingMaskIntoConstraints = true
@@ -191,11 +290,16 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     @objc private func restoreTapped() { stop() }
 
     func stop() {
+        suppressAutomaticUntilForeground = true
+        rearmTask?.cancel()
+        controller?.canStartPictureInPictureAutomaticallyFromInline = false
         if controller?.isPictureInPictureActive == true { controller?.stopPictureInPicture() }
         else { clear() }
     }
 
     private func clear() {
+        rearmTask?.cancel()
+        rearmTask = nil
         restoreHostView()
         if #available(iOS 16.0, *) { AppSceneViewController.setHostPiPBackgroundEnabled(false) }
         startTask?.cancel()
@@ -216,12 +320,20 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         sourceWindow = nil
         hasRequestedStart = false
         isPreparing = false
+        isReadyForAutomaticStart = false
         isActive = false
         statusText = "Chưa mở PiP hệ thống"
+        if automaticEnabled && suppressAutomaticUntilForeground {
+            statusText = "Đã dừng PiP. Tự mở sẽ sẵn sàng khi bạn mở lại iContainer."
+        }
     }
 
     func pictureInPictureControllerWillStartPictureInPicture(_ pip: AVPictureInPictureController) {
         guard controller === pip else { return }
+        hasRequestedStart = true
+        isPreparing = true
+        isReadyForAutomaticStart = false
+        if timeoutTask == nil { installStartTimeout(pip) }
         if #available(iOS 16.0, *) { AppSceneViewController.setHostPiPBackgroundEnabled(true) }
         moveHostView()
     }
@@ -240,12 +352,14 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     func pictureInPictureControllerDidStopPictureInPicture(_ pip: AVPictureInPictureController) {
         guard controller === pip else { return }
         clear()
+        scheduleAutomaticPreparation()
     }
     func pictureInPictureController(_ pip: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         guard controller === pip else { return }
         let failure = error as NSError
         lastError = "\(failure.localizedDescription) [\(failure.domain): \(failure.code)]"
         clear()
+        scheduleAutomaticPreparation()
     }
     func pictureInPictureController(_ pip: AVPictureInPictureController,
                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {

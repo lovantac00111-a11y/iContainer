@@ -3,6 +3,23 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
+
+static void viewportTests(void) {
+    const double dimensions[][2]={{360,800},{390,844},{400,1000},{800,400},{180,400}};
+    for(int i=0;i<5;i++) {
+        double w=dimensions[i][0],h=dimensions[i][1];
+        XGRect a=XGGameViewport(w,h);
+        assert(fabs(a.width*w/(a.height*h)-XG_GAME_ASPECT)<1e-9);
+        assert(fabs(a.x+a.width/2-.5)<1e-9 && fabs(a.y+a.height/2-.5)<1e-9);
+        assert(a.x>=0 && a.y>=0 && a.x+a.width<=1 && a.y+a.height<=1);
+        // Resizing the same viewport uniformly preserves normalized touch positions.
+        XGRect resized=XGGameViewport(w*.6,h*.6);
+        assert(fabs(a.x+a.width*.3-(resized.x+resized.width*.3))<1e-9);
+        assert(fabs(a.y+a.height*.7-(resized.y+resized.height*.7))<1e-9);
+    }
+    assert(XGGameViewport(0,800).width==0);
+}
 
 static XGPiece single(void) { XGPiece p={{1}}; return p; }
 static int count(XGBoard b) { int n=0; for(int i=0;i<81;i++) n+=!!b.cells[i]; return n; }
@@ -109,7 +126,7 @@ static void scannerTests(void) {
     }
 }
 int main(void) {
-    placementTests(); solverTests(); scannerTests();
-    puts("PASS: placement, simultaneous clearing, bounded solver replay, RGB scanner at 3 resolutions");
+    viewportTests(); placementTests(); solverTests(); scannerTests();
+    puts("PASS: 9:20 viewport mapping, placement, simultaneous clearing, bounded solver replay, RGB scanner at 3 resolutions");
     return 0;
 }

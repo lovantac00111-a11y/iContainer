@@ -49,11 +49,24 @@ import Intents
     }
 }
 
+@MainActor
 class SceneDelegate: NSObject, UIWindowSceneDelegate, ObservableObject { // Make SceneDelegate conform ObservableObject
     var window: UIWindow?
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         self.window = (scene as? UIWindowScene)?.keyWindow
+    }
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        if window == nil, let scene = scene as? UIWindowScene {
+            window = scene.windows.first { $0.isKeyWindow && $0.windowLevel == .normal }
+                ?? scene.windows.first { $0.windowLevel == .normal }
+        }
+        LCHostPiPManager.shared.hostBecameActive(window: window)
+    }
+
+    func sceneDidDisconnect(_ scene: UIScene) {
+        LCHostPiPManager.shared.hostDisconnected(window: window)
     }
     
 }

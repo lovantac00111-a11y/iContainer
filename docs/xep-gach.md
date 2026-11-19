@@ -2,6 +2,8 @@
 
 Công cụ iOS tích hợp vào tiến trình game qua TweakLoader, dùng bàn 9×9 với luật xóa hàng, cột và khối 3×3 của dự án Android `XepGach`. Không dùng cho game có luật khác hoặc bàn 8×8.
 
+Màn hình game dùng tỉ lệ dọc **9:20**. Ảnh nhận diện được cắt về vùng 9:20 ở giữa; tọa độ kéo được quy đổi vào vùng 9:20 tương ứng trong cửa sổ game, loại phần viền dư. Giả định game được đặt giữa ảnh/cửa sổ; nếu ảnh ghi hình bao gồm cả giao diện host hoặc game nằm lệch trong ảnh, cần mở game toàn màn hình trước khi căn vùng. Cấu hình trước khi có quy đổi 9:20 phải căn lại một lần.
+
 ## Mở công cụ
 
 - Trong đa nhiệm, bấm biểu tượng lưới trên thanh cửa sổ game.
@@ -25,7 +27,7 @@ Cấu hình vùng và độ lệch lưu tại `Library/Application Support/iCont
 - Bộ giải C có giới hạn số nút tìm kiếm, xét thứ tự ba mảnh, kiểm tra va chạm và xóa đồng thời hàng/cột/khối; hàm chấm điểm được điều chỉnh cho bản native, không phải bản sao đầy đủ của mọi tối ưu Kotlin.
 - Giữ các ngưỡng RGB và quy tắc 9 mẫu/ô từ `ScannerPixelPolicy` và `BoardSamplingPolicy`; khay dùng vùng và cỡ ô đã căn, không thay thế toàn bộ bộ tự phát hiện hình/vùng của Android.
 - Chưa chuyển hệ học offset, Room/WorkManager và đồng bộ Supabase. Không mang khóa hoặc cấu hình Supabase của dự án Android vào iContainer.
-- ReplayKit và thao tác chạm tổng hợp phải kiểm tra trên iPhone thực tế, đặc biệt với Unity/Metal và cửa sổ đa nhiệm. Nếu ảnh không khớp tỉ lệ cửa sổ game, công cụ từ chối chạy và yêu cầu kiểm tra ở toàn màn hình.
+- ReplayKit và thao tác chạm tổng hợp phải kiểm tra trên iPhone thực tế, đặc biệt với Unity/Metal và cửa sổ đa nhiệm. Kiểm tra ảnh xem trước để bảo đảm vùng game nằm đúng giữa khung 9:20 trước khi căn vùng và chạy.
 - Công cụ không thêm quyền thao tác trên PiP hoặc ứng dụng bên ngoài iContainer.
 
 ## Kiểm tra engine

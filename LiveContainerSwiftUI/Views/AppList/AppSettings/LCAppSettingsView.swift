@@ -38,6 +38,51 @@ struct LCAppSettingsView: View {
     @State private var errorInfo = ""
     @State private var selectUnusedContainerSheetShow = false
     @State private var createLinkedContainerSheetShow = false
+    @State private var containersExpanded = false
+    @State private var containerSearch = ""
+
+    private var canAddContainer: Bool {
+        model.uiContainers.count < SharedModel.keychainAccessGroupCount - 1
+    }
+
+    private var visibleContainers: [LCContainer] {
+        if !containersExpanded { return Array(model.uiContainers.prefix(4)) }
+        let query = containerSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        return model.uiContainers.filter { query.isEmpty || $0.name.localizedStandardContains(query) }
+    }
+
+    private var addContainerMenu: some View {
+        Menu {
+            Button {
+                Task { await createFolder() }
+            } label: {
+                Label("lc.appSettings.newDataFolder".loc, systemImage: "plus.rectangle")
+            }
+            if !model.uiContainers.isEmpty {
+                Button {
+                    createLinkedContainerSheetShow = true
+                } label: {
+                    Label("lc.appSettings.newLinkedDataFolder".loc, systemImage: "link.badge.plus")
+                }
+            }
+            Button {
+                choosingStorage = true
+            } label: {
+                Label("lc.appSettings.selectExternalStorage".loc, systemImage: "externaldrive")
+            }
+            if !model.uiIsShared {
+                Button {
+                    selectUnusedContainerSheetShow = true
+                } label: {
+                    Label("lc.container.selectUnused".loc, systemImage: "folder")
+                }
+            }
+        } label: {
+            Image(systemName: "plus")
+        }
+        .accessibilityLabel("Thêm thùng chứa")
+        .disabled(!canAddContainer)
+    }
     
     @EnvironmentObject private var sharedModel : SharedModel
     
@@ -110,60 +155,47 @@ struct LCAppSettingsView: View {
             }
             
             Section {
-                List{
-                    ForEach(model.uiContainers.indices, id:\.self) { i in
-                        NavigationLink {
-                            LCContainerView(container: model.uiContainers[i], uiDefaultDataFolder: $model.uiDefaultDataFolder, delegate: self)
-                        } label: {
-                            HStack {
-                                Text(model.uiContainers[i].name)
-                                if model.uiContainers[i].isLinked {
-                                    Spacer()
-                                    Image(systemName: "link")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                } else if model.uiContainers[i].isClone {
-                                    Spacer()
-                                    Image(systemName: "doc.on.doc")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
-                            }
+                if containersExpanded {
+                    HStack {
+                        Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                        TextField("Tìm thùng chứa", text: $containerSearch)
+                            .textInputAutocapitalization(.never)
+                            .disableAutocorrection(true)
+                    }
+                }
+                ForEach(visibleContainers, id: \.folderName) { container in
+                    NavigationLink {
+                        LCContainerView(container: container, uiDefaultDataFolder: $model.uiDefaultDataFolder, delegate: self)
+                    } label: {
+                        LCContainerSettingsRow(container: container, defaultFolder: model.uiDefaultDataFolder)
+                    }
+                }
+                if containersExpanded && visibleContainers.isEmpty {
+                    Text("Không tìm thấy thùng chứa").foregroundColor(.secondary)
+                }
+                if model.uiContainers.count > 4 || containersExpanded {
+                    Button {
+                        containersExpanded.toggle()
+                        containerSearch = ""
+                    } label: {
+                        HStack {
+                            Text(containersExpanded ? "Thu gọn" : "Xem tất cả (\(model.uiContainers.count))")
+                            Spacer()
+                            Image(systemName: containersExpanded ? "chevron.up" : "chevron.down")
+                                .font(.caption)
                         }
                     }
                 }
-                if(model.uiContainers.count < SharedModel.keychainAccessGroupCount - 1) {
-                    Button {
-                        Task{ await createFolder() }
-                    } label: {
-                        Text("lc.appSettings.newDataFolder".loc)
-                    }
-                    if !model.uiContainers.isEmpty {
-                        Button {
-                            createLinkedContainerSheetShow = true
-                        } label: {
-                            HStack {
-                                Text("lc.appSettings.newLinkedDataFolder".loc)
-                                Image(systemName: "link.badge.plus")
-                            }
-                        }
-                    }
-                    Button {
-                        choosingStorage = true
-                    } label: {
-                        Text("lc.appSettings.selectExternalStorage".loc)
-                    }
-                    if(!model.uiIsShared) {
-                        Button {
-                            selectUnusedContainerSheetShow = true
-                        } label: {
-                            Text("lc.container.selectUnused".loc)
-                        }
-                    }
-                }
-                
             } header: {
-                Text("lc.common.container".loc)
+                HStack {
+                    Text("lc.common.container".loc)
+                    Spacer()
+                    Text("\(model.uiContainers.count)")
+                }
+            } footer: {
+                Text(canAddContainer
+                     ? "Bấm + ở góc trên để thêm thùng chứa mới hoặc liên kết dữ liệu."
+                     : "Đã đạt giới hạn thùng chứa của cấu hình ký hiện tại.")
             }
             
             
@@ -450,6 +482,11 @@ struct LCAppSettingsView: View {
         }
         .navigationTitle(appInfo.displayName())
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                addContainerMenu
+            }
+        }
         .alert("lc.common.error".loc, isPresented: $errorShow) {
             Button("lc.common.ok".loc, action: {
             })
@@ -823,6 +860,36 @@ struct LCAppSettingsView: View {
         formatter1.timeStyle = .medium
         return formatter1.string(from: date)
     
+    }
+}
+
+private struct LCContainerSettingsRow: View {
+    @ObservedObject var container: LCContainer
+    let defaultFolder: String?
+
+    var body: some View {
+        HStack {
+            Text(container.name)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer()
+            if container.folderName == defaultFolder {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundColor(.accentColor)
+                    .accessibilityLabel("Thùng chứa mặc định")
+            }
+            if container.isLinked {
+                Image(systemName: "link")
+                    .foregroundColor(.secondary)
+                    .accessibilityLabel("Thùng chứa liên kết")
+            } else if container.isClone {
+                Image(systemName: "doc.on.doc")
+                    .foregroundColor(.secondary)
+                    .accessibilityLabel("Thùng chứa sao chép")
+            }
+        }
+        .font(.subheadline)
+        .padding(.vertical, 1)
     }
 }
 

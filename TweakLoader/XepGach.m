@@ -215,6 +215,13 @@
             CIImage *image=[CIImage imageWithCVPixelBuffer:pixel];
             NSNumber *orientation=(__bridge NSNumber *)CMGetAttachment(buffer,(__bridge CFStringRef)RPVideoSampleOrientationKey,NULL);
             if(orientation) image=[image imageByApplyingOrientation:orientation.intValue];
+            // Calibration and scanning always use the same 9:20 logical game area.
+            CGRect extent=image.extent;
+            XGRect viewport=XGGameViewport(extent.size.width,extent.size.height);
+            CGRect crop=CGRectMake(extent.origin.x+viewport.x*extent.size.width,
+                extent.origin.y+viewport.y*extent.size.height,viewport.width*extent.size.width,viewport.height*extent.size.height);
+            image=[image imageByCroppingToRect:crop];
+            image=[image imageByApplyingTransform:CGAffineTransformMakeTranslation(-crop.origin.x,-crop.origin.y)];
             CGFloat scale=MIN(1,1920/MAX(image.extent.size.width,image.extent.size.height));
             if(scale<1) image=[image imageByApplyingTransform:CGAffineTransformMakeScale(scale,scale)];
             CGImageRef cg=[self.imageContext createCGImage:image fromRect:image.extent]; if(!cg) return;
@@ -261,7 +268,7 @@
 - (BOOL)frameMatchesWindow:(XGSnapshot *)frame {
     CGSize size=self.gameWindow.bounds.size;
     if(!frame || size.width<=0 || size.height<=0) return NO;
-    return fabs((double)frame.width/frame.height-size.width/size.height)<.04;
+    return fabs((double)frame.width/frame.height-XG_GAME_ASPECT)<.003;
 }
 - (void)showPreview:(UIImage *)image instructions:(NSString *)instructions {
     [self dismissPreview];
@@ -289,7 +296,7 @@
     [self snapshot:^(XGSnapshot *frame) {
         if(generation!=self.generation) return;
         self.busy=NO;
-        if(![self frameMatchesWindow:frame]) { self.status.text=@"Cần ảnh game đúng tỉ lệ. Bấm Lấy ảnh game, thử mở game toàn màn hình."; return; }
+        if(![self frameMatchesWindow:frame]) { self.status.text=@"Cần ảnh game dọc 9:20. Bấm Lấy ảnh game và thử lại."; return; }
         [self showPreview:frame.image instructions:@""];
         self.calibrationImage=frame; self.calibrationPoints=[NSMutableArray new]; [self updateCalibrationInstructions];
         UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(calibrationTap:)];
@@ -340,7 +347,7 @@
 }
 - (BOOL)readFrame:(XGSnapshot *)frame scanPieces:(BOOL)scanPieces {
     if(!self.calibrated || ![self frameMatchesWindow:frame]) { self.status.text=@"Cần căn vùng và lấy ảnh đúng tỉ lệ game."; return NO; }
-    if(fabs((double)frame.width/frame.height-self.calibrationAspect)>.025) {
+    if(fabs((double)frame.width/frame.height-self.calibrationAspect)>.003) {
         self.status.text=@"Tỉ lệ game đã đổi. Hãy Căn vùng lại."; return NO;
     }
     XGImage image={frame.pixels.bytes,(int)frame.width,(int)frame.height,(int)frame.width*4};
@@ -455,9 +462,13 @@
         }
         int reference=0; while(reference<25 && !expected.cells[reference]) reference++;
         CGSize size=self.gameWindow.bounds.size;
-        CGPoint start=CGPointMake(_sourceX[move.slot]*size.width,_sourceY[move.slot]*size.height);
-        CGPoint end=CGPointMake((_boardArea.x+_boardArea.width*(move.col+reference%5+.5)/9)*size.width,
-            (_boardArea.y+_boardArea.height*(move.row+reference/5+.5+self.dragOffset)/9)*size.height);
+        XGRect viewport=XGGameViewport(size.width,size.height);
+        CGRect gameArea=CGRectMake(self.gameWindow.bounds.origin.x+viewport.x*size.width,
+            self.gameWindow.bounds.origin.y+viewport.y*size.height,viewport.width*size.width,viewport.height*size.height);
+        CGPoint start=CGPointMake(gameArea.origin.x+_sourceX[move.slot]*gameArea.size.width,
+            gameArea.origin.y+_sourceY[move.slot]*gameArea.size.height);
+        CGPoint end=CGPointMake(gameArea.origin.x+(_boardArea.x+_boardArea.width*(move.col+reference%5+.5)/9)*gameArea.size.width,
+            gameArea.origin.y+(_boardArea.y+_boardArea.height*(move.row+reference/5+.5+self.dragOffset)/9)*gameArea.size.height);
         [self minimize];
         self.status.text=[NSString stringWithFormat:@"Đang đặt gạch khay %d…",move.slot+1];
         [LCAutoClicker.shared dragInWindow:self.gameWindow from:start to:end duration:.65 shouldCancel:^BOOL {
@@ -492,7 +503,7 @@
         XGRect a=i==0 ? _boardArea : _slotAreas[i-1];
         [areas addObject:@[@(a.x),@(a.y),@(a.width),@(a.height)]];
     }
-    NSDictionary *data=@{@"version":@1,@"areas":areas,@"cellWidth":@(self.cellWidth),@"cellHeight":@(self.cellHeight),@"dragOffset":@(self.dragOffset),@"aspect":@(self.calibrationAspect)};
+    NSDictionary *data=@{@"version":@2,@"areas":areas,@"cellWidth":@(self.cellWidth),@"cellHeight":@(self.cellHeight),@"dragOffset":@(self.dragOffset),@"aspect":@(self.calibrationAspect)};
     NSError *error=nil;
     [NSFileManager.defaultManager createDirectoryAtURL:self.configurationURL.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:&error];
     if(!error && ![data writeToURL:self.configurationURL atomically:YES])
@@ -503,7 +514,7 @@
 - (void)loadConfiguration {
     self.dragOffset=1;
     NSDictionary *data=[NSDictionary dictionaryWithContentsOfURL:self.configurationURL];
-    if(![data isKindOfClass:NSDictionary.class] || ![data[@"version"] isKindOfClass:NSNumber.class] || [data[@"version"] integerValue]!=1) return;
+    if(![data isKindOfClass:NSDictionary.class] || ![data[@"version"] isKindOfClass:NSNumber.class] || [data[@"version"] integerValue]!=2) return;
     NSArray *areas=data[@"areas"]; if(![areas isKindOfClass:NSArray.class] || areas.count!=4) return;
     XGRect parsed[4];
     for(int i=0;i<4;i++) {
@@ -516,7 +527,7 @@
     for(NSString *key in @[@"cellWidth",@"cellHeight",@"dragOffset",@"aspect"])
         if(![data[key] isKindOfClass:NSNumber.class]) return;
     double w=[data[@"cellWidth"] doubleValue],h=[data[@"cellHeight"] doubleValue],offset=[data[@"dragOffset"] doubleValue],aspect=[data[@"aspect"] doubleValue];
-    if(!isfinite(w+h+offset+aspect) || w<=0 || h<=0 || w>.2 || h>.2 || fabs(offset)>4 || aspect<=0) return;
+    if(!isfinite(w+h+offset+aspect) || w<=0 || h<=0 || w>.2 || h>.2 || fabs(offset)>4 || fabs(aspect-XG_GAME_ASPECT)>.003) return;
     _boardArea=parsed[0]; for(int i=0;i<3;i++) _slotAreas[i]=parsed[i+1];
     self.cellWidth=w; self.cellHeight=h; self.dragOffset=offset; self.calibrationAspect=aspect; self.calibrated=YES;
 }

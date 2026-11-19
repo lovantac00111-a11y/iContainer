@@ -151,6 +151,7 @@ struct LCSettingsView: View {
                 }
                 
                 Section {
+                    Toggle("Tự mở PiP khi về Home", isOn: $hostPiP.automaticEnabled)
                     Button {
                         if hostPiP.isActive || hostPiP.isPreparing {
                             hostPiP.stop()
@@ -161,14 +162,14 @@ struct LCSettingsView: View {
                         Label(hostPiP.isActive ? "Dừng PiP iContainer" : (hostPiP.isPreparing ? "Hủy chuẩn bị PiP" : "PiP iContainer"),
                               systemImage: hostPiP.isActive ? "pip.exit" : "pip.enter")
                     }
-                    if hostPiP.isPreparing || hostPiP.isActive {
+                    if hostPiP.automaticEnabled || hostPiP.isPreparing || hostPiP.isActive {
                         Text(hostPiP.statusText).font(.footnote)
                     }
                     if let error = hostPiP.lastError {
                         Text(error).font(.footnote).foregroundColor(.red)
                     }
                 } footer: {
-                    Text("Hiển thị iContainer trong cửa sổ nổi khi sử dụng ứng dụng khác. Dùng nút khôi phục trên PiP để trở lại iContainer và thao tác. Cửa sổ PiP không nhận thao tác chạm trực tiếp vào game.")
+                    Text("Bật tự mở để PiP xuất hiện khi về Home hoặc chuyển ứng dụng. Cần bật Tự động bắt đầu PiP trong Cài đặt iPhone → Cài đặt chung → Hình trong hình. Dùng nút khôi phục trên PiP để trở lại iContainer và thao tác; cửa sổ PiP không nhận thao tác chạm trực tiếp vào game.")
                 }
 
                 if UserDefaults.sideStoreExist() {
