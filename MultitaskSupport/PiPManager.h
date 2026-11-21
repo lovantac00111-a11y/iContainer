@@ -4,6 +4,9 @@
 //
 //  Created by s s on 2025/6/3.
 //
+#ifndef LC_PIP_MANAGER_H
+#define LC_PIP_MANAGER_H
+
 @import Foundation;
 @import AVKit;
 @import UIKit;
@@ -22,3 +25,5 @@ API_AVAILABLE(ios(16.0))
 - (void)startPiPWithVC:(AppSceneViewController*)vc;
 
 @end
+
+#endif /* LC_PIP_MANAGER_H */

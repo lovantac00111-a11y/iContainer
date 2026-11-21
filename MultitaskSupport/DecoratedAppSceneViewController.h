@@ -1,3 +1,6 @@
+#ifndef LC_DECORATED_APP_SCENE_VIEW_CONTROLLER_H
+#define LC_DECORATED_APP_SCENE_VIEW_CONTROLLER_H
+
 #import "FoundationPrivate.h"
 #import "AppSceneViewController.h"
 
@@ -19,4 +22,6 @@ API_AVAILABLE(ios(16.0))
 - (void)updateVerticalConstraints;
 @property(nonatomic, copy) void (^pidAvailableHandler)(NSNumber *pid, NSError *error);
 @end
+
+#endif /* LC_DECORATED_APP_SCENE_VIEW_CONTROLLER_H */
 

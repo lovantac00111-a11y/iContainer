@@ -1,4 +1,7 @@
-#include <Foundation/Foundation.h>
+#ifndef LC_FOUNDATION_PRIVATE_H
+#define LC_FOUNDATION_PRIVATE_H
+
+#import <Foundation/Foundation.h>
 
 @interface NSBundle(private)
 - (id)_cfBundle;
@@ -40,4 +43,6 @@ CFTypeRef SecTaskCopyValueForEntitlement(void *task, CFStringRef key, CFErrorRef
 @interface CFPrefsPlistSource2 : NSObject
 -(id)hook_initWithDomain:(CFStringRef)arg1 user:(CFStringRef)arg2 byHost:(bool)arg3 containerPath:(CFStringRef)arg4 containingPreferences:(id)arg5 ;
 @end
+
+#endif /* LC_FOUNDATION_PRIVATE_H */
 

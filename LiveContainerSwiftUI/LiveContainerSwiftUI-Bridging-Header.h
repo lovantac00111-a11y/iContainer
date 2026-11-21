@@ -6,15 +6,15 @@
 //
 #ifndef LiveContainerSwiftUI_Bridging_Header_h_h
 #define LiveContainerSwiftUI_Bridging_Header_h_h
-#include "LCAppInfo.h"
-#include "../LiveContainer/LCSharedUtils.h"
-#include "Utilities/LCUtils.h"
-#include "Utilities/unarchive.h"
-#include "../MultitaskSupport/AppSceneViewController.h"
-#include "../MultitaskSupport/DecoratedAppSceneViewController.h"
-#include "../MultitaskSupport/LCStatusBarManager.h"
-#include "../MultitaskSupport/PiPManager.h"
-#include "../MultitaskSupport/VirtualWindowsHostView.h"
-#include "../LiveContainer/FoundationPrivate.h"
+#import "LCAppInfo.h"
+#import "../LiveContainer/LCSharedUtils.h"
+#import "Utilities/LCUtils.h"
+#import "Utilities/unarchive.h"
+#import "../MultitaskSupport/AppSceneViewController.h"
+#import "../MultitaskSupport/DecoratedAppSceneViewController.h"
+#import "../MultitaskSupport/LCStatusBarManager.h"
+#import "../MultitaskSupport/PiPManager.h"
+#import "../MultitaskSupport/VirtualWindowsHostView.h"
+#import "../LiveContainer/FoundationPrivate.h"
 
 #endif /* LiveContainerSwiftUI_Bridging_Header_h_h */

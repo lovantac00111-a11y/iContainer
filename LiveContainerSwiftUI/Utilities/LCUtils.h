@@ -1,3 +1,6 @@
+#ifndef LC_SWIFTUI_UTILS_H
+#define LC_SWIFTUI_UTILS_H
+
 #import <Foundation/Foundation.h>
 #import "LCMachOUtils.h"
 #import "utils.h"
@@ -49,10 +52,6 @@ uint32_t dyld_get_sdk_version(const struct mach_header* mh);
 + (NSData*)bookmarkForURL:(NSURL*) url;
 @end
 
-@interface NSUserDefaults(LiveContainer)
-+ (bool)sideStoreExist;
-@end
-
 @interface LCP12CertHelper : NSObject
 
 - (instancetype)initWithP12Data:(NSData*)p12Data password:(NSString*)password error:(NSError**)error;
@@ -73,3 +72,5 @@ typedef NS_ENUM(NSInteger, GeneratedIconStyle){
 BOOL saveCGImage(CGImageRef image, NSURL *url);
 CGImageRef loadCGImageFromURL(NSURL *url);
 NSNumber *LCGetDefaultClassicMode(NSURL *appURL);
+
+#endif /* LC_SWIFTUI_UTILS_H */

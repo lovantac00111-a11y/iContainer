@@ -4,6 +4,9 @@
 //
 //  Created by s s on 2025/5/17.
 //
+#ifndef LC_APP_SCENE_VIEW_CONTROLLER_H
+#define LC_APP_SCENE_VIEW_CONTROLLER_H
+
 #import "UIKitPrivate+MultitaskSupport.h"
 #import "FoundationPrivate.h"
 @import UIKit;
@@ -44,4 +47,6 @@ API_AVAILABLE(ios(16.0))
 - (void)handleStatusBarTapAction:(UIAction *)action;
 - (BOOL)usesHostingControllerAPI;
 @end
+
+#endif /* LC_APP_SCENE_VIEW_CONTROLLER_H */
 
