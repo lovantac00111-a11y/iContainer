@@ -11,10 +11,14 @@
 #import <notify.h>
 #import <math.h>
 
-// The app content keeps a portrait 9:20 ratio; window controls sit outside it.
+// Optional portrait 9:20 content; window controls sit outside the game area.
 static const CGFloat LCWindowContentAspectRatio = 9.0 / 20.0;
 static const CGFloat LCWindowBarHeight = 32.0;
 static const CGFloat LCWindowButtonPointSize = 13.0;
+
+static BOOL LCWindowLocks9x20(void) {
+    return [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskLock9x20"];
+}
 
 static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat barHeight) {
     CGFloat maximumWidth = MIN(availableSize.width,
@@ -35,8 +39,10 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 @property(nonatomic) CGFloat windowControlScale;
 @property(nonatomic) BOOL controlsShowMaximized;
 @property(nonatomic) bool isAppTerminationRequested;
+@property(nonatomic, strong) NSUserDefaults *windowSettingsDefaults;
 - (UIButton *)windowButtonWithSymbol:(NSString *)symbol color:(UIColor *)color action:(SEL)action;
 - (void)updateWindowControls;
+- (CGRect)availableWindowFrame;
 @end
 
 @implementation DecoratedAppSceneViewController
@@ -175,14 +181,19 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 
 - (void)setupDecoratedView {
     CGFloat navBarHeight = LCWindowBarHeight;
-    CGRect availableFrame = UIEdgeInsetsInsetRect(self.view.superview.bounds, self.view.window.safeAreaInsets);
+    CGRect availableFrame = [self availableWindowFrame];
     CGRect frame = CGRectZero;
     frame.size = LCWindowSizeForWidth(320, availableFrame.size, navBarHeight);
+    if (!LCWindowLocks9x20()) {
+        BOOL landscape = UIInterfaceOrientationIsLandscape(self.view.window.windowScene.interfaceOrientation);
+        frame.size = CGSizeMake(MIN(landscape ? 480 : 320, availableFrame.size.width),
+                                MIN((landscape ? 320 : 480) + navBarHeight, availableFrame.size.height));
+    }
     CGPoint rootViewCenter = CGPointMake(CGRectGetMidX(availableFrame), CGRectGetMidY(availableFrame));
     frame.origin = CGPointMake(rootViewCenter.x - frame.size.width / 2, rootViewCenter.y - frame.size.height / 2);
     
     if(_isMaximized) {
-        CGRect maxFrame = UIEdgeInsetsInsetRect(self.view.window.frame, self.view.window.safeAreaInsets);
+        CGRect maxFrame = [self availableWindowFrame];
         // save origin as normalized coordinates
         frame.origin.x /= maxFrame.size.width;
         frame.origin.y /= maxFrame.size.height;
@@ -267,7 +278,14 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     NSUserDefaults *defaults = NSUserDefaults.lcSharedDefaults;
 
     [defaults addObserver:self forKeyPath:@"LCMultitaskBottomWindowBar" options:NSKeyValueObservingOptionNew context:NULL];
+    [defaults addObserver:self forKeyPath:@"LCMultitaskLock9x20" options:NSKeyValueObservingOptionNew context:NULL];
+    self.windowSettingsDefaults = defaults;
     [self updateOriginalFrame];
+}
+
+- (void)dealloc {
+    [_windowSettingsDefaults removeObserver:self forKeyPath:@"LCMultitaskBottomWindowBar"];
+    [_windowSettingsDefaults removeObserver:self forKeyPath:@"LCMultitaskLock9x20"];
 }
 
 
@@ -316,7 +334,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
         updateSettingsBlock = ^(UIMutableApplicationSceneSettings *settings) {
             [self updateWindowedFrameWithSettings:settings];
         };
-        CGRect maxFrame = UIEdgeInsetsInsetRect(self.view.window.frame, self.view.window.safeAreaInsets);
+        CGRect maxFrame = [self availableWindowFrame];
         CGRect newFrame = CGRectMake(self.originalFrame.origin.x * maxFrame.size.width, self.originalFrame.origin.y * maxFrame.size.height, self.originalFrame.size.width, self.originalFrame.size.height);
         [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
             self.view.frame = newFrame;
@@ -417,7 +435,8 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
         } else {
             [self updateWindowedFrameWithSettings:settings];
         }
-        CGRect newFrame = CGRectMake(0, 0, self.view.bounds.size.width, self.view.bounds.size.height - self.navigationBar.frame.size.height/self.scaleRatio);
+        CGFloat barHeight = self.navigationBar.hidden ? 0 : self.navigationBar.frame.size.height / MAX(self.scaleRatio, 0.001);
+        CGRect newFrame = CGRectMake(0, 0, self.view.bounds.size.width, self.view.bounds.size.height - barHeight);
         
         if(UIInterfaceOrientationIsLandscape(baseSettings.interfaceOrientation)) {
             settings.frame = CGRectMake(0, 0, newFrame.size.height, newFrame.size.width);
@@ -428,6 +447,26 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if ([keyPath isEqualToString:@"LCMultitaskLock9x20"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+                if (self.isMaximized) {
+                    [self updateMaximizedFrameWithSettings:settings];
+                } else {
+                    [self updateOriginalFrame];
+                    [self updateWindowedFrameWithSettings:settings];
+                    [self updateOriginalFrame];
+                }
+            }];
+            [self.view setNeedsLayout];
+            [self updateWindowControls];
+        });
+        return;
+    }
+    if (![keyPath isEqualToString:@"LCMultitaskBottomWindowBar"]) {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        return;
+    }
     [self.view layoutIfNeeded];
     [UIView animateWithDuration:0.3 animations:^{
         BOOL bottomWindowBar = [change[NSKeyValueChangeNewKey] boolValue];
@@ -466,12 +505,17 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     [sender setTranslation:CGPointZero inView:self.view];
 
     CGRect frame = self.view.frame;
-    // Project the drag onto the fixed-ratio resize direction so both axes work.
-    CGFloat ratio = LCWindowContentAspectRatio;
-    CGFloat widthDelta = (point.x * ratio * ratio + point.y * ratio) / (ratio * ratio + 1);
-    CGRect availableFrame = UIEdgeInsetsInsetRect(self.view.superview.bounds, self.view.window.safeAreaInsets);
-    frame.size = LCWindowSizeForWidth(frame.size.width + widthDelta,
-                                     availableFrame.size, LCWindowBarHeight);
+    if (LCWindowLocks9x20()) {
+        // Project both drag axes onto the fixed-ratio resize direction.
+        CGFloat ratio = LCWindowContentAspectRatio;
+        CGFloat widthDelta = (point.x * ratio * ratio + point.y * ratio) / (ratio * ratio + 1);
+        CGRect availableFrame = [self availableWindowFrame];
+        frame.size = LCWindowSizeForWidth(frame.size.width + widthDelta,
+                                         availableFrame.size, LCWindowBarHeight);
+    } else {
+        frame.size.width = MAX(50, frame.size.width + point.x);
+        frame.size.height = MAX(50, frame.size.height + point.y);
+    }
     self.view.frame = frame;
     [self updateOriginalFrame];
 }
@@ -520,41 +564,30 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     }];
 }
 
-- (UIEdgeInsets)updateMaximizedSafeAreaWithSettings:(UIMutableApplicationSceneSettings *)settings {
-    BOOL bottomWindowBar = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"];
-    UIEdgeInsets safeAreaInsets = self.view.window.safeAreaInsets;
-    if(self.navigationBar.hidden) {
-        settings.peripheryInsets = safeAreaInsets;
-        safeAreaInsets = UIEdgeInsetsZero;
-    } else if(bottomWindowBar) {
-        // allow the control bar to overlap the bottom safe area
-        safeAreaInsets.bottom = 0;
-        settings.peripheryInsets = safeAreaInsets;
-        safeAreaInsets.top = safeAreaInsets.left = safeAreaInsets.right = 0;
-    } else {
-        settings.peripheryInsets = UIEdgeInsetsMake(0, safeAreaInsets.left, safeAreaInsets.bottom, safeAreaInsets.right);
-        safeAreaInsets.bottom = safeAreaInsets.left = safeAreaInsets.right = 0;
-    }
-    
-    // scale peripheryInsets to match the scale ratio
-    settings.peripheryInsets = UIEdgeInsetsMake(settings.peripheryInsets.top/_scaleRatio, settings.peripheryInsets.left/_scaleRatio, settings.peripheryInsets.bottom/_scaleRatio, settings.peripheryInsets.right/_scaleRatio);
-    if(UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPad) {
-        UIInterfaceOrientation currentOrientation = UIApp.statusBarOrientation;
-        if(UIInterfaceOrientationIsLandscape(currentOrientation)) {
-            safeAreaInsets.top = 0;
-        }
-        settings.safeAreaInsetsPortrait = LCUIEdgeInsetsRotateToOrientation(settings.peripheryInsets, currentOrientation);
-
-    } else {
-        settings.safeAreaInsetsPortrait = UIEdgeInsetsMake(settings.peripheryInsets.top, settings.peripheryInsets.left, settings.peripheryInsets.bottom, settings.peripheryInsets.right);
-    }
-    
-    safeAreaInsets.bottom = 0;
-    return safeAreaInsets;
+- (CGRect)availableWindowFrame {
+    UIView *host = self.view.superview;
+    if (!host) return CGRectZero;
+    UIWindow *window = host.window;
+    if (!window) return UIEdgeInsetsInsetRect(host.bounds, host.safeAreaInsets);
+    // Frames of guest windows are in the hosting view's coordinates, not screen
+    // coordinates. Reserve the actual status bar/notch/home-indicator space;
+    // games using custom rendering may ignore scene peripheryInsets entirely.
+    CGRect safeBounds = UIEdgeInsetsInsetRect(window.bounds, window.safeAreaInsets);
+    CGRect available = CGRectIntersection(host.bounds, [host convertRect:safeBounds fromView:window]);
+    return CGRectIsNull(available) ? CGRectZero : available;
 }
 
 - (void)updateMaximizedFrameWithSettings:(UIMutableApplicationSceneSettings *)settings {
-    CGRect maxFrame = UIEdgeInsetsInsetRect(self.view.window.frame, [self updateMaximizedSafeAreaWithSettings:settings]);
+    CGRect maxFrame = [self availableWindowFrame];
+    if (CGRectIsEmpty(maxFrame)) return;
+    // The host already excludes unsafe areas. Do not apply those insets twice
+    // inside the game, regardless of title bar position or visibility.
+    settings.peripheryInsets = UIEdgeInsetsZero;
+    settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
+    if (!LCWindowLocks9x20()) {
+        self.view.frame = maxFrame;
+        return;
+    }
     CGFloat barHeight = self.navigationBar.hidden ? 0 : LCWindowBarHeight;
     CGSize size = LCWindowSizeForWidth(maxFrame.size.width, maxFrame.size, barHeight);
     self.view.frame = CGRectMake(CGRectGetMidX(maxFrame) - size.width / 2,
@@ -563,15 +596,20 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 }
 
 - (void)updateWindowedFrameWithSettings:(UIMutableApplicationSceneSettings *)settings {
-    UIEdgeInsets safeAreaInsets = self.view.window.safeAreaInsets;
-    CGRect maxFrame = UIEdgeInsetsInsetRect(self.view.window.frame, safeAreaInsets);
+    CGRect maxFrame = [self availableWindowFrame];
+    if (CGRectIsEmpty(maxFrame)) return;
     settings.peripheryInsets = UIEdgeInsetsZero;
     settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
     
     CGRect newFrame = CGRectMake(self.originalFrame.origin.x * maxFrame.size.width, self.originalFrame.origin.y * maxFrame.size.height, self.originalFrame.size.width, self.originalFrame.size.height);
     CGPoint center = self.view.center;
     CGRect frame = CGRectZero;
-    frame.size = LCWindowSizeForWidth(newFrame.size.width, maxFrame.size, LCWindowBarHeight);
+    if (LCWindowLocks9x20()) {
+        frame.size = LCWindowSizeForWidth(newFrame.size.width, maxFrame.size, LCWindowBarHeight);
+    } else {
+        frame.size = CGSizeMake(MIN(newFrame.size.width, maxFrame.size.width),
+                                MIN(newFrame.size.height, maxFrame.size.height));
+    }
     CGFloat oobOffset = MAX(30, frame.size.width - 30);
     frame.origin.x = MAX(maxFrame.origin.x - oobOffset, MIN(CGRectGetMaxX(maxFrame) - frame.size.width + oobOffset, center.x - frame.size.width / 2));
     frame.origin.y = MAX(maxFrame.origin.y, MIN(center.y - frame.size.height / 2, CGRectGetMaxY(maxFrame) - frame.size.height));
@@ -582,7 +620,8 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 
 - (void)updateOriginalFrame {
     if(_isMaximized) return;
-    CGRect maxFrame = UIEdgeInsetsInsetRect(self.view.window.frame, self.view.window.safeAreaInsets);
+    CGRect maxFrame = [self availableWindowFrame];
+    if (CGRectIsEmpty(maxFrame)) return;
     // save origin as normalized coordinates
     self.originalFrame = CGRectMake(self.view.frame.origin.x / maxFrame.size.width, self.view.frame.origin.y / maxFrame.size.height, self.view.frame.size.width, self.view.frame.size.height);
 }

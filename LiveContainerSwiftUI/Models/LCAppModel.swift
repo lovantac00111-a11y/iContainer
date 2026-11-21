@@ -38,6 +38,15 @@ class LCAppModel: ObservableObject, Hashable {
     @Published var uiIsShared : Bool
     @Published var uiDefaultDataFolder : String?
     @Published var uiContainers : [LCContainer]
+    @Published private(set) var isCreatingContainer = false
+
+    @MainActor func beginContainerCreation() -> Bool {
+        guard !isCreatingContainer else { return false }
+        isCreatingContainer = true
+        return true
+    }
+
+    @MainActor func endContainerCreation() { isCreatingContainer = false }
     @Published var uiSelectedContainer : LCContainer?
     @Published var uiIs32bit : Bool
     @Published var uiIs32bitEmulator : Bool

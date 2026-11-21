@@ -81,7 +81,7 @@ struct LCAppSettingsView: View {
             Image(systemName: "plus")
         }
         .accessibilityLabel("Thêm thùng chứa")
-        .disabled(!canAddContainer)
+        .disabled(!canAddContainer || model.isCreatingContainer)
     }
     
     @EnvironmentObject private var sharedModel : SharedModel
@@ -571,53 +571,61 @@ struct LCAppSettingsView: View {
         }
     }
 
-    func createFolder() async {
-        let newName = NSUUID().uuidString
-        guard let displayName = await renameFolderInput.open(initVal: newName), displayName != "" else {
-            return
-        }
-        let fm = FileManager()
-        let dest : URL
-        if model.uiIsShared {
-            dest = LCPath.lcGroupDataPath.appendingPathComponent(newName)
-        } else {
-            dest = LCPath.dataPath.appendingPathComponent(newName)
-        }
-        
+    @MainActor func createFolder() async {
+        guard model.beginContainerCreation() else { return }
+        defer { model.endContainerCreation() }
+        guard let displayName = await renameFolderInput.open(initVal: UUID().uuidString) else { return }
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         do {
-            try fm.createDirectory(at: dest, withIntermediateDirectories: false)
+            try createNewContainer(displayName: trimmed, source: nil)
         } catch {
             errorShow = true
             errorInfo = error.localizedDescription
-            return
         }
-        
-        sharedModel.appDataFolderNames.append(newName)
-        let newContainer = LCContainer(folderName: newName, name: displayName, isShared: model.uiIsShared)
-        // assign keychain group
-        var keychainGroupSet : Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
-        for i in 1..<SharedModel.keychainAccessGroupCount {
-            keychainGroupSet.insert(i)
+    }
+
+    @MainActor private func createNewContainer(displayName: String, source: LCContainer?) throws {
+        try LCContainerIdentity.validateName(displayName, existing: model.uiContainers.map(\.name))
+        let folders = model.uiContainers.map(\.folderName)
+        guard Set(folders.map { $0.lowercased() }).count == folders.count else {
+            throw LCContainerIdentity.error("Danh sách hiện có mục trùng Folder UUID. Không tạo thêm trước khi kiểm tra dữ liệu các mục đó.")
         }
-        for container in model.uiContainers {
-            keychainGroupSet.remove(container.keychainGroupId)
+        if let source, !model.uiContainers.contains(where: { $0 === source }) {
+            throw LCContainerIdentity.error("Thùng chứa nguồn đã thay đổi. Hãy chọn lại nguồn.")
         }
-        guard let freeKeyChainGroup = keychainGroupSet.randomElement() else {
-            errorInfo = "lc.container.notEnoughKeychainGroup".loc
-            errorShow = true
-            return
+        for container in model.uiContainers { container.reloadInfoPlist() }
+        let group = try LCContainerIdentity.unusedKeychainGroup(existing: model.uiContainers.map(\.keychainGroupId), limit: SharedModel.keychainAccessGroupCount)
+        guard let bundleID = appInfo.bundleIdentifier() else {
+            throw LCContainerIdentity.error("Không đọc được định danh ứng dụng.")
         }
-        
+        let root = model.uiIsShared ? LCPath.lcGroupDataPath : LCPath.dataPath
+        let destination = try LCContainerIdentity.reserveDirectory(in: root, otherRoots: [LCPath.dataPath, LCPath.lcGroupDataPath], registered: folders)
+        let folder = destination.lastPathComponent
+        let newContainer: LCContainer
+        do {
+            if let source {
+                try LCContainer.createAntLegionResources(from: source.containerURL, at: destination, destinationIsReserved: true)
+            }
+            newContainer = LCContainer(folderName: folder, name: displayName, isShared: model.uiIsShared,
+                isolateAppGroup: source != nil, spoofIdentifierForVendor: source != nil,
+                linkedSourceFolderName: source?.folderName, linkedSourceName: source?.name)
+            newContainer.antLegionResourcesOnly = source != nil
+            // Persist identity before publishing the object or making it launchable.
+            try newContainer.writeLCContainerInfoPlist(appIdentifier: bundleID, keychainGroupId: group)
+        } catch {
+            // This path was exclusively reserved by this operation and never published.
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
+        sharedModel.appDataFolderNames.append(folder)
         model.uiContainers.append(newContainer)
-        if model.uiSelectedContainer == nil {
-            model.uiSelectedContainer = newContainer;
-        }
+        if model.uiSelectedContainer == nil || source != nil { model.uiSelectedContainer = newContainer }
         if model.uiDefaultDataFolder == nil {
-            model.uiDefaultDataFolder = newName
-            appInfo.dataUUID = newName
+            model.uiDefaultDataFolder = folder
+            appInfo.dataUUID = folder
         }
-        appInfo.containers = model.uiContainers;
-        newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: freeKeyChainGroup)
+        appInfo.containers = model.uiContainers
     }
     
     func importDataStorage(result: Result<URL, any Error>) async {
@@ -939,20 +947,19 @@ extension LCAppSettingsView : LCContainerViewDelegate {
     }
     
     func saveContainer(container: LCContainer) {
-        var groupId = container.keychainGroupId
-        if groupId <= 0 || groupId >= SharedModel.keychainAccessGroupCount {
-            var keychainGroupSet: Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
-            for i in 1..<SharedModel.keychainAccessGroupCount {
-                keychainGroupSet.insert(i)
+        do {
+            container.reloadInfoPlist()
+            let groupId = container.keychainGroupId
+            guard groupId > 0, groupId < SharedModel.keychainAccessGroupCount, let bundleID = appInfo.bundleIdentifier() else {
+                throw LCContainerIdentity.error("Không đọc được Keychain hiện tại. Đã giữ nguyên, không tự gán nhóm khác.")
             }
-            for c in model.uiContainers {
-                keychainGroupSet.remove(c.keychainGroupId)
-            }
-            groupId = keychainGroupSet.randomElement() ?? 1
+            try container.writeLCContainerInfoPlist(appIdentifier: bundleID, keychainGroupId: groupId)
+            appInfo.containers = model.uiContainers
+            model.objectWillChange.send()
+        } catch {
+            errorInfo = error.localizedDescription
+            errorShow = true
         }
-        container.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: groupId)
-        appInfo.containers = model.uiContainers
-        model.objectWillChange.send()
     }
     
     func hasLinkedContainers(container: LCContainer) -> [String] {
@@ -1040,59 +1047,13 @@ extension LCAppSettingsView : LCSelectContainerViewDelegate {
 
 extension LCAppSettingsView : LCCreateLinkedContainerDelegate {
     func createLinkedContainer(source: LCContainer, displayName: String) async {
-        let newName = NSUUID().uuidString
-        let dest: URL
-        if model.uiIsShared {
-            dest = LCPath.lcGroupDataPath.appendingPathComponent(newName)
-        } else {
-            dest = LCPath.dataPath.appendingPathComponent(newName)
-        }
-        
-        // Assign keychain group
-        var keychainGroupSet: Set<Int> = Set(minimumCapacity: SharedModel.keychainAccessGroupCount)
-        for i in 1..<SharedModel.keychainAccessGroupCount {
-            keychainGroupSet.insert(i)
-        }
-        for container in model.uiContainers {
-            keychainGroupSet.remove(container.keychainGroupId)
-        }
-        guard let freeKeyChainGroup = keychainGroupSet.randomElement() else {
-            errorInfo = "lc.container.notEnoughKeychainGroup".loc
-            errorShow = true
-            return
-        }
-
+        guard model.beginContainerCreation() else { return }
+        defer { model.endContainerCreation() }
         do {
-            try LCContainer.createAntLegionResources(from: source.containerURL, at: dest)
+            try createNewContainer(displayName: displayName.trimmingCharacters(in: .whitespacesAndNewlines), source: source)
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
-            return
         }
-
-        sharedModel.appDataFolderNames.append(newName)
-        let newContainer = LCContainer(
-            folderName: newName,
-            name: displayName,
-            isShared: model.uiIsShared,
-            isolateAppGroup: true,
-            spoofIdentifierForVendor: true,
-            linkedSourceFolderName: source.folderName,
-            linkedSourceName: source.name
-        )
-        
-        newContainer.antLegionResourcesOnly = true
-
-        model.uiContainers.append(newContainer)
-        // Automatically switch active container to the newly created container
-        model.uiSelectedContainer = newContainer
-        if model.uiDefaultDataFolder == nil {
-            model.uiDefaultDataFolder = newName
-            appInfo.dataUUID = newName
-        }
-        appInfo.containers = model.uiContainers
-        newContainer.makeLCContainerInfoPlist(appIdentifier: appInfo.bundleIdentifier()!, keychainGroupId: freeKeyChainGroup)
-        
-        model.objectWillChange.send()
     }
 }

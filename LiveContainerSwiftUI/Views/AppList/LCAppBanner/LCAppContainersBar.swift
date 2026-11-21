@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// Thanh hiển thị và chuyển đổi nhanh các container con ở dạng lưới (Grid) ngay dưới banner ứng dụng
 struct LCAppContainersBar: View {
@@ -10,6 +11,8 @@ struct LCAppContainersBar: View {
     @State private var renamingContainer: LCContainer? = nil
     @State private var newNameText: String = ""
     @State private var showRenameAlert: Bool = false
+    @State private var draggedContainer: LCContainer?
+    @State private var renameError: String?
 
     // Cột lưới linh hoạt: tự động chia 3 hoặc 4 cột tùy kích thước màn hình
     // Giúp hiển thị tất cả các container cùng lúc mà không cần cuộn ngang
@@ -108,6 +111,17 @@ struct LCAppContainersBar: View {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .stroke(isSelected ? Color.clear : Color.gray.opacity(0.2), lineWidth: 1)
                     )
+                    .onDrag {
+                        draggedContainer = container
+                        let provider = NSItemProvider()
+                        let identifier = Data(container.folderName.utf8)
+                        provider.registerDataRepresentation(forTypeIdentifier: LCContainerOrderDrop.type.identifier, visibility: .ownProcess) { completion in
+                            completion(identifier, nil)
+                            return nil
+                        }
+                        return provider
+                    }
+                    .onDrop(of: [LCContainerOrderDrop.type], delegate: LCContainerOrderDrop(app: app, target: container, dragged: $draggedContainer))
                     .contextMenu {
                         Button {
                             renamingContainer = container
@@ -144,6 +158,7 @@ struct LCAppContainersBar: View {
                     }
                 }
             }
+            .onDrop(of: [LCContainerOrderDrop.type], delegate: LCContainerOrderDrop(app: app, target: nil, dragged: $draggedContainer))
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
@@ -166,6 +181,11 @@ struct LCAppContainersBar: View {
         } message: {
             Text("Tên này sẽ được hiển thị trên các ô trong lưới Containers.")
         }
+        .alert("Không thể đổi tên", isPresented: Binding(get: { renameError != nil }, set: { if !$0 { renameError = nil } })) {
+            Button("Đóng", role: .cancel) { renameError = nil }
+        } message: {
+            Text(renameError ?? "")
+        }
     }
 
     private func displayContainerName(_ container: LCContainer) -> String {
@@ -180,17 +200,58 @@ struct LCAppContainersBar: View {
     private func saveRenamedContainer(container: LCContainer, newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        container.name = trimmed
+        let previousName = container.name
+        do {
+            try LCContainerIdentity.validateName(trimmed, existing: app.uiContainers.filter { $0 !== container }.map(\.name))
+            guard app.uiContainers.filter({ $0.folderName.caseInsensitiveCompare(container.folderName) == .orderedSame }).count == 1 else {
+                throw LCContainerIdentity.error("Có nhiều mục dùng cùng Folder UUID. Không ghi đè metadata của thư mục đang dùng chung.")
+            }
+            container.reloadInfoPlist()
+            let groupId = container.keychainGroupId
+            guard groupId > 0, groupId < SharedModel.keychainAccessGroupCount,
+                  let bundleId = app.appInfo.bundleIdentifier() else {
+                throw LCContainerIdentity.error("Không đọc được định danh/Keychain hiện tại. Đã giữ nguyên dữ liệu, không gán về nhóm dùng chung.")
+            }
+            container.name = trimmed
+            try container.writeLCContainerInfoPlist(appIdentifier: bundleId, keychainGroupId: groupId)
+            app.appInfo.containers = app.uiContainers
+            app.objectWillChange.send()
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        } catch {
+            container.name = previousName
+            renameError = error.localizedDescription
+        }
+    }
+}
 
-        var groupId = container.keychainGroupId
-        if groupId <= 0 || groupId >= SharedModel.keychainAccessGroupCount {
-            groupId = 1
+private struct LCContainerOrderDrop: DropDelegate {
+    static let type = UTType(exportedAs: "com.livecontainer.container-order", conformingTo: .data)
+    let app: LCAppModel
+    let target: LCContainer?
+    @Binding var dragged: LCContainer?
+
+    func validateDrop(info: DropInfo) -> Bool {
+        dragged != nil && info.hasItemsConforming(to: [Self.type])
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard validateDrop(info: info), let source = dragged, let target, source !== target,
+              let from = app.uiContainers.firstIndex(where: { $0 === source }),
+              let to = app.uiContainers.firstIndex(where: { $0 === target }) else { return }
+        withAnimation(.easeInOut(duration: 0.15)) {
+            app.uiContainers.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
         }
-        if let bundleId = app.appInfo.bundleIdentifier() {
-            container.makeLCContainerInfoPlist(appIdentifier: bundleId, keychainGroupId: groupId)
-        }
+        // Save each completed hover move, including when the drag ends outside the grid.
         app.appInfo.containers = app.uiContainers
-        app.objectWillChange.send()
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        validateDrop(info: info) ? DropProposal(operation: .move) : nil
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard validateDrop(info: info) else { return false }
+        dragged = nil
+        return true
     }
 }

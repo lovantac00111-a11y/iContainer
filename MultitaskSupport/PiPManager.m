@@ -8,6 +8,7 @@
 #include "AppSceneViewController.h"
 #include "DecoratedAppSceneViewController.h"
 #include "../LiveContainer/utils.h"
+#import "LiveContainerSwiftUI-Swift.h"
 
 API_AVAILABLE(ios(16.0))
 @interface PiPManager()
@@ -15,6 +16,9 @@ API_AVAILABLE(ios(16.0))
 @property(nonatomic, strong) AVPictureInPictureVideoCallViewController *pipVideoCallViewController;
 @property(nonatomic, strong) AVPictureInPictureController *pipController;
 @property(nonatomic) AppSceneViewController* displayingVC;
+@property(nonatomic) BOOL startingPiP;
+@property(nonatomic) NSUInteger startGeneration;
+@property(nonatomic) BOOL movedContent;
 @end
 
 
@@ -36,6 +40,10 @@ static PiPManager* sharedInstance = nil;
     return self.pipController.isPictureInPictureActive;
 }
 
+- (BOOL)isPiPBusy {
+    return self.startingPiP || self.pipController.isPictureInPictureActive || self.movedContent;
+}
+
 - (BOOL)isPiPWithVC:(AppSceneViewController*)vc {
     return self.pipController.isPictureInPictureActive && self.displayingVC == vc;
 }
@@ -52,12 +60,24 @@ static PiPManager* sharedInstance = nil;
 }
 
 - (void)startPiPWithVC:(AppSceneViewController*)vc {
+    NSAssert(NSThread.isMainThread, @"PiP must start on the main thread");
+    if (self.startingPiP || ![LCHostPiPManager.shared prepareForGuestPiP]) {
+        NSLog(@"[PiP] Không mở PiP đa nhiệm khi PiP iContainer đang mở hoặc đang khởi động.");
+        return;
+    }
+    BOOL wasActive = self.pipController.isPictureInPictureActive;
+    self.pipController.canStartPictureInPictureAutomaticallyFromInline = NO;
+    self.pipController.delegate = nil;
     [self.pipController stopPictureInPicture];
     if(self.displayingVC) {
         [self.displayingDecoratedVC unminimizeWindowPiP];
         [self pictureInPictureControllerDidStopPictureInPicture:self.pipController];
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)([self.pipController isPictureInPictureActive] * 0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    self.pipController = nil;
+    self.startingPiP = YES;
+    NSUInteger generation = ++self.startGeneration;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wasActive * 0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!self.startingPiP || self.startGeneration != generation) { return; }
         self.displayingVC = vc;
         self.pipVideoCallViewController = [AVPictureInPictureVideoCallViewController new];
         self.pipVideoCallViewController.preferredContentSize = vc.view.bounds.size;
@@ -76,18 +96,38 @@ static PiPManager* sharedInstance = nil;
         self.pipController.delegate = self;
         [self.pipController setValue:@1 forKey:@"controlsStyle"];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!self.startingPiP || self.startGeneration != generation) { return; }
             [self.pipController startPictureInPicture];
         });
     });
-
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (self.startGeneration == generation && self.startingPiP) { [self stopPiP]; }
+    });
 }
 
 - (void)stopPiP {
+    ++self.startGeneration;
+    self.startingPiP = NO;
+    self.pipController.canStartPictureInPictureAutomaticallyFromInline = NO;
+    if (!self.pipController.isPictureInPictureActive) {
+        // Cancel any delayed start and release ownership even if AVKit never replied.
+        self.pipController.delegate = nil;
+        [self.pipController stopPictureInPicture];
+        [self pictureInPictureControllerDidStopPictureInPicture:self.pipController];
+        return;
+    }
     [self.pipController stopPictureInPicture];
 }
 
 // PIP delegate
 - (void)pictureInPictureControllerWillStartPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    if (pictureInPictureController != self.pipController) { return; }
+    if (![LCHostPiPManager.shared prepareForGuestPiP]) {
+        [self stopPiP];
+        return;
+    }
+    self.startingPiP = YES;
+    self.movedContent = YES;
     [self.displayingDecoratedVC minimizeWindowPiP];
     if(self.displayingVC.usesHostingControllerAPI) {
         self.pipVideoCallContentView.frame = CGRectMake(0, 0, self.displayingVC.view.bounds.size.width, self.displayingVC.view.bounds.size.height);
@@ -109,30 +149,45 @@ static PiPManager* sharedInstance = nil;
 
 
 - (void)pictureInPictureControllerDidStartPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
-    
+    if (pictureInPictureController != self.pipController) { return; }
+    self.startingPiP = NO;
 }
 
 - (void)pictureInPictureControllerWillStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
+    if (pictureInPictureController != self.pipController) { return; }
     self.displayingVC.shouldIgnoreSceneUpdates = NO;
     [self.displayingDecoratedVC unminimizeWindowPiP];
 }
 
 - (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)pictureInPictureController {
-    [self.displayingVC.view insertSubview:self.displayingVC.contentView atIndex:0];
-    [self.displayingVC setBackgroundNotificationEnabled:true];
-    // resize if needed (eg orientation differs)
-    [self.displayingDecoratedVC updateVerticalConstraints];
-    
-    self.pipVideoCallContentView.transform = CGAffineTransformIdentity;
+    if (pictureInPictureController != self.pipController) { return; }
+    self.startingPiP = NO;
+    ++self.startGeneration;
+    self.pipController.canStartPictureInPictureAutomaticallyFromInline = NO;
+    if (self.movedContent) {
+        [self.pipVideoCallViewController.view.layer removeObserver:self forKeyPath:@"bounds"];
+        self.movedContent = NO;
+        self.displayingVC.shouldIgnoreSceneUpdates = NO;
+        [self.displayingDecoratedVC unminimizeWindowPiP];
+        [self.displayingVC.view insertSubview:self.displayingVC.contentView atIndex:0];
+        [self.displayingVC setBackgroundNotificationEnabled:true];
+        // resize if needed (eg orientation differs)
+        [self.displayingDecoratedVC updateVerticalConstraints];
+        self.pipVideoCallContentView.transform = CGAffineTransformIdentity;
+    }
     if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCAutoEndPiP"]) {
         self.pipController = nil;
         self.pipVideoCallViewController = nil;
     }
     // FIXME: HostingController path causes a tiny flicker during transition to and from PiP.
+    [LCHostPiPManager.shared guestPiPDidStop];
 }
 
 - (void)pictureInPictureController:(AVPictureInPictureController *)pictureInPictureController failedToStartPictureInPictureWithError:(NSError *)error {
+    if (pictureInPictureController != self.pipController) { return; }
     NSLog(@"%@", error.description);
+    [self.displayingDecoratedVC unminimizeWindowPiP];
+    [self pictureInPictureControllerDidStopPictureInPicture:pictureInPictureController];
 }
 
 - (void)observeValueForKeyPath:(NSString*)keyPath ofObject:(NSObject*)object change:(NSDictionary<NSString *,id> *) change context:(void *) context {

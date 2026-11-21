@@ -12,6 +12,7 @@ struct LCMultitaskSettingView: View {
     @AppStorage("LCLaunchInMultitaskMode") var launchInMultitaskMode = false
     @AppStorage("LCLaunchMultitaskMaximized") var launchMultitaskMaximized = false
     @AppStorage("LCMultitaskBottomWindowBar", store: LCUtils.appGroupUserDefault) var bottomWindowBar = false
+    @AppStorage("LCMultitaskLock9x20", store: LCUtils.appGroupUserDefault) var lock9x20 = false
     @AppStorage("LCAutoEndPiP", store: LCUtils.appGroupUserDefault) var autoEndPiP = false
     @AppStorage("LCSkipTerminatedScreen", store: LCUtils.appGroupUserDefault) var skipTerminatedScreen = false
     @AppStorage("LCRestartTerminatedApp", store: LCUtils.appGroupUserDefault) var restartTerminatedApp = false
@@ -37,6 +38,10 @@ struct LCMultitaskSettingView: View {
                 }
                 
                 if multitaskMode == .virtualWindow {
+                    Toggle("Giữ tỉ lệ màn hình 9:20", isOn: $lock9x20)
+                    Text("Bật để giữ nội dung game theo tỉ lệ dọc 9:20. Tắt để kéo đổi chiều rộng và chiều cao riêng; phóng to sẽ dùng hết vùng màn hình an toàn.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
                     Toggle(isOn: $launchMultitaskMaximized) {
                         Text("lc.settings.launchMultitaskMaximized".loc)
                     }

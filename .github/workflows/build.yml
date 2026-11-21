@@ -61,6 +61,10 @@ jobs:
       - name: Set unique release version and build number
         run: |
           python3 .github/prepare_build_version.py
+      - name: Test container identity allocation
+        run: |
+          xcrun swiftc LiveContainerSwiftUI/Models/LCContainerIdentity.swift tests/ContainerIdentityTests/main.swift -o "$RUNNER_TEMP/container-identity-tests"
+          "$RUNNER_TEMP/container-identity-tests"
       - name: Test Xep Gach engine
         run: |
           xcrun clang -std=c11 -O2 -Wall -Wextra -Werror TweakLoader/XepGachEngine.c tests/XepGachEngineTests.c -lm -o "$RUNNER_TEMP/xepgach-tests"

@@ -7,7 +7,7 @@
 
 import SwiftUI
 
-protocol LCCreateLinkedContainerDelegate {
+@MainActor protocol LCCreateLinkedContainerDelegate {
     func createLinkedContainer(source: LCContainer, displayName: String) async
 }
 
@@ -18,6 +18,11 @@ struct LCCreateLinkedContainerView: View {
     
     @State private var selectedSourceIndex: Int = 0
     @State private var newContainerName: String = ""
+    @State private var isSubmitting = false
+
+    private var isNameValid: Bool {
+        (try? LCContainerIdentity.validateName(newContainerName, existing: containers.map(\.name))) != nil
+    }
 
     var body: some View {
         NavigationView {
@@ -39,6 +44,11 @@ struct LCCreateLinkedContainerView: View {
                 
                 Section {
                     TextField("lc.container.newContainerNamePlaceholder".loc, text: $newContainerName)
+                    if !newContainerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isNameValid {
+                        Text("Tên này đã có. Hãy chọn tên riêng cho thùng chứa mới.")
+                            .font(.footnote)
+                            .foregroundColor(.red)
+                    }
                 } header: {
                     Text("lc.container.newContainerName".loc)
                 }
@@ -77,14 +87,15 @@ struct LCCreateLinkedContainerView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("lc.common.done".loc) {
                         let trimmed = newContainerName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty, containers.indices.contains(selectedSourceIndex) else { return }
+                        guard !isSubmitting, !trimmed.isEmpty, containers.indices.contains(selectedSourceIndex) else { return }
+                        isSubmitting = true
                         let source = containers[selectedSourceIndex]
                         isPresent = false
                         Task {
                             await delegate.createLinkedContainer(source: source, displayName: trimmed)
                         }
                     }
-                    .disabled(newContainerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || containers.isEmpty)
+                    .disabled(isSubmitting || !isNameValid || containers.isEmpty)
                 }
             }
         }

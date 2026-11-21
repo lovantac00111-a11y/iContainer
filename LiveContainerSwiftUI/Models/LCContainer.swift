@@ -170,6 +170,17 @@ class LCContainer : ObservableObject, Hashable {
     }
     
     func makeLCContainerInfoPlist(appIdentifier : String, keychainGroupId : Int) {
+        do {
+            try writeLCContainerInfoPlist(appIdentifier: appIdentifier, keychainGroupId: keychainGroupId)
+        } catch {
+            NSLog("[Container] Failed to save %@: %@", folderName, error.localizedDescription)
+        }
+    }
+
+    func writeLCContainerInfoPlist(appIdentifier: String, keychainGroupId: Int) throws {
+        guard keychainGroupId > 0, keychainGroupId < 128 else {
+            throw LCContainerIdentity.error("Nhóm Keychain không hợp lệ. Không ghi đè thông tin thùng chứa.")
+        }
         var newInfoDict: [String: Any] = [
             "appIdentifier" : appIdentifier,
             "name" : name,
@@ -190,19 +201,13 @@ class LCContainer : ObservableObject, Hashable {
             newInfoDict["isClone"] = true
         }
         newInfoDict["antLegionResourcesOnly"] = antLegionResourcesOnly
-        infoDict = newInfoDict
-        
-        do {
-            let fm = FileManager.default
-            if(!fm.fileExists(atPath: infoDictUrl.deletingLastPathComponent().path)) {
-                try fm.createDirectory(at: infoDictUrl.deletingLastPathComponent(), withIntermediateDirectories: true)
-            }
-            
-            let plistData = try PropertyListSerialization.data(fromPropertyList: infoDict as Any, format: .binary, options: 0)
-            try plistData.write(to: infoDictUrl)
-        } catch {
-            
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: infoDictUrl.deletingLastPathComponent().path) {
+            try fm.createDirectory(at: infoDictUrl.deletingLastPathComponent(), withIntermediateDirectories: true)
         }
+        let plistData = try PropertyListSerialization.data(fromPropertyList: newInfoDict, format: .binary, options: 0)
+        try plistData.write(to: infoDictUrl, options: .atomic)
+        infoDict = newInfoDict
     }
     
     func reloadInfoPlist() {
@@ -362,7 +367,7 @@ class LCContainer : ObservableObject, Hashable {
         }
     }
 
-    static func createAntLegionResources(from source: URL, at destination: URL) throws {
+    static func createAntLegionResources(from source: URL, at destination: URL, destinationIsReserved: Bool = false) throws {
         let fm = FileManager.default
         // A clone can contain symlinks or files written after its creation.
         // Select known asset files, not entire trees inherited from that clone.
@@ -402,7 +407,15 @@ class LCContainer : ObservableObject, Hashable {
         guard assets.contains(where: { $0.path.hasSuffix(".assetbundles") }) else {
             throw "Nguồn không có AssetBundle Ant Legion phù hợp. Hãy kiểm tra báo cáo tài nguyên của container nguồn."
         }
-        try fm.createDirectory(at: destination, withIntermediateDirectories: false)
+        if destinationIsReserved {
+            let values = try destination.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values.isDirectory == true, values.isSymbolicLink != true,
+                  try fm.contentsOfDirectory(atPath: destination.path).isEmpty else {
+                throw LCContainerIdentity.error("Thư mục mới không còn trống. Không dùng lại dữ liệu đã tồn tại.")
+            }
+        } else {
+            try LCContainerIdentity.createExclusiveDirectory(at: destination)
+        }
         do {
             for folder in ["Documents/local", "Library/Preferences", "tmp"] {
                 try fm.createDirectory(at: destination.appendingPathComponent(folder), withIntermediateDirectories: true)
@@ -416,7 +429,7 @@ class LCContainer : ObservableObject, Hashable {
 
             try prepareAntLegionResourceMetadata(from: source, at: destination)
         } catch {
-            try? fm.removeItem(at: destination)
+            if !destinationIsReserved { try? fm.removeItem(at: destination) }
             throw error
         }
     }
