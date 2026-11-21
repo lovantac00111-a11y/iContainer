@@ -3,6 +3,7 @@
 #import <ImageIO/ImageIO.h>
 #import "../TweakLoader/TriPeaksRecognizer.h"
 #import "../TweakLoader/TriPeaksEngine.h"
+#import "../TweakLoader/TriPeaksImage.h"
 #include <assert.h>
 
 int main(int argc,const char *argv[]) {
@@ -28,6 +29,13 @@ int main(int argc,const char *argv[]) {
         CGContextRef context=CGBitmapContextCreate(pixels.mutableBytes,(size_t)width,(size_t)h,8,(size_t)width*4,rgb,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
         CGColorSpaceRelease(rgb); assert(context);
         CGContextDrawImage(context,CGRectMake(0,0,width,h),image); CGContextRelease(context);
+        TPRect faces[52];
+        int boardFaces=TPFindFaces(pixels.bytes,(int)width,(int)h,(TPRect){.04,.12,.92,.56},64.0/width,86.0/h,faces,52);
+        int targetFaces=TPFindFaces(pixels.bytes,(int)width,(int)h,(TPRect){.71,.87,.2,.12},64.0/width,86.0/h,faces,52);
+        if(boardFaces!=1 || targetFaces!=1) {
+            fprintf(stderr,"Face segmentation failed: board=%d target=%d, expected 1 each\n",boardFaces,targetFaces);
+            CGImageRelease(image); return 1;
+        }
         // An empty image must always return a useful NSError, even if Vision.results is nil.
         NSMutableData *blank=[NSMutableData dataWithLength:(NSUInteger)(width*h*4)];
         CGColorSpaceRef blankRGB=CGColorSpaceCreateDeviceRGB();

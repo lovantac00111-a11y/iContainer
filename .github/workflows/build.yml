@@ -71,8 +71,11 @@ jobs:
           "$RUNNER_TEMP/tripeaks-tests"
       - name: Test TriPeaks screenshot recognition
         run: |
+          xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror TweakLoader/TriPeaksImage.c tests/TriPeaksImageTests.c -o "$RUNNER_TEMP/tripeaks-image-tests"
+          "$RUNNER_TEMP/tripeaks-image-tests"
           xcrun --sdk macosx clang -std=c11 -O2 -c TweakLoader/TriPeaksEngine.c -o "$RUNNER_TEMP/tripeaks-engine.o"
-          xcrun --sdk macosx clang -fobjc-arc -fmodules -O2 -Wall -Wextra TweakLoader/TriPeaksRecognizer.m tests/TriPeaksVisionTests.m "$RUNNER_TEMP/tripeaks-engine.o" -framework Foundation -framework Vision -framework CoreGraphics -framework ImageIO -framework CoreImage -o "$RUNNER_TEMP/tripeaks-vision-tests"
+          xcrun --sdk macosx clang -std=c11 -O2 -c TweakLoader/TriPeaksImage.c -o "$RUNNER_TEMP/tripeaks-image.o"
+          xcrun --sdk macosx clang -fobjc-arc -fmodules -O2 -Wall -Wextra TweakLoader/TriPeaksRecognizer.m tests/TriPeaksVisionTests.m "$RUNNER_TEMP/tripeaks-engine.o" "$RUNNER_TEMP/tripeaks-image.o" -framework Foundation -framework Vision -framework CoreGraphics -framework ImageIO -framework CoreImage -o "$RUNNER_TEMP/tripeaks-vision-tests"
           "$RUNNER_TEMP/tripeaks-vision-tests" tests/fixtures/tripeaks-level1.png
       - name: Archive
         env:

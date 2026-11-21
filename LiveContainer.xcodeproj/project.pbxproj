@@ -217,6 +217,7 @@
 				XepGach.m,
 				XepGachEngine.c,
 				TriPeaksEngine.c,
+				TriPeaksImage.c,
 				TriPeaksRecognizer.m,
 				BackgroundTasks.m,
 				DocumentPicker.m,
