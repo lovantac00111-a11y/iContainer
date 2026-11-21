@@ -1,6 +1,7 @@
 #import "TriPeaksRecognizer.h"
 #import "TriPeaksEngine.h"
 #import <Vision/Vision.h>
+#import <CoreImage/CoreImage.h>
 #import <math.h>
 
 @implementation TPOpenCard
@@ -40,45 +41,123 @@ static int TPRank(NSString *text) {
 static NSError *TPError(NSString *message) {
     return [NSError errorWithDomain:@"TriPeaks" code:1 userInfo:@{NSLocalizedDescriptionKey:message}];
 }
-static NSArray<VNRecognizedTextObservation *> *TPRecognize(CGImageRef image,CGRect area,NSError **error) {
-    VNRecognizeTextRequest *request=[VNRecognizeTextRequest new];
-    request.recognitionLevel=VNRequestTextRecognitionLevelAccurate;
-    request.recognitionLanguages=@[@"en-US"];
-    request.usesLanguageCorrection=NO;
-    request.minimumTextHeight=.006;
-    request.customWords=@[@"A",@"J",@"Q",@"K",@"10"];
-    request.regionOfInterest=CGRectMake(area.origin.x,1-CGRectGetMaxY(area),area.size.width,area.size.height);
-    VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
-    if(![handler performRequests:@[request] error:error]) return nil;
-    return request.results;
+static NSString *TPRectDescription(CGRect rect) {
+    return [NSString stringWithFormat:@"(%.4f, %.4f, %.4f, %.4f)",rect.origin.x,rect.origin.y,rect.size.width,rect.size.height];
+}
+static BOOL TPValidRegion(CGRect rect) {
+    return isfinite(rect.origin.x+rect.origin.y+rect.size.width+rect.size.height) &&
+        rect.origin.x>=0 && rect.origin.y>=0 && rect.size.width>0 && rect.size.height>0 &&
+        CGRectGetMaxX(rect)<=1 && CGRectGetMaxY(rect)<=1;
+}
+@interface TPRankObservation : NSObject
+@property(nonatomic,copy) NSString *text;
+@property(nonatomic) float confidence;
+@property(nonatomic) CGRect rect;
+@end
+@implementation TPRankObservation
+@end
+
+static NSArray<TPRankObservation *> *TPRecognize(CGImageRef image,CGRect area,NSError **error) {
+    double width=CGImageGetWidth(image),height=CGImageGetHeight(image);
+    CGRect bounds=CGRectMake(0,0,width,height);
+    CGRect crop=CGRectIntersection(bounds,CGRectIntegral(CGRectMake(area.origin.x*width,area.origin.y*height,area.size.width*width,area.size.height*height)));
+    if(CGRectIsNull(crop) || CGRectIsEmpty(crop)) { if(error) *error=TPError(@"Vùng đọc bài nằm ngoài ảnh."); return nil; }
+    CGImageRef cut=CGImageCreateWithImageInRect(image,crop);
+    if(!cut) { if(error) *error=TPError(@"Không cắt được vùng ảnh để đọc bài."); return nil; }
+    // Isolated ranks are small glyphs, unlike the word/line input Vision favours.
+    // Crop explicitly and enlarge, then map all glyph boxes back to the full image.
+    CIImage *input=[CIImage imageWithCGImage:cut];
+    CGFloat scale=MIN(4,MAX(2,600/MAX(crop.size.width,crop.size.height)));
+    input=[input imageByApplyingTransform:CGAffineTransformMakeScale(scale,scale)];
+    input=[input imageByApplyingFilter:@"CIColorControls" withInputParameters:@{kCIInputSaturationKey:@0,kCIInputContrastKey:@1.15}];
+    static CIContext *context;
+    static dispatch_once_t contextOnce;
+    dispatch_once(&contextOnce,^{ context=[CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer:@YES}]; });
+    CGImageRef prepared=[context createCGImage:input fromRect:input.extent];
+    if(!prepared) prepared=CGImageRetain(cut);
+    CGImageRelease(cut);
+    NSMutableArray<TPRankObservation *> *recognized=[NSMutableArray new];
+    NSError *lastFailure=nil; BOOL performed=NO;
+    for(int attempt=0;attempt<3;attempt++) {
+        VNRecognizeTextRequest *request=[VNRecognizeTextRequest new];
+        request.recognitionLevel=attempt==2 ? VNRequestTextRecognitionLevelFast : VNRequestTextRecognitionLevelAccurate;
+        request.recognitionLanguages=@[@"en-US"];
+        request.usesLanguageCorrection=NO;
+        request.minimumTextHeight=.006;
+        request.customWords=@[@"A",@"J",@"Q",@"K",@"10"];
+        if(attempt>0) {
+            #pragma clang diagnostic push
+            #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            request.usesCPUOnly=YES;
+            #pragma clang diagnostic pop
+        }
+        VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCGImage:prepared options:@{}];
+        NSError *failure=nil;
+        BOOL success=[handler performRequests:@[request] error:&failure];
+        if(!success) {
+            lastFailure=failure ?: TPError(@"Vision không hoàn tất yêu cầu và không trả mã lỗi.");
+            NSLog(@"[TriPeaks] OCR attempt=%d region=%@ failed: %@",attempt,TPRectDescription(area),lastFailure);
+            continue;
+        }
+        performed=YES;
+        // A successful request with nil results means no text, not an error-less failure.
+        for(VNRecognizedTextObservation *observation in request.results ?: @[]) {
+            VNRecognizedText *text=[observation topCandidates:1].firstObject;
+            if(!text.string.length) continue;
+            CGRect local=observation.boundingBox;
+            TPRankObservation *rank=[TPRankObservation new]; rank.text=text.string; rank.confidence=text.confidence;
+            rank.rect=CGRectMake((crop.origin.x+local.origin.x*crop.size.width)/width,
+                (crop.origin.y+(1-CGRectGetMaxY(local))*crop.size.height)/height,
+                local.size.width*crop.size.width/width,local.size.height*crop.size.height/height);
+            [recognized addObject:rank];
+        }
+        BOOL hasRank=NO;
+        for(TPRankObservation *candidate in recognized) if(TPRank(candidate.text) && candidate.confidence>=.75) { hasRank=YES; break; }
+        if(hasRank || attempt==2) break;
+        [recognized removeAllObjects];
+        NSLog(@"[TriPeaks] OCR attempt=%d found no readable rank in %@",attempt,TPRectDescription(area));
+        // CPU retry is for execution failures; fast mode is the alternative for glyphs.
+        if(attempt==0) attempt=1;
+    }
+    CGImageRelease(prepared);
+    if(!performed) {
+        if(error) *error=[NSError errorWithDomain:@"TriPeaks" code:2 userInfo:@{
+            NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Không đọc được ảnh bằng Vision (%@).",lastFailure.localizedDescription ?: @"không có thông tin lỗi"],
+            NSUnderlyingErrorKey:lastFailure ?: TPError(@"Vision không hoàn tất yêu cầu.")
+        }];
+        return nil;
+    }
+    return recognized;
 }
 @implementation LCTriPeaksRecognizer
 + (TPScan *)scanImage:(CGImageRef)image pixels:(NSData *)pixels width:(NSInteger)width height:(NSInteger)height
            boardArea:(CGRect)board targetArea:(CGRect)target cardSize:(CGSize)cardSize error:(NSError **)error {
+    if(error) *error=nil;
     if(!image || width<=0 || height<=0 || pixels.length<(NSUInteger)(width*height*4) ||
-       cardSize.width<=0 || cardSize.height<=0) { if(error) *error=TPError(@"Ảnh bài hoặc kích thước lá chưa hợp lệ."); return nil; }
+       !isfinite(cardSize.width+cardSize.height) || cardSize.width<=0 || cardSize.height<=0 ||
+       !TPValidRegion(board) || !TPValidRegion(target)) { if(error) *error=TPError(@"Ảnh bài, vùng đọc hoặc kích thước lá chưa hợp lệ."); return nil; }
     NSArray *targetText=TPRecognize(image,target,error); if(!targetText) return nil;
     int targetRank=0;
-    for(VNRecognizedTextObservation *observation in targetText) {
-        VNRecognizedText *text=[observation topCandidates:1].firstObject;
-        int rank=TPRank(text.string);
-        if(!rank || text.confidence<.75) continue;
+    for(TPRankObservation *observation in targetText) {
+        int rank=TPRank(observation.text);
+        if(!rank || observation.confidence<.75) continue;
         if(targetRank && targetRank!=rank) { if(error) *error=TPError(@"Lá mục tiêu chưa rõ. Căn lại vùng mục tiêu."); return nil; }
         targetRank=rank;
     }
-    if(!targetRank) { if(error) *error=TPError(@"Không đọc được lá mục tiêu. Đóng hướng dẫn/hiệu ứng và quét lại."); return nil; }
+    if(!targetRank) {
+        for(TPRankObservation *observation in targetText) NSLog(@"[TriPeaks] Target OCR text=%@ confidence=%.3f box=%@",observation.text,observation.confidence,TPRectDescription(observation.rect));
+        if(error) *error=TPError(@"Không đọc được hạng A–K của lá mục tiêu. Đóng hướng dẫn/hiệu ứng và căn lại vùng mục tiêu."); return nil;
+    }
     NSArray *boardText=TPRecognize(image,board,error); if(!boardText) return nil;
     NSMutableArray<TPOpenCard *> *cards=[NSMutableArray new];
-    for(VNRecognizedTextObservation *observation in boardText) {
-        VNRecognizedText *text=[observation topCandidates:1].firstObject;
-        int rank=TPRank(text.string);
-        CGRect glyph=observation.boundingBox;
-        glyph.origin.y=1-CGRectGetMaxY(glyph);
+    for(TPRankObservation *observation in boardText) {
+        int rank=TPRank(observation.text);
+        CGRect glyph=observation.rect;
         // Use the small top-left rank, not the large central rank or suit symbol.
         if(glyph.size.height<cardSize.height*.10 || glyph.size.height>cardSize.height*.36) continue;
         CGRect rect=CGRectMake(glyph.origin.x-cardSize.width*.08,glyph.origin.y-cardSize.height*.06,cardSize.width,cardSize.height);
         if(!CGRectContainsRect(board,rect) || !TPWhiteFace(pixels,width,height,rect)) continue;
-        if(!rank || text.confidence<.8) { if(error) *error=TPError(@"Có ký hiệu trên lá mở chưa đọc chắc chắn. Quét lại hoặc căn lại kích thước lá."); return nil; }
+        if(!rank || observation.confidence<.8) { if(error) *error=TPError(@"Có ký hiệu trên lá mở chưa đọc chắc chắn. Quét lại hoặc căn lại kích thước lá."); return nil; }
         BOOL duplicate=NO;
         for(TPOpenCard *existing in cards) {
             double distance=hypot(CGRectGetMidX(rect)-CGRectGetMidX(existing.rect),CGRectGetMidY(rect)-CGRectGetMidY(existing.rect));
@@ -97,6 +176,10 @@ static NSArray<VNRecognizedTextObservation *> *TPRecognize(CGImageRef image,CGRe
         }
     }
     if(cards.count>TP_MAX_CARDS) { if(error) *error=TPError(@"Vùng bàn bài chứa quá nhiều ký hiệu. Căn lại vùng."); return nil; }
+    if(!cards.count) {
+        for(TPRankObservation *observation in boardText)
+            NSLog(@"[TriPeaks] Unmatched board OCR text=%@ confidence=%.3f box=%@",observation.text,observation.confidence,TPRectDescription(observation.rect));
+    }
     [cards sortUsingComparator:^NSComparisonResult(TPOpenCard *a,TPOpenCard *b) {
         if(a.rect.origin.y!=b.rect.origin.y) return a.rect.origin.y<b.rect.origin.y ? NSOrderedAscending : NSOrderedDescending;
         return a.rect.origin.x<b.rect.origin.x ? NSOrderedAscending : (a.rect.origin.x>b.rect.origin.x ? NSOrderedDescending : NSOrderedSame);

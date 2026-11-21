@@ -8,6 +8,10 @@
 int main(int argc,const char *argv[]) {
     @autoreleasepool {
         if(argc!=2) { fprintf(stderr,"Usage: tripeaks-vision-tests level1.png\n"); return 2; }
+        NSError *invalidError=nil;
+        TPScan *invalid=[LCTriPeaksRecognizer scanImage:NULL pixels:[NSData data] width:0 height:0
+            boardArea:CGRectZero targetArea:CGRectZero cardSize:CGSizeZero error:&invalidError];
+        assert(!invalid && invalidError);
         NSURL *url=[NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]];
         CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)url,NULL);
         assert(source);
@@ -24,12 +28,28 @@ int main(int argc,const char *argv[]) {
         CGContextRef context=CGBitmapContextCreate(pixels.mutableBytes,(size_t)width,(size_t)h,8,(size_t)width*4,rgb,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
         CGColorSpaceRelease(rgb); assert(context);
         CGContextDrawImage(context,CGRectMake(0,0,width,h),image); CGContextRelease(context);
+        // An empty image must always return a useful NSError, even if Vision.results is nil.
+        NSMutableData *blank=[NSMutableData dataWithLength:(NSUInteger)(width*h*4)];
+        CGColorSpaceRef blankRGB=CGColorSpaceCreateDeviceRGB();
+        CGContextRef blankContext=CGBitmapContextCreate(blank.mutableBytes,(size_t)width,(size_t)h,8,(size_t)width*4,blankRGB,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(blankRGB); assert(blankContext);
+        CGImageRef blankImage=CGBitmapContextCreateImage(blankContext); CGContextRelease(blankContext);
+        assert(blankImage);
+        NSError *blankError=nil;
+        TPScan *empty=[LCTriPeaksRecognizer scanImage:blankImage pixels:blank width:width height:h
+            boardArea:CGRectMake(.04,.12,.92,.56) targetArea:CGRectMake(.71,.87,.20,.12)
+            cardSize:CGSizeMake(64.0/width,86.0/h) error:&blankError];
+        CGImageRelease(blankImage);
+        assert(!empty && blankError.localizedDescription.length);
         NSError *error=nil;
         TPScan *scan=[LCTriPeaksRecognizer scanImage:image pixels:pixels width:width height:h
             boardArea:CGRectMake(.04,.12,.92,.56) targetArea:CGRectMake(.71,.87,.20,.12)
             cardSize:CGSizeMake(64.0/width,86.0/h) error:&error];
         CGImageRelease(image);
-        if(!scan) { fprintf(stderr,"Vision fixture failed: %s\n",error.localizedDescription.UTF8String); return 1; }
+        if(!scan) {
+            fprintf(stderr,"Vision fixture failed: %s\n",(error.description ?: @"Recognizer returned nil without NSError").UTF8String);
+            return 1;
+        }
         if(scan.targetRank!=13 || scan.cards.count!=1 || scan.cards[0].rank!=1) {
             fprintf(stderr,"Expected target K and one open A; got target=%d cards=%lu\n",scan.targetRank,(unsigned long)scan.cards.count);
             return 1;
