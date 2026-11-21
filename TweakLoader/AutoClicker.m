@@ -978,6 +978,35 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
     }
 }
 
+- (void)tapInWindow:(UIWindow *)window point:(CGPoint)point shouldCancel:(BOOL (^)(void))shouldCancel
+         completion:(void (^)(NSError *error))completion {
+    NSAssert(NSThread.isMainThread, @"Synthetic input must run on the main thread");
+    if(!window || shouldCancel() || !CGRectContainsPoint(window.bounds,point)) {
+        completion([NSError errorWithDomain:@"TriPeaks" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Đã dừng hoặc điểm bấm nằm ngoài game."}]); return;
+    }
+    UIView *view=[window hitTest:point withEvent:nil] ?: window;
+    UITouch *touch=[UITouch new]; CGRect bounds=window.bounds;
+    @try {
+        LCSetTouchLocation(touch,point,window,view);
+        LCSetTouchPhase(touch,UITouchPhaseBegan);
+        [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)];
+    } @catch(NSException *exception) {
+        @try { LCSetTouchPhase(touch,UITouchPhaseCancelled); [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)]; } @catch(NSException *ignored) {}
+        completion([NSError errorWithDomain:@"TriPeaks" code:2 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"Không gửi được thao tác bấm."}]); return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        BOOL cancelled=shouldCancel() || window.hidden || !CGRectEqualToRect(window.bounds,bounds);
+        @try {
+            LCSetTouchPhase(touch,cancelled ? UITouchPhaseCancelled : UITouchPhaseEnded);
+            [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)];
+            completion(cancelled ? [NSError errorWithDomain:@"TriPeaks" code:3 userInfo:@{NSLocalizedDescriptionKey:@"Đã hủy thao tác bấm."}] : nil);
+        } @catch(NSException *exception) {
+            @try { LCSetTouchPhase(touch,UITouchPhaseCancelled); [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)]; } @catch(NSException *ignored) {}
+            completion([NSError errorWithDomain:@"TriPeaks" code:4 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"Không kết thúc được thao tác bấm."}]);
+        }
+    });
+}
+
 - (void)dragInWindow:(UIWindow *)window from:(CGPoint)start to:(CGPoint)end
            duration:(NSTimeInterval)duration shouldCancel:(BOOL (^)(void))shouldCancel
          completion:(void (^)(NSError *error))completion {

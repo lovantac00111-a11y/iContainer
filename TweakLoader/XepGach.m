@@ -1,11 +1,23 @@
 #import "XepGach.h"
 #import "XepGachEngine.h"
 #import "AutoClicker.h"
+#import "TriPeaksEngine.h"
+#import "TriPeaksRecognizer.h"
 #import <ReplayKit/ReplayKit.h>
 #import <CoreImage/CoreImage.h>
 #import <math.h>
 #import <string.h>
 #import <stdlib.h>
+
+static BOOL LCTPValidRect(CGRect rect) {
+    return isfinite(rect.origin.x+rect.origin.y+rect.size.width+rect.size.height) &&
+        rect.origin.x>=0 && rect.origin.y>=0 && rect.size.width>.02 && rect.size.height>.02 &&
+        CGRectGetMaxX(rect)<=1 && CGRectGetMaxY(rect)<=1;
+}
+static NSString *LCTPRankName(int rank) {
+    NSArray *names=@[@"?",@"A",@"2",@"3",@"4",@"5",@"6",@"7",@"8",@"9",@"10",@"J",@"Q",@"K"];
+    return rank>=1 && rank<=13 ? names[rank] : names[0];
+}
 
 @interface XGOverlayWindow : UIWindow
 @end
@@ -62,6 +74,12 @@
 @property(nonatomic) double calibrationAspect;
 @property(nonatomic) CGSize runBounds;
 @property(nonatomic,strong) NSURL *configurationURL;
+@property(nonatomic) BOOL cardMode,automaticDraw;
+@property(nonatomic) CGRect cardBoardArea,targetCardArea;
+@property(nonatomic) CGSize cardSize;
+@property(nonatomic) CGPoint stockPoint;
+@property(nonatomic,strong) TPScan *cardScan;
+@property(nonatomic,strong) UIButton *drawToggleButton;
 @end
 
 @implementation LCXepGach
@@ -85,8 +103,20 @@
     }
     return self;
 }
-- (void)toggle {
-    if(self.overlay && !self.overlay.hidden) { [self close]; return; }
+- (void)toggle { [self toggleCardMode:NO]; }
+- (void)toggleTriPeaks { [self toggleCardMode:YES]; }
+- (void)toggleCardMode:(BOOL)cardMode {
+    if(self.overlay && !self.overlay.hidden && self.cardMode==cardMode) { [self close]; return; }
+    BOOL changed=self.cardMode!=cardMode;
+    if(changed) {
+        [self close];
+        [self.panel removeFromSuperview]; [self.bubble removeFromSuperview];
+        self.panel=nil; self.bubble=nil;
+    }
+    self.cardMode=cardMode;
+    self.calibrated=NO;
+    self.configurationURL=[self.configurationURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:cardMode ? @"TriPeaks.plist" : @"XepGach.plist"];
+    [self loadConfiguration];
     UIWindow *game=[LCAutoClicker.shared automationTargetWindow];
     if(!game.windowScene) return;
     self.gameWindow=game;
@@ -103,9 +133,12 @@
         vc.onLayout=^{ [weakSelf layout]; };
         self.overlay.rootViewController=vc;
         [self buildPanel];
+    } else if(!self.panel) {
+        [self buildPanel];
     }
     self.overlay.hidden=NO;
     self.panel.hidden=NO; self.bubble.hidden=YES;
+    if(self.cardMode) [self.drawToggleButton setTitle:self.automaticDraw ? @"Tự rút: Bật" : @"Tự rút: Tắt" forState:UIControlStateNormal];
     [self layout];
 }
 - (UIButton *)button:(NSString *)title action:(SEL)action {
@@ -128,9 +161,9 @@
         [stack.bottomAnchor constraintEqualToAnchor:self.panel.bottomAnchor constant:-8]
     ]];
     NSArray *rows=@[
-        @[[self button:@"Xếp Gạch · Thu gọn" action:@selector(minimize)], [self button:@"Đóng" action:@selector(close)]],
+        @[[self button:self.cardMode ? @"Giải bài · Thu gọn" : @"Xếp Gạch · Thu gọn" action:@selector(minimize)], [self button:@"Đóng" action:@selector(close)]],
         @[[self button:@"Lấy ảnh game" action:@selector(startCapture)], [self button:@"Căn vùng" action:@selector(calibrate)]],
-        @[[self button:@"Quét / Xem" action:@selector(scanPreview)], [self button:@"Độ lệch kéo" action:@selector(editOffset)]],
+        @[[self button:@"Quét / Xem" action:@selector(scanPreview)], [self button:self.cardMode ? @"Tự rút bài úp" : @"Độ lệch kéo" action:@selector(editOffset)]],
         @[[self button:@"Chạy" action:@selector(toggleRun)], [self button:@"Dừng" action:@selector(stop)]]
     ];
     for(NSArray *buttons in rows) {
@@ -139,11 +172,13 @@
         [row.heightAnchor constraintEqualToConstant:30].active=YES;
     }
     self.startButton=rows[3][0];
+    self.drawToggleButton=rows[2][1];
+    if(self.cardMode) [self.drawToggleButton setTitle:self.automaticDraw ? @"Tự rút: Bật" : @"Tự rút: Tắt" forState:UIControlStateNormal];
     self.status=[UILabel new]; self.status.numberOfLines=3;
     self.status.font=[UIFont systemFontOfSize:11];
-    self.status.text=@"Lấy ảnh game → Căn vùng → Quét / Xem, rồi Chạy.";
+    self.status.text=self.cardMode ? @"TriPeaks K ↔ A. Lấy ảnh → Căn vùng → Quét / Xem, rồi Chạy." : @"Lấy ảnh game → Căn vùng → Quét / Xem, rồi Chạy.";
     [stack addArrangedSubview:self.status];
-    self.bubble=[self button:@"▦ Xếp Gạch" action:@selector(expand)];
+    self.bubble=[self button:self.cardMode ? @"♠ Giải bài" : @"▦ Xếp Gạch" action:@selector(expand)];
     self.bubble.backgroundColor=UIColor.secondarySystemBackgroundColor;
     self.bubble.layer.cornerRadius=15; self.bubble.hidden=YES; [root addSubview:self.bubble];
     UIPanGestureRecognizer *pan=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(movePanel:)];
@@ -244,7 +279,7 @@
                 if(!error) [recorder stopCaptureWithHandler:^(NSError *stopError) {}];
                 return;
             }
-            self.capturing=error==nil; self.status.text=error ? error.localizedDescription : @"Đã lấy ảnh. Căn vùng bàn và ba khay gạch.";
+            self.capturing=error==nil; self.status.text=error ? error.localizedDescription : (self.cardMode ? @"Đã lấy ảnh. Căn vùng bàn bài, mục tiêu và bài rút." : @"Đã lấy ảnh. Căn vùng bàn và ba khay gạch.");
         });
     }];
 }
@@ -310,6 +345,14 @@
     return YES;
 }
 - (void)updateCalibrationInstructions {
+    if(self.cardMode) {
+        NSArray *steps=@[@"Góc trên trái vùng bàn bài (không gồm bài rút/mục tiêu)",@"Góc dưới phải vùng bàn bài",
+            @"Góc trên trái lá mục tiêu dưới bên phải",@"Góc dưới phải lá mục tiêu",
+            @"Tâm lá bài ÚP trên cùng của chồng rút (không chọn nút +2)",
+            @"Góc trên trái một lá đang mở trên bàn",@"Góc dưới phải của cùng lá đó"];
+        self.previewInstructions.text=[NSString stringWithFormat:@"%lu/7 · %@",(unsigned long)self.calibrationPoints.count+1,steps[self.calibrationPoints.count]];
+        return;
+    }
     NSArray *steps=@[@"Chạm góc trên trái bàn 9×9",@"Chạm góc dưới phải bàn 9×9",
         @"Khay 1: góc trên trái vùng khay",@"Khay 1: góc dưới phải vùng khay",
         @"Khay 2: góc trên trái vùng khay",@"Khay 2: góc dưới phải vùng khay",
@@ -326,6 +369,11 @@
     if(!CGRectContainsPoint(rect,point)) return;
     point=CGPointMake((point.x-rect.origin.x)/rect.size.width,(point.y-rect.origin.y)/rect.size.height);
     [self.calibrationPoints addObject:[NSValue valueWithCGPoint:point]];
+    if(self.cardMode) {
+        if(self.calibrationPoints.count<7) [self updateCalibrationInstructions];
+        else [self finishCardCalibration];
+        return;
+    }
     if(self.calibrationPoints.count<10) { [self updateCalibrationInstructions]; return; }
     XGRect areas[4]; BOOL valid=YES;
     for(int i=0;i<4;i++) {
@@ -381,6 +429,7 @@
     }];
 }
 - (void)scanPreview {
+    if(self.cardMode) { [self cardPreview]; return; }
     if(self.running || self.busy) return;
     self.busy=YES; NSUInteger generation=self.generation;
     [self snapshot:^(XGSnapshot *frame) {
@@ -392,6 +441,13 @@
 }
 - (void)editOffset {
     if(self.running || self.busy) return;
+    if(self.cardMode) {
+        self.automaticDraw=!self.automaticDraw;
+        [self.drawToggleButton setTitle:self.automaticDraw ? @"Tự rút: Bật" : @"Tự rút: Tắt" forState:UIControlStateNormal];
+        self.status.text=self.automaticDraw ? @"Tự rút bài úp: BẬT. Chỉ rút khi không có lá nối được và còn thấy lưng bài tím." : @"Tự rút bài úp: TẮT. Công cụ sẽ dừng khi hết nước nối.";
+        if(self.calibrated) [self saveConfiguration];
+        return;
+    }
     if(!self.calibrated) { self.status.text=@"Căn vùng trước khi chỉnh độ lệch kéo."; return; }
     UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"Độ lệch khi kéo" message:@"Số ô ngón tay nằm dưới ô gạch đang giữ. Nếu thả bị lệch, chỉnh giá trị này rồi thử lại." preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *text) { text.keyboardType=UIKeyboardTypeNumbersAndPunctuation; text.text=[NSString stringWithFormat:@"%.2f",self.dragOffset]; }];
@@ -409,7 +465,8 @@
     self.running=YES; self.runBounds=self.gameWindow.bounds.size; self.generation++;
     [LCAutoClicker.shared setExternalAutomationActive:YES];
     [self.startButton setTitle:@"Tạm dừng" forState:UIControlStateNormal];
-    [self nextTurn:self.generation];
+    if(self.cardMode) [self nextCardTurn:self.generation];
+    else [self nextTurn:self.generation];
 }
 - (BOOL)canRun:(NSUInteger)generation {
     if(!self.running || generation!=self.generation) return NO;
@@ -498,6 +555,7 @@
     }];
 }
 - (BOOL)saveConfiguration {
+    if(self.cardMode) return [self saveCardConfiguration];
     NSMutableArray *areas=[NSMutableArray new];
     for(int i=0;i<4;i++) {
         XGRect a=i==0 ? _boardArea : _slotAreas[i-1];
@@ -512,6 +570,7 @@
     return error==nil;
 }
 - (void)loadConfiguration {
+    if(self.cardMode) { [self loadCardConfiguration]; return; }
     self.dragOffset=1;
     NSDictionary *data=[NSDictionary dictionaryWithContentsOfURL:self.configurationURL];
     if(![data isKindOfClass:NSDictionary.class] || ![data[@"version"] isKindOfClass:NSNumber.class] || [data[@"version"] integerValue]!=2) return;
@@ -530,5 +589,173 @@
     if(!isfinite(w+h+offset+aspect) || w<=0 || h<=0 || w>.2 || h>.2 || fabs(offset)>4 || fabs(aspect-XG_GAME_ASPECT)>.003) return;
     _boardArea=parsed[0]; for(int i=0;i<3;i++) _slotAreas[i]=parsed[i+1];
     self.cellWidth=w; self.cellHeight=h; self.dragOffset=offset; self.calibrationAspect=aspect; self.calibrated=YES;
+}
+
+#pragma mark - TriPeaks
+
+- (void)finishCardCalibration {
+    CGPoint a=self.calibrationPoints[0].CGPointValue,b=self.calibrationPoints[1].CGPointValue;
+    CGRect board=CGRectMake(a.x,a.y,b.x-a.x,b.y-a.y);
+    a=self.calibrationPoints[2].CGPointValue; b=self.calibrationPoints[3].CGPointValue;
+    CGRect target=CGRectMake(a.x,a.y,b.x-a.x,b.y-a.y);
+    CGPoint stock=self.calibrationPoints[4].CGPointValue;
+    a=self.calibrationPoints[5].CGPointValue; b=self.calibrationPoints[6].CGPointValue;
+    CGRect sample=CGRectMake(a.x,a.y,b.x-a.x,b.y-a.y);
+    BOOL valid=LCTPValidRect(board) && LCTPValidRect(target) && LCTPValidRect(sample) &&
+        CGRectContainsRect(board,sample) && CGRectIsEmpty(CGRectIntersection(board,target)) &&
+        sample.size.width<.3 && sample.size.height<.25 &&
+        stock.y>CGRectGetMaxY(board)+.02 && stock.y<1 && stock.x>0 &&
+        stock.x<target.origin.x && fabs(stock.y-CGRectGetMidY(target))<target.size.height*.8;
+    if(!valid) { [self dismissPreview]; self.status.text=@"Vùng chưa hợp lệ. Bài rút phải ở dưới bàn, bên trái lá mục tiêu; chọn đủ một lá mở trên bàn."; return; }
+    self.cardBoardArea=board; self.targetCardArea=target; self.stockPoint=stock;
+    self.cardSize=sample.size; self.calibrated=YES;
+    BOOL saved=[self saveCardConfiguration];
+    [self dismissPreview];
+    if(saved) self.status.text=@"Đã lưu vùng bài. Quét / Xem để kiểm tra lá mục tiêu và các lá được đọc trước khi Chạy.";
+}
+- (BOOL)saveCardConfiguration {
+    NSDictionary *data=@{@"version":@1,@"board":NSStringFromCGRect(self.cardBoardArea),
+        @"target":NSStringFromCGRect(self.targetCardArea),@"cardSize":NSStringFromCGSize(self.cardSize),
+        @"stock":NSStringFromCGPoint(self.stockPoint),@"autoDraw":@(self.automaticDraw)};
+    NSError *error=nil;
+    [NSFileManager.defaultManager createDirectoryAtURL:self.configurationURL.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:&error];
+    if(!error && ![data writeToURL:self.configurationURL atomically:YES])
+        error=[NSError errorWithDomain:@"TriPeaks" code:5 userInfo:@{NSLocalizedDescriptionKey:@"Không lưu được vùng bài."}];
+    if(error) self.status.text=error.localizedDescription;
+    return error==nil;
+}
+- (void)loadCardConfiguration {
+    self.automaticDraw=NO; self.cardScan=nil;
+    NSDictionary *data=[NSDictionary dictionaryWithContentsOfURL:self.configurationURL];
+    if(![data isKindOfClass:NSDictionary.class] || ![data[@"version"] isKindOfClass:NSNumber.class] || [data[@"version"] intValue]!=1) return;
+    for(NSString *key in @[@"board",@"target",@"cardSize",@"stock"]) if(![data[key] isKindOfClass:NSString.class]) return;
+    CGRect board=CGRectFromString(data[@"board"]),target=CGRectFromString(data[@"target"]);
+    CGSize size=CGSizeFromString(data[@"cardSize"]); CGPoint stock=CGPointFromString(data[@"stock"]);
+    if(!LCTPValidRect(board) || !LCTPValidRect(target) || !CGRectIsEmpty(CGRectIntersection(board,target)) ||
+       !isfinite(size.width+size.height+stock.x+stock.y) || size.width<=.02 || size.width>=.3 || size.height<=.02 || size.height>=.25 ||
+       stock.x<=0 || stock.x>=target.origin.x || stock.y<=CGRectGetMaxY(board)+.02 || stock.y>=1 ||
+       fabs(stock.y-CGRectGetMidY(target))>=target.size.height*.8) return;
+    self.cardBoardArea=board; self.targetCardArea=target; self.cardSize=size; self.stockPoint=stock;
+    if([data[@"autoDraw"] isKindOfClass:NSNumber.class]) self.automaticDraw=[data[@"autoDraw"] boolValue];
+    self.calibrated=YES;
+}
+- (void)readCardsInFrame:(XGSnapshot *)frame completion:(void (^)(TPScan *scan,NSError *error))completion {
+    if(!self.calibrated || ![self frameMatchesWindow:frame]) {
+        completion(nil,[NSError errorWithDomain:@"TriPeaks" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Cần lấy ảnh và căn vùng bài trước."}]); return;
+    }
+    CGRect board=self.cardBoardArea,target=self.targetCardArea; CGSize size=self.cardSize;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+        NSError *error=nil;
+        TPScan *scan=[LCTriPeaksRecognizer scanImage:frame.image.CGImage pixels:frame.pixels width:frame.width height:frame.height
+            boardArea:board targetArea:target cardSize:size error:&error];
+        dispatch_async(dispatch_get_main_queue(),^{ completion(scan,error); });
+    });
+}
+- (void)cardPreview {
+    if(self.running || self.busy) return;
+    self.busy=YES; NSUInteger generation=self.generation;
+    [self snapshot:^(XGSnapshot *frame) {
+        if(generation!=self.generation) return;
+        [self readCardsInFrame:frame completion:^(TPScan *scan,NSError *error) {
+            if(generation!=self.generation) return;
+            self.busy=NO;
+            if(!scan) { self.status.text=error.localizedDescription; return; }
+            self.cardScan=scan;
+            UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc] initWithSize:frame.image.size];
+            UIImage *preview=[renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+                [frame.image drawAtPoint:CGPointZero]; CGContextRef cg=context.CGContext;
+                CGContextSetLineWidth(cg,MAX(1,frame.image.size.width/300));
+                CGFloat w=frame.image.size.width,h=frame.image.size.height;
+                CGContextSetStrokeColorWithColor(cg,UIColor.systemYellowColor.CGColor);
+                CGRect target=self.targetCardArea;
+                CGContextStrokeRect(cg,CGRectMake(target.origin.x*w,target.origin.y*h,target.size.width*w,target.size.height*h));
+                for(TPOpenCard *card in scan.cards) {
+                    CGRect rect=CGRectMake(card.rect.origin.x*w,card.rect.origin.y*h,card.rect.size.width*w,card.rect.size.height*h);
+                    BOOL legal=TPCanJoin(scan.targetRank,card.rank);
+                    CGContextSetStrokeColorWithColor(cg,(legal ? UIColor.systemGreenColor : UIColor.systemOrangeColor).CGColor);
+                    CGContextStrokeRect(cg,rect);
+                    [LCTPRankName(card.rank) drawAtPoint:CGPointMake(CGRectGetMidX(rect),CGRectGetMidY(rect)) withAttributes:@{
+                        NSFontAttributeName:[UIFont boldSystemFontOfSize:MAX(16,w/28)],NSForegroundColorAttributeName:UIColor.blackColor,NSBackgroundColorAttributeName:UIColor.whiteColor}];
+                }
+            }];
+            [self showPreview:preview instructions:[NSString stringWithFormat:@"Mục tiêu %@ · Đọc được %lu lá mở. Xanh = nối được, cam = chưa nối được. Nếu đọc sai hoặc thiếu lá, đóng và căn lại vùng.",LCTPRankName(scan.targetRank),(unsigned long)scan.cards.count]];
+        }];
+    }];
+}
+- (void)currentCardScan:(NSUInteger)generation completion:(void (^)(TPScan *scan,XGSnapshot *frame,NSError *error))completion {
+    [self snapshot:^(XGSnapshot *frame) {
+        if(![self canRun:generation]) return;
+        [self readCardsInFrame:frame completion:^(TPScan *scan,NSError *error) {
+            if([self canRun:generation]) completion(scan,frame,error);
+        }];
+    }];
+}
+- (void)nextCardTurn:(NSUInteger)generation {
+    if(![self canRun:generation]) return;
+    self.status.text=@"Đang đọc bài và tìm chuỗi nối K ↔ A…";
+    [self currentCardScan:generation completion:^(TPScan *first,XGSnapshot *unused,NSError *firstError) {
+        if(!first) { [self stopWithMessage:firstError.localizedDescription]; return; }
+        [self currentCardScan:generation completion:^(TPScan *second,XGSnapshot *frame,NSError *error) {
+            if(!second) { [self stopWithMessage:error.localizedDescription]; return; }
+            if(![LCTriPeaksRecognizer scan:first matches:second]) { [self stopWithMessage:@"Bài đang lật hoặc nhận diện chưa ổn định. Chờ rồi Chạy lại."]; return; }
+            if(!second.cards.count) { [self stopWithMessage:@"Không còn lá mở đọc được. Kiểm tra ván đã xong hoặc Quét / Xem lại."]; return; }
+            TPCard cards[TP_MAX_CARDS]={0};
+            for(NSUInteger i=0;i<second.cards.count;i++) cards[i]=(TPCard){second.cards[i].rank,true,0};
+            NSData *input=[NSData dataWithBytes:cards length:sizeof(cards)];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                TPChoice choice=TPChooseMove(second.targetRank,input.bytes,(int)second.cards.count,100000);
+                dispatch_async(dispatch_get_main_queue(),^{
+                    if([self canRun:generation]) [self performCardChoice:choice scan:second generation:generation];
+                });
+            });
+        }];
+    }];
+}
+- (void)performCardChoice:(TPChoice)choice scan:(TPScan *)expected generation:(NSUInteger)generation {
+    [self currentCardScan:generation completion:^(TPScan *fresh,XGSnapshot *frame,NSError *error) {
+        if(!fresh || ![LCTriPeaksRecognizer scan:fresh matches:expected]) {
+            [self stopWithMessage:error.localizedDescription ?: @"Bài đã đổi trong lúc tính. Đã dừng trước khi bấm."]; return;
+        }
+        BOOL draw=choice.firstIndex<0;
+        if(draw && !self.automaticDraw) { [self stopWithMessage:@"Không có lá nối được. Rút bài thủ công hoặc bật Tự rút bài úp."]; return; }
+        if(draw && ![LCTriPeaksRecognizer stockBackVisibleInPixels:frame.pixels width:frame.width height:frame.height point:self.stockPoint]) {
+            [self stopWithMessage:@"Không thấy bài úp ở chồng rút. Đã dừng; không bấm mua thêm hoặc vạn năng."]; return;
+        }
+        CGPoint normalized=self.stockPoint; int wanted=0;
+        if(!draw) {
+            if((NSUInteger)choice.firstIndex>=expected.cards.count) { [self stop]; return; }
+            TPOpenCard *card=expected.cards[choice.firstIndex];
+            if(!TPCanJoin(fresh.targetRank,card.rank)) { [self stop]; return; }
+            wanted=card.rank; normalized=CGPointMake(CGRectGetMidX(card.rect),CGRectGetMidY(card.rect));
+        }
+        CGSize size=self.gameWindow.bounds.size; XGRect viewport=XGGameViewport(size.width,size.height);
+        CGPoint point=CGPointMake(self.gameWindow.bounds.origin.x+(viewport.x+normalized.x*viewport.width)*size.width,
+            self.gameWindow.bounds.origin.y+(viewport.y+normalized.y*viewport.height)*size.height);
+        [self minimize];
+        self.status.text=draw ? @"Đang rút một lá bài úp…" : [NSString stringWithFormat:@"%@ → %@ · chuỗi nhìn thấy %d lá",LCTPRankName(fresh.targetRank),LCTPRankName(wanted),choice.chainLength];
+        [LCAutoClicker.shared tapInWindow:self.gameWindow point:point shouldCancel:^BOOL { return ![self canRun:generation]; }
+            completion:^(NSError *touchError) {
+                if(![self canRun:generation]) return;
+                if(touchError) { [self stopWithMessage:touchError.localizedDescription]; return; }
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                    [self verifyCardTarget:wanted previous:fresh.targetRank generation:generation attempts:3];
+                });
+            }];
+    }];
+}
+- (void)verifyCardTarget:(int)wanted previous:(int)previous generation:(NSUInteger)generation attempts:(int)attempts {
+    if(![self canRun:generation]) return;
+    [self currentCardScan:generation completion:^(TPScan *scan,XGSnapshot *frame,NSError *error) {
+        BOOL correct=scan && (wanted ? scan.targetRank==wanted : scan.targetRank!=previous);
+        if(correct) {
+            self.cardScan=scan; [self nextCardTurn:generation];
+        } else if(attempts>0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                [self verifyCardTarget:wanted previous:previous generation:generation attempts:attempts-1];
+            });
+        } else {
+            [self stopWithMessage:@"Lá mục tiêu chưa đổi đúng hoặc ván đã kết thúc. Đã dừng; kiểm tra game và Quét / Xem trước khi chạy lại."];
+        }
+    }];
 }
 @end

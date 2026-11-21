@@ -10,3 +10,7 @@ static inline NSString *LCAutoClickerToggleNotificationName(int pid) {
 static inline NSString *LCXepGachToggleNotificationName(int pid) {
     return [NSString stringWithFormat:@"com.livecontainer.xepgach.toggle.%d", pid];
 }
+
+static inline NSString *LCTriPeaksToggleNotificationName(int pid) {
+    return [NSString stringWithFormat:@"com.livecontainer.tripeaks.toggle.%d", pid];
+}

@@ -1,0 +1,54 @@
+#include "../TweakLoader/TriPeaksEngine.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+static int oracle(int target,const TPCard *cards,int count,unsigned used) {
+    int best=0;
+    for(int i=0;i<count;i++) if(!(used & (1u<<i)) && cards[i].exposed) {
+        int rank=cards[i].rank;
+        // Independent modular-rank rule, including A/K wrap.
+        if(rank<1 || rank>13 || ((rank-target+13)%13!=1 && (target-rank+13)%13!=1)) continue;
+        int length=1+oracle(rank,cards,count,used | (1u<<i));
+        if(length>best) best=length;
+    }
+    return best;
+}
+int main(void) {
+    assert(TPCanJoin(13,1) && TPCanJoin(1,13));
+    assert(TPCanJoin(1,2) && TPCanJoin(12,13));
+    assert(!TPCanJoin(1,1) && !TPCanJoin(0,1) && !TPCanJoin(13,14));
+    assert(!TPCanJoin(4,6));
+    TPCard example[]={{1,true,0}};
+    TPChoice move=TPChooseMove(13,example,1,1000);
+    assert(move.firstIndex==0 && move.chainLength==1);
+    TPCard branch[]={{1,true,0},{12,true,0},{11,true,0},{10,true,0}};
+    move=TPChooseMove(13,branch,4,1000);
+    assert(move.firstIndex==1 && move.chainLength==3);
+    TPCard hidden[]={{12,false,0},{1,true,0},{2,false,0},{0,true,0}};
+    move=TPChooseMove(13,hidden,4,1000);
+    assert(move.firstIndex==1 && move.chainLength==1);
+    TPCard equivalent[]={{1,true,0},{1,true,2}};
+    assert(TPChooseMove(13,equivalent,2,1000).firstIndex==1);
+    assert(TPChooseMove(6,example,1,1000).firstIndex==-1);
+    assert(TPChooseMove(13,example,1,1).limited);
+    assert(TPChooseMove(0,example,1,1000).firstIndex==-1);
+    assert(TPChooseMove(1,NULL,1,1000).firstIndex==-1);
+    assert(TPChooseMove(1,example,53,1000).firstIndex==-1);
+    // Exhaustive independent oracle on randomized small visible/hidden boards.
+    srand(1901);
+    for(int trial=0;trial<500;trial++) {
+        TPCard cards[9]; int target=1+rand()%13, count=1+rand()%9;
+        for(int i=0;i<count;i++) cards[i]=(TPCard){1+rand()%13,rand()%5!=0,rand()%3};
+        move=TPChooseMove(target,cards,count,100000);
+        int best=oracle(target,cards,count,0);
+        assert(move.chainLength==best);
+        if(best) {
+            assert(move.firstIndex>=0 && move.firstIndex<count && cards[move.firstIndex].exposed);
+            assert(TPCanJoin(target,cards[move.firstIndex].rank));
+            assert(1+oracle(cards[move.firstIndex].rank,cards,count,1u<<move.firstIndex)==best);
+        } else assert(move.firstIndex==-1);
+    }
+    puts("PASS: K/A wrap, branching, hidden/unknown ranks, limits, 500 independent oracle comparisons");
+    return 0;
+}

@@ -30,6 +30,7 @@ typedef NS_ENUM(NSInteger, MultitaskSpecified){
 @property bool isHidden;
 @property bool enableAutoClicker;
 @property bool enableXepGach;
+@property bool enableTriPeaks;
 @property bool doSymlinkInbox;
 @property bool hideLiveContainer;
 @property bool dontLoadTweakLoader;

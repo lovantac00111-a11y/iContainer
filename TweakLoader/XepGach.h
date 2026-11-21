@@ -3,4 +3,5 @@
 @interface LCXepGach : NSObject
 + (instancetype)shared;
 - (void)toggle;
+- (void)toggleTriPeaks;
 @end

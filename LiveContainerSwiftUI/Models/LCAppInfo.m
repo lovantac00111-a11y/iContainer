@@ -566,6 +566,12 @@
     [self save];
 }
 
+- (bool)enableTriPeaks { return [_info[@"enableTriPeaks"] boolValue]; }
+- (void)setEnableTriPeaks:(bool)enableTriPeaks {
+    _info[@"enableTriPeaks"]=@(enableTriPeaks);
+    [self save];
+}
+
 - (bool)doSymlinkInbox {
     if(_info[@"doSymlinkInbox"] != nil) {
         return [_info[@"doSymlinkInbox"] boolValue];

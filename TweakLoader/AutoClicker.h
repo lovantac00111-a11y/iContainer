@@ -16,6 +16,8 @@
 - (void)toggleAutoClicker;
 - (UIWindow *)automationTargetWindow;
 - (void)setExternalAutomationActive:(BOOL)active;
+- (void)tapInWindow:(UIWindow *)window point:(CGPoint)point shouldCancel:(BOOL (^)(void))shouldCancel
+         completion:(void (^)(NSError *error))completion;
 - (void)dragInWindow:(UIWindow *)window from:(CGPoint)start to:(CGPoint)end
            duration:(NSTimeInterval)duration shouldCancel:(BOOL (^)(void))shouldCancel
          completion:(void (^)(NSError *error))completion;

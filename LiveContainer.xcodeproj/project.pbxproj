@@ -216,6 +216,8 @@
 				AutoClicker.m,
 				XepGach.m,
 				XepGachEngine.c,
+				TriPeaksEngine.c,
+				TriPeaksRecognizer.m,
 				BackgroundTasks.m,
 				DocumentPicker.m,
 				Notification.m,

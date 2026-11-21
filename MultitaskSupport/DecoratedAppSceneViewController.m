@@ -92,7 +92,9 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 
     UIButton *xepGachButton = [self windowButtonWithSymbol:@"square.grid.3x3" color:UIColor.systemPurpleColor action:@selector(toggleXepGach)];
     xepGachButton.accessibilityLabel = @"Xếp Gạch";
-    self.windowButtons = @[closeButton, self.maximizeButton, minimizeButton, autoClickerButton, xepGachButton];
+    UIButton *triPeaksButton = [self windowButtonWithSymbol:@"suit.spade" color:UIColor.systemOrangeColor action:@selector(toggleTriPeaks)];
+    triPeaksButton.accessibilityLabel = @"Giải bài TriPeaks";
+    self.windowButtons = @[closeButton, self.maximizeButton, minimizeButton, autoClickerButton, xepGachButton, triPeaksButton];
 
     [self updateWindowControls];
 
@@ -109,6 +111,12 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 - (void)toggleXepGach {
     if (self.appSceneVC.pid > 0 && self.appSceneVC.isAppRunning) {
         notify_post(LCXepGachToggleNotificationName(self.appSceneVC.pid).UTF8String);
+    }
+}
+
+- (void)toggleTriPeaks {
+    if (self.appSceneVC.pid > 0 && self.appSceneVC.isAppRunning) {
+        notify_post(LCTriPeaksToggleNotificationName(self.appSceneVC.pid).UTF8String);
     }
 }
 
@@ -140,7 +148,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
         UIImageConfiguration *configuration = [UIImageSymbolConfiguration configurationWithPointSize:LCWindowButtonPointSize * scale weight:UIImageSymbolWeightMedium];
         NSArray<NSString *> *symbols = @[@"xmark.circle",
             self.isMaximized ? @"arrow.down.right.and.arrow.up.left.circle" : @"arrow.up.left.and.arrow.down.right.circle",
-            @"minus.circle", @"hand.tap", @"square.grid.3x3"];
+            @"minus.circle", @"hand.tap", @"square.grid.3x3", @"suit.spade"];
         for (NSUInteger index = 0; index < self.windowButtons.count; index++) {
             UIButton *button = self.windowButtons[index];
             button.layer.cornerRadius = LCWindowBarHeight * scale / 2.0;

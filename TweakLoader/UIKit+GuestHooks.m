@@ -58,7 +58,21 @@ static void UIKitGuestHooksInit() {
                              &xepGachNotificationToken, dispatch_get_main_queue(), ^(int token) {
         [LCXepGach.shared toggle];
     });
-    if ([NSUserDefaults.guestAppInfo[@"enableXepGach"] boolValue]) {
+    static int triPeaksNotificationToken;
+    notify_register_dispatch(LCTriPeaksToggleNotificationName(getpid()).UTF8String,
+                             &triPeaksNotificationToken, dispatch_get_main_queue(), ^(int token) {
+        [LCXepGach.shared toggleTriPeaks];
+    });
+    if ([NSUserDefaults.guestAppInfo[@"enableTriPeaks"] boolValue]) {
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
+                                                          object:nil queue:NSOperationQueue.mainQueue
+                                                      usingBlock:^(NSNotification *note) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{
+                [LCXepGach.shared toggleTriPeaks];
+            });
+        }];
+    }
+    if ([NSUserDefaults.guestAppInfo[@"enableXepGach"] boolValue] && ![NSUserDefaults.guestAppInfo[@"enableTriPeaks"] boolValue]) {
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
                                                           object:nil queue:NSOperationQueue.mainQueue
                                                       usingBlock:^(NSNotification *note) {

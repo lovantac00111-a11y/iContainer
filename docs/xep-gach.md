@@ -38,3 +38,16 @@ Biên dịch `TweakLoader/XepGachEngine.c` cùng `tests/XepGachEngineTests.c`, r
 cc -std=c11 -O2 TweakLoader/XepGachEngine.c tests/XepGachEngineTests.c -lm -o /tmp/xepgach-tests
 /tmp/xepgach-tests
 ```
+
+## Công cụ Giải bài TriPeaks
+
+Giải bài dùng chung bảng nổi, phiên lấy ảnh và cơ chế dừng của Xếp Gạch, với cấu hình riêng `TriPeaks.plist` trong dữ liệu container. Chỉ một trong hai công cụ được mở và chỉ một công cụ được bật khởi động cùng game.
+
+- Trong đa nhiệm, bấm biểu tượng **♠** trên thanh cửa sổ game; ở toàn màn hình, bật **Mở công cụ Giải bài TriPeaks khi chạy game** trong cài đặt game rồi mở lại.
+- Bấm **Lấy ảnh game**, sau đó **Căn vùng**. Chọn 7 điểm: hai góc vùng bàn bài, hai góc lá mục tiêu ở dưới bên phải, tâm lá úp trên cùng của chồng rút, hai góc của một lá mở hoàn chỉnh trên bàn. Vùng bàn không bao gồm mục tiêu, bài rút hoặc nút mua thêm. Độ lớn lá mẫu được dùng để phân biệt chữ góc với chữ lớn giữa lá.
+- Bấm **Quét / Xem**. Kiểm tra giá trị mục tiêu, các lá được khoanh và tên lá hiển thị. Xanh là nối được với mục tiêu, cam là lá mở chưa nối được. Nhận diện sai/thiếu thì căn lại trước khi Chạy.
+- Bấm **Chạy**. Luật là A–2–…–Q–K–A, cả hai chiều, không xét chất. Bộ giải tìm chuỗi dài nhất trong các lá đã đọc, chỉ bấm một lá rồi quét lại; không đoán giá trị các lá đang úp. Không có bảo đảm thắng khi thông tin bài chưa đầy đủ hoặc giới hạn tìm kiếm đã đạt.
+- **Tự rút** mặc định tắt. Khi bật, công cụ chỉ rút lúc không còn nước nối trong các lá nhận diện được và thấy lưng bài tím tại điểm đã căn, nằm dưới bàn bên trái mục tiêu. Không tự bấm nút +2, đổi mục tiêu thành vạn năng, mua lượt hoặc đóng thông báo. Nếu rút ra cùng hạng bài làm không xác minh được thay đổi, công cụ sẽ dừng để kiểm tra.
+- Sau mỗi lần bấm phải đọc được mục tiêu mới đúng dự kiến. Nhận diện không rõ, bài chồng nhau, thay đổi bàn, xuống nền hoặc đổi kích thước đều dừng chuỗi. Nếu xuất hiện thắng/thua, công cụ dừng khi không còn đọc được trạng thái; người dùng tự xử lý màn kết quả.
+
+Nhận diện dùng Apple Vision trên ảnh game dọc 9:20, dựa vào góc hạng bài và nền mặt bài sáng. Chưa hỗ trợ mọi bộ hình bài, lá vạn năng đã kích hoạt hay mọi bố cục. Bộ kiểm tra `TriPeaksEngineTests.c` đối chiếu 500 bàn nhỏ với tìm kiếm độc lập. `TriPeaksVisionTests.m` dùng ảnh màn 1 được cung cấp làm kiểm tra OCR trên macOS; cần chạy Actions/macOS để xác nhận vì Windows không có Apple Vision. Kết quả chạy thực tế trong game vẫn cần thử trên iPhone.
