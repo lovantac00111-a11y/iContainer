@@ -68,6 +68,11 @@ static void UIKitGuestHooksInit() {
                              &triPeaksNotificationToken, dispatch_get_main_queue(), ^(int token) {
         [LCXepGach.shared toggleTriPeaks];
     });
+    static int symbolSortNotificationToken;
+    notify_register_dispatch(LCSymbolSortToggleNotificationName(getpid()).UTF8String,
+                             &symbolSortNotificationToken,dispatch_get_main_queue(),^(int token) {
+        [LCXepGach.shared toggleSymbolSort];
+    });
     if ([NSUserDefaults.guestAppInfo[@"enableTriPeaks"] boolValue]) {
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
                                                           object:nil queue:NSOperationQueue.mainQueue

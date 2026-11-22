@@ -8,6 +8,10 @@ int TPWarpFace(const uint8_t *rgba,int width,int height,const TPFace *face,int f
 // Match both possible portrait directions; return 0 if they disagree.
 int TPMatchOrientedRank(const uint8_t *rgba,int width,int height,const TPFace *face);
 double TPFaceOverlap(const TPFace *a,const TPFace *b);
+// Estimate immediately revealable backs from visible purple regions and their
+// open-card blockers. Ambiguous/mostly hidden backs contribute no score.
+int TPScoreReveals(const uint8_t *rgba,int width,int height,TPRect board,double cardWidth,double cardHeight,
+    const TPFace *openFaces,int count,int *scores);
 // Returns full light card faces; thin borders of purple backs are excluded.
 // Rectangles are normalized top-left image coordinates. -1 means invalid input/allocation/overflow.
 int TPFindFaces(const uint8_t *rgba,int width,int height,TPRect region,double cardWidth,double cardHeight,TPRect *faces,int capacity);

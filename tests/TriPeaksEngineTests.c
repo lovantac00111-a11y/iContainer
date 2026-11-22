@@ -95,6 +95,11 @@ int main(void) {
     assert(move.firstIndex==1 && move.chainLength==1);
     TPCard equivalent[]={{1,true,0},{1,true,2}};
     assert(TPChooseMove(13,equivalent,2,1000).firstIndex==1);
+    TPCard revealAces[]={{1,true,0},{1,true,2},{2,true,0},{3,true,0}};
+    move=TPChooseMove(13,revealAces,4,1000);
+    assert(move.firstIndex==1 && move.chainLength==3); // same A: prefer the one that frees two cards
+    revealAces[0].revealScore=3;
+    assert(TPChooseMove(13,revealAces,4,1000).firstIndex==0); // independent of scan/index order
     assert(TPChooseMove(6,example,1,1000).firstIndex==-1);
     assert(TPChooseMove(13,example,1,1).limited);
     assert(TPChooseMove(0,example,1,1000).firstIndex==-1);

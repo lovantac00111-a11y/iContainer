@@ -77,6 +77,14 @@ jobs:
         run: |
           xcrun clang -std=c11 -O2 -Wall -Wextra -Werror TweakLoader/TriPeaksEngine.c tests/TriPeaksEngineTests.c -o "$RUNNER_TEMP/tripeaks-tests"
           "$RUNNER_TEMP/tripeaks-tests"
+      - name: Test symbol sort solver and screenshot recognition
+        run: |
+          xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror TweakLoader/SymbolSortEngine.c tests/SymbolSortEngineTests.c -o "$RUNNER_TEMP/symbol-sort-tests"
+          "$RUNNER_TEMP/symbol-sort-tests"
+          xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror -c TweakLoader/SymbolSortEngine.c -o "$RUNNER_TEMP/symbol-sort-engine.o"
+          xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror -c TweakLoader/SymbolSortImage.c -o "$RUNNER_TEMP/symbol-sort-image.o"
+          xcrun --sdk macosx clang -fobjc-arc -fmodules -O2 -Wall -Wextra tests/SymbolSortImageTests.m "$RUNNER_TEMP/symbol-sort-engine.o" "$RUNNER_TEMP/symbol-sort-image.o" -framework Foundation -framework CoreGraphics -framework ImageIO -o "$RUNNER_TEMP/symbol-sort-image-tests"
+          "$RUNNER_TEMP/symbol-sort-image-tests" tests/fixtures/symbol-sort-hidden.png tests/fixtures/symbol-sort-extra-shapes.png
       - name: Test TriPeaks screenshot recognition
         run: |
           xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror TweakLoader/TriPeaksImage.c tests/TriPeaksImageTests.c -o "$RUNNER_TEMP/tripeaks-image-tests"

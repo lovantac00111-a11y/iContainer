@@ -4,6 +4,7 @@
 #import "TriPeaksEngine.h"
 #import "TriPeaksRecognizer.h"
 #import "TriPeaksImage.h"
+#import "SymbolSortImage.h"
 #import "../LiveContainer/AutoClickerNotification.h"
 #import <ReplayKit/ReplayKit.h>
 #import <CoreImage/CoreImage.h>
@@ -66,6 +67,10 @@ static NSString *LCTPRankName(int rank) {
     TPAutoRetryState _cardRetry;
     TPDialogTapState _cardDialogTap;
     TPWindowRecoveryState _cardWindowRecovery;
+    SSCatalogue _symbolCatalogue;
+    SSScan _symbolScan;
+    SSMemory _symbolMemory;
+    BOOL _symbolHasScan;
 }
 @property(nonatomic,strong) XGOverlayWindow *overlay;
 @property(nonatomic,weak) UIWindow *gameWindow;
@@ -109,6 +114,7 @@ static NSString *LCTPRankName(int rank) {
 @property(nonatomic,strong) XGSnapshot *cardDialogFrame;
 @property(nonatomic) BOOL cardWindowRecoveryPending;
 @property(nonatomic,copy) NSString *cardStopMessage;
+@property(nonatomic) BOOL symbolSortMode;
 @end
 
 @implementation LCXepGach
@@ -190,21 +196,24 @@ static NSString *LCTPRankName(int rank) {
         [self stopWithMessage:@"Cửa sổ game chưa ổn định. Bấm Bắt đầu auto để thử lại."];
     });
 }
-- (void)toggle { [self toggleCardMode:NO]; }
-- (void)toggleTriPeaks { [self toggleCardMode:YES]; }
-- (void)toggleCardMode:(BOOL)cardMode {
-    if(self.overlay && !self.overlay.hidden && self.cardMode==cardMode) { [self close]; return; }
-    BOOL changed=self.cardMode!=cardMode;
+- (void)toggle { [self toggleCardMode:NO symbols:NO]; }
+- (void)toggleTriPeaks { [self toggleCardMode:YES symbols:NO]; }
+- (void)toggleSymbolSort { [self toggleCardMode:YES symbols:YES]; }
+- (void)toggleCardMode:(BOOL)cardMode symbols:(BOOL)symbols {
+    if(self.overlay && !self.overlay.hidden && self.cardMode==cardMode && self.symbolSortMode==symbols) { [self close]; return; }
+    BOOL changed=self.cardMode!=cardMode || self.symbolSortMode!=symbols;
     if(changed) {
         [self close];
         [self.panel removeFromSuperview]; [self.bubble removeFromSuperview];
         self.panel=nil; self.bubble=nil;
     }
     self.cardMode=cardMode;
+    self.symbolSortMode=symbols;
+    if(symbols) {_symbolCatalogue=(SSCatalogue){0};_symbolScan=(SSScan){0};_symbolHasScan=NO;SSMemoryReset(&_symbolMemory);}
     self.cardStopMessage=nil;
     self.calibrated=NO;
-    self.configurationURL=[self.configurationURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:cardMode ? @"TriPeaks.plist" : @"XepGach.plist"];
-    [self loadConfiguration];
+    self.configurationURL=[self.configurationURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:symbols ? @"SymbolSort.plist" : cardMode ? @"TriPeaks.plist" : @"XepGach.plist"];
+    if(!symbols) [self loadConfiguration];
     UIWindow *game=[LCAutoClicker.shared automationTargetWindow];
     if(!game.windowScene) return;
     self.gameWindow=game;
@@ -257,10 +266,10 @@ static NSString *LCTPRankName(int rank) {
         self.startButton.frame=CGRectMake(5,3,135,38); [self.panel addSubview:self.startButton];
         self.cardStopButton=[self button:@"■ Dừng" action:@selector(stop)];
         self.cardStopButton.frame=CGRectMake(140,3,75,38); [self.panel addSubview:self.cardStopButton];
-        self.cardStopButton.accessibilityLabel=@"Dừng giải bài tự động";
+        self.cardStopButton.accessibilityLabel=self.symbolSortMode ? @"Dừng xếp ống tự động" : @"Dừng giải bài tự động";
         self.status=[UILabel new]; self.status.font=[UIFont systemFontOfSize:10]; self.status.numberOfLines=2;
         self.status.frame=CGRectMake(8,42,204,32); [self.panel addSubview:self.status];
-        self.status.text=@"Đang tự lấy ảnh và nhận diện vùng bài…";
+        self.status.text=self.symbolSortMode ? @"Đang tự tìm ống và nhận diện hình…" : @"Đang tự lấy ảnh và nhận diện vùng bài…";
         UIPanGestureRecognizer *pan=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(movePanel:)];
         [self.panel addGestureRecognizer:pan];
         return;
@@ -931,12 +940,125 @@ static NSString *LCTPRankName(int rank) {
     self.cellWidth=w; self.cellHeight=h; self.dragOffset=offset; self.calibrationAspect=aspect; self.calibrated=YES;
 }
 
+#pragma mark - Symbol sort
+
+- (void)readSymbolFrame:(XGSnapshot *)frame generation:(NSUInteger)generation completion:(void (^)(BOOL valid))completion {
+    if(!frame || ![self frameMatchesWindow:frame]) {completion(NO);return;}
+    SSCatalogue catalogue=_symbolCatalogue;
+    BOOL allowReset=!self.running && !self.cardControlsCompact;
+    dispatch_async(self.imageProcessingQueue,^{
+        SSCatalogue next=catalogue;SSScan scan={0};
+        BOOL valid=SSRecognize(frame.pixels.bytes,(int)frame.width,(int)frame.height,&next,&scan);
+        BOOL reset=NO;
+        if(!valid && allowReset) {
+            next=(SSCatalogue){0};valid=SSRecognize(frame.pixels.bytes,(int)frame.width,(int)frame.height,&next,&scan);reset=valid;
+        }
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(generation!=self.generation || !self.symbolSortMode || self.overlay.hidden) return;
+            if(valid) {
+                if(reset) SSMemoryReset(&self->_symbolMemory);
+                self->_symbolCatalogue=next;self->_symbolScan=scan;self->_symbolHasScan=YES;[self renderCardFrames];
+            }
+            completion(valid);
+        });
+    });
+}
+- (void)currentSymbolScan:(NSUInteger)generation completion:(void (^)(BOOL valid))completion {
+    [self snapshot:^(XGSnapshot *frame) {
+        if(![self canRun:generation]) return;
+        [self readSymbolFrame:frame generation:generation completion:^(BOOL valid) {
+            if([self canRun:generation]) completion(valid);
+        }];
+    }];
+}
+- (BOOL)symbolScan:(const SSScan *)a matches:(const SSScan *)b {
+    if(SSHash(&a->board)!=SSHash(&b->board)) return NO;
+    for(int i=0;i<a->board.count;i++) if(fabs(a->tubes[i].x-b->tubes[i].x)>.012 ||
+        fabs(a->tubes[i].y-b->tubes[i].y)>.012 || fabs(a->tubes[i].width-b->tubes[i].width)>.012) return NO;
+    return YES;
+}
+- (void)nextSymbolTurn:(NSUInteger)generation previous:(NSData *)previous attempts:(int)attempts {
+    if(![self canRun:generation]) return;
+    self.status.text=@"Đang đọc hình và xác nhận các ống ổn định…";
+    [self currentSymbolScan:generation completion:^(BOOL valid) {
+        BOOL stable=valid && previous.length==sizeof(SSScan) && [self symbolScan:previous.bytes matches:&self->_symbolScan];
+        if(!stable) {
+            if(attempts<=0) { [self finishCardAuto:@"Chưa đọc rõ ống/hình. Mở màn chơi ở chế độ Hình Vẽ rồi thử lại."];return; }
+            NSData *current=valid ? [NSData dataWithBytes:&self->_symbolScan length:sizeof(SSScan)]:nil;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,350*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                [self nextSymbolTurn:generation previous:current attempts:attempts-1];
+            });return;
+        }
+        SSBoard board=self->_symbolScan.board;SSMemory memory=self->_symbolMemory;
+        if(SSSolved(&board)) { [self stopWithMessage:@"Đã xếp xong các ống."];return; }
+        self.status.text=@"Đang mô phỏng lớp ? đầu tiên của từng ống…";
+        dispatch_async(self.imageProcessingQueue,^{
+            SSMove move=SSChooseMove(&board,&memory,96);
+            dispatch_async(dispatch_get_main_queue(),^{
+                if(![self canRun:generation]) return;
+                if(move.from<0) { [self finishCardAuto:@"Chưa có nước chuyển hợp lệ. Auto không dùng Rút về hoặc vật phẩm."];return; }
+                [self performSymbolMove:move expected:board generation:generation];
+            });
+        });
+    }];
+}
+- (CGPoint)symbolTubePoint:(SSRect)rect {
+    CGSize size=self.gameWindow.bounds.size;
+    return CGPointMake(self.gameWindow.bounds.origin.x+(rect.x+rect.width*.5)*size.width,
+        self.gameWindow.bounds.origin.y+(rect.y+rect.height*.4)*size.height);
+}
+- (void)performSymbolMove:(SSMove)move expected:(SSBoard)expected generation:(NSUInteger)generation {
+    [self currentSymbolScan:generation completion:^(BOOL valid) {
+        if(!valid || SSHash(&expected)!=SSHash(&self->_symbolScan.board) || !SSAmount(&self->_symbolScan.board,move.from,move.to)) {
+            [self nextSymbolTurn:generation previous:nil attempts:12];return;
+        }
+        SSScan before=self->_symbolScan;
+        CGPoint from=[self symbolTubePoint:before.tubes[move.from]],to=[self symbolTubePoint:before.tubes[move.to]];
+        self.status.text=[NSString stringWithFormat:@"Chuyển ống %d → %d · Chờ đọc hình mới…",move.from+1,move.to+1];
+        [LCAutoClicker.shared tapInWindow:self.gameWindow point:from shouldCancel:^BOOL {return ![self canRun:generation];}
+            completion:^(NSError *error) {
+                if(![self canRun:generation]) return;
+                if(error) {[self finishCardAuto:error.localizedDescription];return;}
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,200*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                    if(![self canRun:generation]) return;
+                    [LCAutoClicker.shared tapInWindow:self.gameWindow point:to shouldCancel:^BOOL {return ![self canRun:generation];}
+                        completion:^(NSError *tapError) {
+                            if(![self canRun:generation]) return;
+                            if(tapError) {[self finishCardAuto:tapError.localizedDescription];return;}
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,700*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                                [self verifySymbolMove:move before:before previous:nil generation:generation attempts:20];
+                            });
+                        }];
+                });
+            }];
+    }];
+}
+- (void)verifySymbolMove:(SSMove)move before:(SSScan)before previous:(NSData *)previous generation:(NSUInteger)generation attempts:(int)attempts {
+    if(![self canRun:generation]) return;
+    [self currentSymbolScan:generation completion:^(BOOL valid) {
+        BOOL stable=valid && previous.length==sizeof(SSScan) && [self symbolScan:previous.bytes matches:&self->_symbolScan];
+        if(stable && SSMoveObserved(&before.board,&self->_symbolScan.board,move.from,move.to)) {
+            SSMemoryRecord(&self->_symbolMemory,&self->_symbolScan.board,move.from,move.to);
+            TPAutoRetryConfirmClick(&self->_cardRetry);
+            [self nextSymbolTurn:generation previous:nil attempts:12];return;
+        }
+        if(attempts>0) {
+            NSData *current=valid ? [NSData dataWithBytes:&self->_symbolScan length:sizeof(SSScan)]:nil;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,350*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                [self verifySymbolMove:move before:before previous:current generation:generation attempts:attempts-1];
+            });return;
+        }
+        [self stopWithMessage:@"Chưa xác nhận game đã chuyển ống. Đã dừng để tránh bấm lặp."];
+    }];
+}
+
 #pragma mark - TriPeaks
 
 - (void)startCardAuto {
     if(self.running || self.cardRestartPending) return;
-    [self stopWithMessage:@"Đang tự quét và căn vùng bài…"];
+    [self stopWithMessage:self.symbolSortMode ? @"Đang tự quét các ống và hình…" : @"Đang tự quét và căn vùng bài…"];
     self.cardStopMessage=nil;
+    if(self.symbolSortMode) {_symbolCatalogue=(SSCatalogue){0};_symbolHasScan=NO;SSMemoryReset(&_symbolMemory);}
     self.cardRecoveryRounds=0;
     self.cardControlsCompact=YES; self.runBounds=self.gameWindow.bounds.size;
     [self layout];
@@ -958,7 +1080,8 @@ static NSString *LCTPRankName(int rank) {
         if(!frame) { [self finishCardAuto:self.captureError ?: @"Đã lấy ảnh nhiều lần nhưng chưa nhận được ảnh game."]; return; }
         self.running=YES; self.runBounds=self.gameWindow.bounds.size; self.automaticDraw=YES;
         [self.startButton setTitle:@"Đang chạy…" forState:UIControlStateNormal];
-        [self nextCardTurn:generation];
+        if(self.symbolSortMode) [self nextSymbolTurn:generation previous:nil attempts:12];
+        else [self nextCardTurn:generation];
     }];
 }
 - (void)refreshCardPreview {
@@ -966,6 +1089,12 @@ static NSString *LCTPRankName(int rank) {
     self.busy=YES; NSUInteger generation=self.generation;
     [self snapshot:^(XGSnapshot *frame) {
         if(generation!=self.generation) return;
+        if(self.symbolSortMode) {
+            [self readSymbolFrame:frame generation:generation completion:^(BOOL valid) {
+                self.busy=NO;
+                self.status.text=self.cardStopMessage ?: (valid ? [NSString stringWithFormat:@"Xếp ống · %d ống · Đã nhận hình và dấu ?",self->_symbolScan.board.count] : @"Chưa đọc rõ các ống/hình. Đang chờ ảnh ổn định…");
+            }];return;
+        }
         TPRect next={0};
         TPDialogKind dialog=frame ? TPDetectDialog(frame.pixels.bytes,(int)frame.width,(int)frame.height,&next) : TP_DIALOG_NONE;
         if(dialog!=TP_DIALOG_NONE) {
@@ -986,7 +1115,7 @@ static NSString *LCTPRankName(int rank) {
     if(!self.cardFrameLayers) self.cardFrameLayers=[NSMutableArray new];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    if(!self.cardScan) {
+    if((!self.symbolSortMode && !self.cardScan) || (self.symbolSortMode && !_symbolHasScan)) {
         for(CAShapeLayer *layer in self.cardFrameLayers) layer.hidden=YES;
         [CATransaction commit]; return;
     }
@@ -1014,6 +1143,17 @@ static NSString *LCTPRankName(int rank) {
         CGRect rect=[self.gameWindow convertRect:logical toWindow:self.overlay];
         paintPath([UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:3],color);
     };
+    if(self.symbolSortMode) {
+        for(int i=0;i<_symbolScan.board.count;i++) {
+            SSRect tube=_symbolScan.tubes[i];outline(CGRectMake(tube.x,tube.y,tube.width,tube.height),UIColor.systemBlueColor);
+            for(int j=0;j<_symbolScan.board.tubes[i].size;j++) {
+                SSRect glyph=_symbolScan.glyphs[i][j];
+                outline(CGRectMake(glyph.x,glyph.y,glyph.width,glyph.height),_symbolScan.board.tubes[i].cells[j]==SS_UNKNOWN ? UIColor.systemGrayColor:UIColor.systemTealColor);
+            }
+        }
+        for(NSUInteger i=index;i<self.cardFrameLayers.count;i++) self.cardFrameLayers[i].hidden=YES;
+        [CATransaction commit];return;
+    }
     outline(self.targetCardArea,UIColor.systemYellowColor);
     outline(self.stockArea,UIColor.systemBlueColor);
     for(TPOpenCard *card in self.cardScan.cards) {
@@ -1255,7 +1395,7 @@ static NSString *LCTPRankName(int rank) {
             // No exposed card is also a valid no-move state. Let the solver
             // request one stock draw, then read the resulting board again.
             TPCard cards[TP_MAX_CARDS]={0};
-            for(NSUInteger i=0;i<second.cards.count;i++) cards[i]=(TPCard){second.cards[i].rank,true,0};
+            for(NSUInteger i=0;i<second.cards.count;i++) cards[i]=(TPCard){second.cards[i].rank,true,second.cards[i].revealScore};
             NSData *input=[NSData dataWithBytes:cards length:sizeof(cards)];
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
                 TPChoice choice=TPChooseMove(second.targetRank,input.bytes,(int)second.cards.count,100000);
@@ -1296,7 +1436,7 @@ static NSString *LCTPRankName(int rank) {
             completion:(void (^)(TPScan *,XGSnapshot *,NSError *))completion {
     if(![self canRun:generation]) return;
     [self currentCardScan:generation completion:^(TPScan *scan,XGSnapshot *frame,NSError *error) {
-        if(scan && previous && [LCTriPeaksRecognizer scan:previous matches:scan]) { completion(scan,frame,nil); return; }
+        if(scan && previous && [LCTriPeaksRecognizer scan:previous matches:scan includingReveals:YES]) { completion(scan,frame,nil); return; }
         if(attempts<=0) { completion(nil,frame,error); return; }
         self.status.text=@"Đang quét lại để xác nhận bàn bài ổn định…";
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,400*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
@@ -1306,7 +1446,7 @@ static NSString *LCTPRankName(int rank) {
 }
 - (void)performCardChoice:(TPChoice)choice scan:(TPScan *)expected generation:(NSUInteger)generation {
     [self currentCardScan:generation completion:^(TPScan *fresh,XGSnapshot *frame,NSError *error) {
-        if(!fresh || ![LCTriPeaksRecognizer scan:fresh matches:expected]) {
+        if(!fresh || ![LCTriPeaksRecognizer scan:fresh matches:expected includingReveals:YES]) {
             // Never execute a choice against a stale board. Rescan and replan
             // instead of continuing the previously predicted chain.
             [self retryCardCheck:@"Bàn bài thay đổi trong lúc tính nước đi." generation:generation]; return;

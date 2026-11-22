@@ -17,6 +17,9 @@ static inline NSString *LCXepGachToggleNotificationName(int pid) {
 static inline NSString *LCTriPeaksToggleNotificationName(int pid) {
     return [NSString stringWithFormat:@"com.livecontainer.tripeaks.toggle.%d", pid];
 }
+static inline NSString *LCSymbolSortToggleNotificationName(int pid) {
+    return [NSString stringWithFormat:@"com.livecontainer.symbol-sort.toggle.%d",pid];
+}
 
 static inline NSString *LCAutomationHostPiPNotificationName(int pid) {
     return [NSString stringWithFormat:@"com.livecontainer.automation.host-pip.%d",pid];

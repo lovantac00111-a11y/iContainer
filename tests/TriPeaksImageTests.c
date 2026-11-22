@@ -89,11 +89,68 @@ static void testOrientedGeometry(void) {
     assert(TPWarpFace(blank,100,200,&b,0,warped,96,128));
     assert(TPMatchOrientedRank(blank,100,200,&b)==0);
 }
+static TPFace revealFace(double x,double y,double angle) {
+    TPFace face={0};double offsets[4][2]={{0,0},{60,0},{60,80},{0,80}};
+    for(int i=0;i<4;i++) {
+        double px=x+offsets[i][0]-250,py=y+offsets[i][1]-300;
+        face.corners[i]=(TPPoint){(250+px*cos(angle)-py*sin(angle))/500,(300+px*sin(angle)+py*cos(angle))/1000};
+    }
+    return face;
+}
+static void paintRevealFace(uint8_t *image,int width,int height,TPFace face,int back) {
+    double cx=0,cy=0;for(int i=0;i<4;i++) {cx+=face.corners[i].x/4;cy+=face.corners[i].y/4;}
+    for(int y=0;y<height;y++) for(int x=0;x<width;x++) {
+        double px=(x+.5)/width,py=(y+.5)/height;int inside=1,inner=1;
+        for(int i=0;i<4;i++) {
+            TPPoint p=face.corners[i],q=face.corners[(i+1)%4];
+            if((q.x-p.x)*(py-p.y)-(q.y-p.y)*(px-p.x)<0) inside=0;
+            p=(TPPoint){cx+(p.x-cx)*.94,cy+(p.y-cy)*.94};
+            q=(TPPoint){cx+(q.x-cx)*.94,cy+(q.y-cy)*.94};
+            if((q.x-p.x)*(py-p.y)-(q.y-p.y)*(px-p.x)<0) inner=0;
+        }
+        if(inside) {
+            uint8_t *p=image+((size_t)y*width+x)*4;
+            p[0]=(uint8_t)(back && inner ? 140:255);p[1]=(uint8_t)(back && inner ? 70:255);
+            p[2]=(uint8_t)(back && inner ? 180:255);p[3]=255;
+        }
+    }
+}
+static void testRevealScores(void) {
+    for(int scale=1;scale<=2;scale++) for(int rotation=0;rotation<3;rotation++) {
+        int w=500*scale,h=1000*scale;double angle=rotation==0 ? 0:rotation==1 ? .3:1.5707963267948966;
+        uint8_t *image=calloc((size_t)w*h,4);assert(image);
+        TPRect board={0,.05,1,.75};int scores[2];
+        TPFace open[2]={revealFace(50,250,angle),revealFace(300,250,angle)};
+        paintRevealFace(image,w,h,revealFace(270,210,angle),1);
+        paintRevealFace(image,w,h,revealFace(335,210,angle),1);
+        paintRevealFace(image,w,h,open[0],0);paintRevealFace(image,w,h,open[1],0);
+        TPScoreReveals(image,w,h,board,.12,.08,open,2,scores);
+        assert(scores[0]==0 && scores[1]==2); // the second A immediately exposes two backs
+        memset(image,0,(size_t)w*h*4);
+        open[0]=revealFace(210,250,angle);open[1]=revealFace(270,250,angle);
+        paintRevealFace(image,w,h,revealFace(240,210,angle),1);
+        paintRevealFace(image,w,h,open[0],0);paintRevealFace(image,w,h,open[1],0);
+        TPScoreReveals(image,w,h,board,.12,.08,open,2,scores);
+        assert(scores[0]==0 && scores[1]==0); // two blockers: neither removal alone flips this back
+        memset(image,0,(size_t)w*h*4);
+        open[0]=revealFace(50,250,angle);open[1]=revealFace(300,250,angle);
+        paintRevealFace(image,w,h,revealFace(270,170,angle),1);
+        paintRevealFace(image,w,h,revealFace(270,210,angle),1);
+        paintRevealFace(image,w,h,open[0],0);paintRevealFace(image,w,h,open[1],0);
+        TPScoreReveals(image,w,h,board,.12,.08,open,2,scores);
+        assert(scores[0]==0 && scores[1]==1); // deeper back remains covered by another back
+        free(image);
+    }
+    int score=99;TPFace face=revealFace(50,250,0);
+    assert(!TPScoreReveals(NULL,500,1000,(TPRect){0,0,1,1},.12,.08,&face,1,&score) && score==0);
+    puts("PASS: reveal counts, shared blockers and layered backs at multiple sizes and rotations");
+}
 int main(int argc,char **argv) {
     testAutomaticLayout();
     testStockChanges();
     testSixNineShapes();
     testOrientedGeometry();
+    testRevealScores();
     uint8_t image[200*400*4]={0}; TPRect faces[52];
     TPRect next;
     assert(!TPDetectVictory(image,200,400,&next));

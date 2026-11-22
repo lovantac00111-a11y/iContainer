@@ -214,11 +214,27 @@ static void testWildTarget(NSURL *folder) {
         int counts[14]={0}; TPCard cards[7];
         for(int i=0;i<7;i++) {
             assert(scan.cards[i].rank>=1 && scan.cards[i].rank<=13);
-            counts[scan.cards[i].rank]++; cards[i]=(TPCard){scan.cards[i].rank,true,0};
+            counts[scan.cards[i].rank]++; cards[i]=(TPCard){scan.cards[i].rank,true,scan.cards[i].revealScore};
         }
         assert(counts[6]==1 && counts[10]==2 && counts[11]==2 && counts[12]==2);
         TPChoice choice=TPChooseMove(TP_RANK_WILD,cards,7,100000);
         assert(choice.firstIndex>=0 && choice.chainLength==5);
+        int emptyJack=-1,revealingJack=-1;
+        for(int i=0;i<7;i++) if(cards[i].rank==11) {
+            if(cards[i].revealScore==0) emptyJack=i;
+            else revealingJack=i;
+        }
+        assert(emptyJack>=0 && revealingJack>=0); // actual recognition must supply nonzero reveal scores
+        assert(TPChooseMove(10,cards,7,100000).firstIndex==revealingJack);
+        TPScan *rescored=[TPScan new];rescored.targetRank=scan.targetRank;
+        NSMutableArray<TPOpenCard *> *copies=[NSMutableArray new];
+        for(TPOpenCard *originalCard in scan.cards) {
+            TPOpenCard *copy=[TPOpenCard new];copy.rank=originalCard.rank;copy.rect=originalCard.rect;
+            copy.corners=originalCard.corners;copy.revealScore=originalCard.revealScore+1;[copies addObject:copy];
+        }
+        rescored.cards=copies;
+        assert([LCTriPeaksRecognizer scan:scan matches:rescored]); // changed estimates do not prove a successful click
+        assert(![LCTriPeaksRecognizer scan:scan matches:rescored includingReveals:YES]); // but must replan before tapping
         NSMutableData *noWord=[pixels mutableCopy]; uint8_t *bytes=noWord.mutableBytes;
         for(int y=(int)((layout.target.y+layout.target.height*.35)*h);y<(int)((layout.target.y+layout.target.height*.70)*h);y++)
             for(int x=(int)((layout.target.x+layout.target.width*.02)*w);x<(int)((layout.target.x+layout.target.width*.98)*w);x++) {

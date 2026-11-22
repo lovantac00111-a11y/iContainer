@@ -224,13 +224,16 @@ static int TPReadOrientedRank(NSData *pixels,NSInteger width,NSInteger height,co
     TPFace orientedFaces[TP_MAX_CARDS];
     int count=TPFindOrientedFaces(pixels.bytes,(int)width,(int)height,(TPRect){board.origin.x,board.origin.y,board.size.width,board.size.height},cardSize.width,cardSize.height,orientedFaces,TP_MAX_CARDS);
     if(count<0) { if(error) *error=TPError(@"Không tách được các mặt bài. Kiểm tra vùng bàn và kích thước lá."); return nil; }
+    int revealScores[TP_MAX_CARDS]={0};
+    TPScoreReveals(pixels.bytes,(int)width,(int)height,(TPRect){board.origin.x,board.origin.y,board.size.width,board.size.height},
+        cardSize.width,cardSize.height,orientedFaces,count,revealScores);
     NSMutableArray<TPOpenCard *> *cards=[NSMutableArray new];
     for(int i=0;i<count;i++) {
         TPFace face=orientedFaces[i];
         CGRect rect=CGRectMake(face.bounds.x,face.bounds.y,face.bounds.width,face.bounds.height);
         int rank=TPReadOrientedRank(pixels,width,height,&face,error);
         if(!rank) return nil;
-        TPOpenCard *card=[TPOpenCard new]; card.rank=rank; card.rect=rect;
+        TPOpenCard *card=[TPOpenCard new]; card.rank=rank; card.rect=rect;card.revealScore=revealScores[i];
         NSMutableArray<NSValue *> *corners=[NSMutableArray new];
         for(int j=0;j<4;j++) {
             CGPoint point=CGPointMake(face.corners[j].x,face.corners[j].y);
@@ -253,13 +256,16 @@ static int TPReadOrientedRank(NSData *pixels,NSInteger width,NSInteger height,co
     TPScan *scan=[TPScan new]; scan.targetRank=targetRank; scan.cards=cards; return scan;
 }
 + (BOOL)scan:(TPScan *)a matches:(TPScan *)b {
+    return [self scan:a matches:b includingReveals:NO];
+}
++ (BOOL)scan:(TPScan *)a matches:(TPScan *)b includingReveals:(BOOL)includingReveals {
     if(!a || !b || a.targetRank!=b.targetRank || a.cards.count!=b.cards.count) return NO;
     NSMutableIndexSet *matched=[NSMutableIndexSet new];
     for(TPOpenCard *card in a.cards) {
         BOOL found=NO;
         for(NSUInteger i=0;i<b.cards.count;i++) {
             TPOpenCard *other=b.cards[i];
-            if(![matched containsIndex:i] && card.rank==other.rank &&
+            if(![matched containsIndex:i] && card.rank==other.rank && (!includingReveals || card.revealScore==other.revealScore) &&
                fabs(CGRectGetMidX(card.rect)-CGRectGetMidX(other.rect))<.015 &&
                fabs(CGRectGetMidY(card.rect)-CGRectGetMidY(other.rect))<.015) {
                 [matched addIndex:i]; found=YES; break;

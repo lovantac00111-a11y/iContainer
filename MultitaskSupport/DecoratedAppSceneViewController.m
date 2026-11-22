@@ -101,7 +101,9 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     xepGachButton.accessibilityLabel = @"Xếp Gạch";
     UIButton *triPeaksButton = [self windowButtonWithSymbol:@"suit.spade" color:UIColor.systemOrangeColor action:@selector(toggleTriPeaks)];
     triPeaksButton.accessibilityLabel = @"Giải bài TriPeaks";
-    self.windowButtons = @[closeButton, self.maximizeButton, minimizeButton, autoClickerButton, xepGachButton, triPeaksButton];
+    UIButton *symbolSortButton = [self windowButtonWithSymbol:@"testtube.2" color:UIColor.systemTealColor action:@selector(toggleSymbolSort)];
+    symbolSortButton.accessibilityLabel = @"Xếp ống theo hình";
+    self.windowButtons = @[closeButton, self.maximizeButton, minimizeButton, autoClickerButton, xepGachButton, triPeaksButton, symbolSortButton];
 
     [self updateWindowControls];
 
@@ -125,6 +127,9 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     if (self.appSceneVC.pid > 0 && self.appSceneVC.isAppRunning) {
         notify_post(LCTriPeaksToggleNotificationName(self.appSceneVC.pid).UTF8String);
     }
+}
+- (void)toggleSymbolSort {
+    if(self.appSceneVC.isAppRunning) notify_post(LCSymbolSortToggleNotificationName(self.appSceneVC.pid).UTF8String);
 }
 
 - (UIButton *)windowButtonWithSymbol:(NSString *)symbol color:(UIColor *)color action:(SEL)action {
@@ -156,7 +161,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
         UIImageConfiguration *configuration = [UIImageSymbolConfiguration configurationWithPointSize:LCWindowButtonPointSize * scale weight:UIImageSymbolWeightMedium];
         NSArray<NSString *> *symbols = @[@"xmark.circle",
             self.isMaximized ? @"arrow.down.right.and.arrow.up.left.circle" : @"arrow.up.left.and.arrow.down.right.circle",
-            @"minus.circle", @"hand.tap", @"square.grid.3x3", @"suit.spade"];
+            @"minus.circle", @"hand.tap", @"square.grid.3x3", @"suit.spade", @"testtube.2"];
         for (NSUInteger index = 0; index < self.windowButtons.count; index++) {
             UIButton *button = self.windowButtons[index];
             button.layer.cornerRadius = LCWindowBarHeight * scale / 2.0;

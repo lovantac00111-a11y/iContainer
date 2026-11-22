@@ -4,4 +4,5 @@
 + (instancetype)shared;
 - (void)toggle;
 - (void)toggleTriPeaks;
+- (void)toggleSymbolSort;
 @end

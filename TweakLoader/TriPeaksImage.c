@@ -488,3 +488,131 @@ double TPFaceOverlap(const TPFace *a,const TPFace *b) {
     double area=0;for(int i=0;i<n;i++) area+=polygon[i].x*polygon[(i+1)%n].y-polygon[i].y*polygon[(i+1)%n].x;
     return fabs(area)/2;
 }
+
+static int TPInsideFace(const TPFace *face,double x,double y) {
+    for(int i=0;i<4;i++) if(TPCross(face->corners[i],face->corners[(i+1)%4],(TPPoint){x,y})<0) return 0;
+    return 1;
+}
+static int TPBackPixel(const uint8_t *p) {
+    return p[0]>=65 && p[2]>=85 && p[0]>p[1]+12 && p[2]>p[1]+20 && p[2]>=p[0]*.9;
+}
+// Fit a complete back around a visible purple component. Every unoccluded
+// interior sample must belong to that same component: a different back still
+// covering it invalidates the proposed immediate reveal.
+static uint64_t TPBackBlockers(const int *pixels,int n,int stride,int rows,const int *labels,int label,
+    double ew,double eh,int left,int top,int step,int width,int height,const TPFace *faces,int count,TPFace *bestFace) {
+    TPPoint *points=malloc((size_t)n*sizeof(TPPoint)),*hull=malloc((size_t)(2*n+1)*sizeof(TPPoint));
+    if(!points || !hull) {free(points);free(hull);return 0;}
+    for(int i=0;i<n;i++) points[i]=(TPPoint){pixels[i]%stride,pixels[i]/stride};
+    qsort(points,(size_t)n,sizeof(TPPoint),TPPointOrder);
+    int k=0;
+    for(int i=0;i<n;i++) {
+        while(k>=2 && TPCross(hull[k-2],hull[k-1],points[i])<=0) k--;
+        hull[k++]=points[i];
+    }
+    int lower=k+1;
+    for(int i=n-2;i>=0;i--) {
+        while(k>=lower && TPCross(hull[k-2],hull[k-1],points[i])<=0) k--;
+        hull[k++]=points[i];
+    }
+    k--;free(points);
+    uint64_t blockers=0;double best=1e100,pad=fmax(1,ew*.03);
+    for(int edge=0;edge<k;edge++) {
+        double dx=hull[(edge+1)%k].x-hull[edge].x,dy=hull[(edge+1)%k].y-hull[edge].y;
+        double length=sqrt(dx*dx+dy*dy);if(length<ew*.25) continue;
+        for(int turn=0;turn<2;turn++) {
+            double ux=turn ? -dy/length : dx/length,uy=turn ? dx/length : dy/length;
+            double minu=1e100,maxu=-1e100,minv=1e100,maxv=-1e100;
+            for(int j=0;j<k;j++) {
+                double u=hull[j].x*ux+hull[j].y*uy,v=-hull[j].x*uy+hull[j].y*ux;
+                if(u<minu) minu=u;if(u>maxu) maxu=u;if(v<minv) minv=v;if(v>maxv) maxv=v;
+            }
+            if(maxu-minu>ew*1.08 || maxv-minv>eh*1.08 || maxu-minu<ew*.12 || maxv-minv<eh*.12) continue;
+            for(int align=0;align<4;align++) {
+                double u0=(align&1) ? maxu+pad-ew : minu-pad;
+                double v0=(align&2) ? maxv+pad-eh : minv-pad;
+                TPFace face={0};double signs[4][2]={{0,0},{1,0},{1,1},{0,1}};int inside=1;
+                for(int j=0;j<4;j++) {
+                    double u=u0+signs[j][0]*ew,v=v0+signs[j][1]*eh;
+                    double x=u*ux-v*uy,y=u*uy+v*ux;
+                    if(x<0 || y<0 || x>=stride || y>=rows) {inside=0;break;}
+                    face.corners[j]=(TPPoint){(left+x*step)/width,(top+y*step)/height};
+                }
+                if(!inside) continue;
+                int purple=0,bad=0;
+                for(int y=0;y<16;y++) for(int x=0;x<12;x++) {
+                    double u=u0+(.07+(x+.5)/12*.86)*ew,v=v0+(.07+(y+.5)/16*.86)*eh;
+                    int gx=(int)round(u*ux-v*uy),gy=(int)round(u*uy+v*ux);
+                    if(gx<0 || gy<0 || gx>=stride || gy>=rows) {bad++;continue;}
+                    int sample=labels[gy*stride+gx];
+                    if(sample==label) purple++;
+                    else if(sample>=0) bad++; // green/background or another covered back
+                }
+                if(purple<12 || bad>fmax(2,(purple+bad)*.08)) continue;
+                uint64_t mask=0;double area=ew*eh*step*step/width/height;
+                for(int j=0;j<count;j++) if(TPFaceOverlap(&face,&faces[j])>area*.04) mask|=UINT64_C(1)<<j;
+                // If another plausible fit exposes nothing, the geometry is
+                // ambiguous; do not turn it into a confident reveal score.
+                blockers|=mask ? mask : UINT64_C(1)<<63;
+                double penalty=(double)bad/(purple+bad);
+                if(penalty<best) {best=penalty;*bestFace=face;}
+            }
+        }
+    }
+    free(hull);return blockers;
+}
+int TPScoreReveals(const uint8_t *rgba,int width,int height,TPRect board,double cardWidth,double cardHeight,
+    const TPFace *openFaces,int count,int *scores) {
+    if(!scores || count<0 || count>52) return 0;
+    for(int i=0;i<count;i++) scores[i]=0;
+    if(!rgba || !openFaces || !count || width<1 || height<1 || width>8192 || height>8192 ||
+       !isfinite(board.x+board.y+board.width+board.height+cardWidth+cardHeight) ||
+       board.x<0 || board.y<0 || board.width<=0 || board.height<=0 || board.x+board.width>1 || board.y+board.height>1 ||
+       cardWidth<=0 || cardHeight<=0 || cardWidth>1 || cardHeight>1) return 0;
+    int step=(width>height ? width:height)/1000+1;
+    int left=(int)(board.x*width),top=(int)(board.y*height);
+    int w=(int)(board.width*width)/step,h=(int)(board.height*height)/step;
+    if(w<1 || h<1) return 0;
+    size_t size=(size_t)w*h;uint8_t *purple=calloc(size,1);int *labels=calloc(size,sizeof(int)),*queue=malloc(size*sizeof(int));
+    if(!purple || !labels || !queue) {free(purple);free(labels);free(queue);return 0;}
+    for(int y=0;y<h;y++) for(int x=0;x<w;x++) {
+        int px=left+x*step,py=top+y*step;
+        purple[y*w+x]=(uint8_t)TPBackPixel(rgba+((size_t)py*width+px)*4);
+    }
+    for(int i=0;i<count;i++) {
+        double minx=1,miny=1,maxx=0,maxy=0;
+        for(int j=0;j<4;j++) {
+            TPPoint p=openFaces[i].corners[j];
+            if(!isfinite(p.x+p.y) || p.x<0 || p.x>1 || p.y<0 || p.y>1) goto done;
+            if(p.x<minx) minx=p.x;if(p.x>maxx) maxx=p.x;if(p.y<miny) miny=p.y;if(p.y>maxy) maxy=p.y;
+        }
+        int x0=(int)fmax(0,floor((minx*width-left)/step)),x1=(int)fmin(w,ceil((maxx*width-left)/step));
+        int y0=(int)fmax(0,floor((miny*height-top)/step)),y1=(int)fmin(h,ceil((maxy*height-top)/step));
+        for(int y=y0;y<y1;y++) for(int x=x0;x<x1;x++)
+            if(TPInsideFace(&openFaces[i],(left+x*step+.5)/width,(top+y*step+.5)/height)) labels[y*w+x]=-i-1;
+    }
+    TPFace backs[52];uint64_t owners[52];int backCount=0,label=0;
+    double ew=cardWidth*width/step,eh=cardHeight*height/step;
+    for(int start=0;start<w*h;start++) if(purple[start] && !labels[start]) {
+        int head=0,tail=1;queue[0]=start;labels[start]=++label;
+        while(head<tail) {
+            int pos=queue[head++],x=pos%w,y=pos/w;
+            int neighbours[4]={x>0 ? pos-1:-1,x+1<w ? pos+1:-1,y>0 ? pos-w:-1,y+1<h ? pos+w:-1};
+            for(int i=0;i<4;i++) if(neighbours[i]>=0 && purple[neighbours[i]] && !labels[neighbours[i]]) {
+                labels[neighbours[i]]=label;queue[tail++]=neighbours[i];
+            }
+        }
+        if(tail<ew*eh*.06 || tail>ew*eh*1.15) continue;
+        TPFace back;uint64_t blockers=TPBackBlockers(queue,tail,w,h,labels,label,ew,eh,left,top,step,width,height,openFaces,count,&back);
+        if(!blockers) continue;
+        int duplicate=-1;
+        for(int i=0;i<backCount;i++) if(TPFaceOverlap(&back,&backs[i])>cardWidth*cardHeight*.72) {duplicate=i;break;}
+        if(duplicate>=0) owners[duplicate]|=blockers;
+        else if(backCount<52) {backs[backCount]=back;owners[backCount++]=blockers;}
+    }
+    for(int i=0;i<backCount;i++) if(owners[i] && !(owners[i]&(owners[i]-1)))
+        for(int j=0;j<count;j++) if(owners[i]==(UINT64_C(1)<<j)) scores[j]++;
+    free(purple);free(labels);free(queue);return backCount;
+done:
+    free(purple);free(labels);free(queue);return 0;
+}
