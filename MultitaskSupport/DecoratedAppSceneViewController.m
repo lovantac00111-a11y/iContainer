@@ -142,6 +142,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [self updateWindowControls];
+    [MultitaskDockManager.shared.windowHostingView refreshFullscreenAppearance];
 }
 
 - (void)updateWindowControls {
@@ -303,6 +304,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     if (self.view.hidden) return;
     [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
         self.view.alpha = 0;
+        [MultitaskDockManager.shared.windowHostingView refreshFullscreenAppearance];
         self.view.transform = CGAffineTransformMakeScale(0.1, 0.1);
     } completion:^(BOOL finished) {
         if (!finished) return;
@@ -315,6 +317,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 - (void)minimizeWindowPiP {
     [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
         self.view.alpha = 0;
+        [MultitaskDockManager.shared.windowHostingView refreshFullscreenAppearance];
     } completion:^(BOOL finished) {
         self.view.hidden = YES;
     }];
@@ -324,6 +327,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
         self.view.hidden = NO;
         self.view.alpha = 1;
+        [MultitaskDockManager.shared.windowHostingView refreshFullscreenAppearance];
     } completion:nil];
 }
 
@@ -348,6 +352,8 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
             [self.view layoutIfNeeded];
         } completion:^(BOOL finished) {
             self.isMaximized = NO;
+            [self updateVerticalConstraints];
+            [MultitaskDockManager.shared.windowHostingView refreshFullscreenAppearance];
             [self updateWindowControls];
         }];
     } else {
@@ -357,6 +363,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
         [self updateOriginalFrame];
         [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
             self.isMaximized = YES;
+            [MultitaskDockManager.shared.windowHostingView refreshFullscreenAppearance];
             [self updateVerticalConstraints];
             
             self.view.layer.borderWidth = 0;

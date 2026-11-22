@@ -9,6 +9,7 @@ import SwiftUI
 @main
 struct LiveContainerSwiftUIApp : SwiftUI.App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @State private var fullscreenMultitaskVisible = false
     
     init() {
         let fm = FileManager()
@@ -103,6 +104,10 @@ struct LiveContainerSwiftUIApp : SwiftUI.App {
     var body: some Scene {
         WindowGroup(id: "Main") {
             LCTabView()
+                .statusBarHidden(fullscreenMultitaskVisible)
+                .onReceive(NotificationCenter.default.publisher(for: Notification.Name("LCMultitaskFullscreenChanged"))) { note in
+                    fullscreenMultitaskVisible = note.userInfo?["hidden"] as? Bool ?? false
+                }
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 .environmentObject(DataManager.shared.model)
                 .environmentObject(LCAppSortManager.shared)

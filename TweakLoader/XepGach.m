@@ -3,6 +3,7 @@
 #import "AutoClicker.h"
 #import "TriPeaksEngine.h"
 #import "TriPeaksRecognizer.h"
+#import "TriPeaksImage.h"
 #import <ReplayKit/ReplayKit.h>
 #import <CoreImage/CoreImage.h>
 #import <math.h>
@@ -82,6 +83,9 @@ static NSString *LCTPRankName(int rank) {
 @property(nonatomic) CGPoint stockPoint;
 @property(nonatomic,strong) TPScan *cardScan;
 @property(nonatomic,strong) UIButton *drawToggleButton;
+@property(nonatomic,strong) NSTimer *cardPreviewTimer;
+@property(nonatomic,strong) UIView *cardFrames;
+@property(nonatomic) CGRect stockArea;
 @end
 
 @implementation LCXepGach
@@ -142,6 +146,14 @@ static NSString *LCTPRankName(int rank) {
     self.panel.hidden=NO; self.bubble.hidden=YES;
     if(self.cardMode) [self.drawToggleButton setTitle:self.automaticDraw ? @"Tự rút: Bật" : @"Tự rút: Tắt" forState:UIControlStateNormal];
     [self layout];
+    if(self.cardMode) {
+        self.automaticDraw=YES;
+        [self.cardPreviewTimer invalidate];
+        self.cardPreviewTimer=[NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) {
+            if(!self.running && !self.busy && !self.overlay.hidden) [self refreshCardPreview];
+        }];
+        [self refreshCardPreview];
+    }
 }
 - (UIButton *)button:(NSString *)title action:(SEL)action {
     UIButton *b=[UIButton buttonWithType:UIButtonTypeSystem];
@@ -152,6 +164,22 @@ static NSString *LCTPRankName(int rank) {
 }
 - (void)buildPanel {
     UIView *root=self.overlay.rootViewController.view;
+    if(self.cardMode) {
+        self.cardFrames=[[UIView alloc] initWithFrame:root.bounds];
+        self.cardFrames.userInteractionEnabled=NO; [root insertSubview:self.cardFrames atIndex:0];
+        self.panel=[UIView new]; self.panel.backgroundColor=[UIColor.secondarySystemBackgroundColor colorWithAlphaComponent:.95];
+        self.panel.layer.cornerRadius=16; [root addSubview:self.panel];
+        self.startButton=[self button:@"▶ Bắt đầu auto" action:@selector(startCardAuto)];
+        self.startButton.frame=CGRectMake(5,3,135,38); [self.panel addSubview:self.startButton];
+        UIButton *stop=[self button:@"■ Dừng" action:@selector(stop)];
+        stop.frame=CGRectMake(140,3,75,38); [self.panel addSubview:stop];
+        self.status=[UILabel new]; self.status.font=[UIFont systemFontOfSize:10]; self.status.numberOfLines=2;
+        self.status.frame=CGRectMake(8,42,204,32); [self.panel addSubview:self.status];
+        self.status.text=@"Đang tự lấy ảnh và nhận diện vùng bài…";
+        UIPanGestureRecognizer *pan=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(movePanel:)];
+        [self.panel addGestureRecognizer:pan];
+        return;
+    }
     self.panel=[UIView new]; self.panel.backgroundColor=[UIColor.secondarySystemBackgroundColor colorWithAlphaComponent:.96];
     self.panel.layer.cornerRadius=14; [root addSubview:self.panel];
     UIStackView *stack=[UIStackView new]; stack.axis=UILayoutConstraintAxisVertical; stack.spacing=5;
@@ -189,6 +217,16 @@ static NSString *LCTPRankName(int rank) {
 }
 - (void)layout {
     CGRect available=UIEdgeInsetsInsetRect(self.overlay.rootViewController.view.bounds,self.overlay.safeAreaInsets);
+    if(self.cardMode) {
+        if(CGRectIsEmpty(self.panel.frame)) self.panel.frame=CGRectMake(available.origin.x+6,available.origin.y+6,220,80);
+        CGRect f=self.panel.frame; f.size=CGSizeMake(220,80);
+        f.origin.x=MAX(available.origin.x,MIN(f.origin.x,CGRectGetMaxX(available)-f.size.width));
+        f.origin.y=MAX(available.origin.y,MIN(f.origin.y,CGRectGetMaxY(available)-f.size.height));
+        self.panel.frame=f; self.cardFrames.frame=self.overlay.rootViewController.view.bounds;
+        [self renderCardFrames];
+        if(self.running && !CGSizeEqualToSize(self.runBounds,self.gameWindow.bounds.size)) [self stopWithMessage:@"Cửa sổ đã đổi kích thước. Bấm Bắt đầu auto lại."];
+        return;
+    }
     CGFloat width=MIN(300,MAX(160,available.size.width-12));
     if(CGRectIsEmpty(self.panel.frame)) self.panel.frame=CGRectMake(available.origin.x+6,available.origin.y+6,width,225);
     self.panel.frame=CGRectMake(MAX(available.origin.x,MIN(self.panel.frame.origin.x,CGRectGetMaxX(available)-width)),
@@ -208,15 +246,19 @@ static NSString *LCTPRankName(int rank) {
     self.panel.center=CGPointMake(self.panel.center.x+delta.x,self.panel.center.y+delta.y);
     [pan setTranslation:CGPointZero inView:view.superview]; [self layout];
 }
-- (void)minimize { self.panel.hidden=YES; self.bubble.hidden=NO; }
+- (void)minimize { if(self.cardMode) return; self.panel.hidden=YES; self.bubble.hidden=NO; }
 - (void)expand { self.panel.hidden=NO; self.bubble.hidden=YES; }
 - (void)stop { [self stopWithMessage:@"Đã dừng."]; }
 - (void)stopWithMessage:(NSString *)message {
     self.generation++; self.running=NO; self.busy=NO;
-    [self.startButton setTitle:@"Chạy" forState:UIControlStateNormal];
+    [self.startButton setTitle:self.cardMode ? @"▶ Bắt đầu auto" : @"Chạy" forState:UIControlStateNormal];
+    if(self.cardMode) { self.panel.hidden=NO; self.cardFrames.hidden=NO; }
     self.status.text=message;
 }
 - (void)close {
+    [self.cardPreviewTimer invalidate]; self.cardPreviewTimer=nil;
+    [self.cardFrames removeFromSuperview]; self.cardFrames=nil;
+    if(self.cardMode) { [self.panel removeFromSuperview]; self.panel=nil; }
     [self stop]; [self dismissPreview]; self.overlay.hidden=YES;
     [LCAutoClicker.shared setExternalAutomationActive:NO];
     self.captureGeneration++;
@@ -372,30 +414,35 @@ static NSString *LCTPRankName(int rank) {
         XGSnapshot *frame=[self captureGameWindow];
         self.latest=frame;
         if(!frame) self.captureError=@"Ảnh cửa sổ game trống. Hãy mở lại tiện ích khi game đang hiển thị.";
-        self.panel.hidden=self.running; self.bubble.hidden=!self.running;
+        self.panel.hidden=self.cardMode ? NO : self.running; self.bubble.hidden=!self.running;
         completion(frame); return;
     }
     if(self.captureStarting) {
         self.panel.hidden=YES; self.bubble.hidden=YES;
-        [self waitForSnapshotAfter:NSProcessInfo.processInfo.systemUptime attempts:30 completion:completion];
+        self.cardFrames.hidden=YES;
+        [self waitForSnapshotAfter:NSProcessInfo.processInfo.systemUptime+.15 attempts:30 completion:completion];
         return;
     }
     if(!self.capturing || !self.gameWindow) { completion(nil); return; }
     self.panel.hidden=YES; self.bubble.hidden=YES;
+    self.cardFrames.hidden=YES;
     [self waitForSnapshotAfter:NSProcessInfo.processInfo.systemUptime+.15 attempts:15 completion:completion];
 }
 - (void)waitForSnapshotAfter:(NSTimeInterval)time attempts:(int)attempts completion:(void (^)(XGSnapshot *))completion {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,100*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
         if(self.latest.timestamp>=time && self.latest && self.capturing) {
-            self.panel.hidden=self.running; self.bubble.hidden=!self.running;
+            self.panel.hidden=self.cardMode ? NO : self.running; self.bubble.hidden=!self.running;
+            self.cardFrames.hidden=NO;
             completion(self.latest);
         } else if(attempts>0 && (self.capturing || self.captureStarting) && !self.overlay.hidden) {
             [self waitForSnapshotAfter:time attempts:attempts-1 completion:completion];
         } else {
             // Some guest scenes start ReplayKit but never deliver a video frame.
             XGSnapshot *fallback=[self captureGameWindow];
+            if(fallback && !self.capturing && !self.captureStarting) { self.capturing=YES; self.directCapture=YES; }
             self.captureError=fallback ? nil : (self.captureError ?: @"Chưa nhận được khung hình game. Mở game trên màn hình, đóng PiP rồi bấm Lấy ảnh game lại.");
             self.panel.hidden=NO; self.bubble.hidden=YES; completion(fallback);
+            self.cardFrames.hidden=NO;
         }
     });
 }
@@ -694,6 +741,54 @@ static NSString *LCTPRankName(int rank) {
 
 #pragma mark - TriPeaks
 
+- (void)startCardAuto {
+    if(self.running) return;
+    [self stopWithMessage:@"Đang tự quét và căn vùng bài…"];
+    self.busy=YES; NSUInteger generation=self.generation;
+    [self snapshot:^(XGSnapshot *frame) {
+        if(generation!=self.generation || !self.cardMode || self.overlay.hidden) return;
+        self.busy=NO;
+        if(!frame) { [self stopWithMessage:self.captureError ?: @"Chưa lấy được ảnh game."]; return; }
+        self.running=YES; self.runBounds=self.gameWindow.bounds.size; self.automaticDraw=YES;
+        [self.startButton setTitle:@"Đang chạy…" forState:UIControlStateNormal];
+        [self nextCardTurn:generation];
+    }];
+}
+- (void)refreshCardPreview {
+    if(!self.cardMode || self.running || self.busy || self.overlay.hidden) return;
+    self.busy=YES; NSUInteger generation=self.generation;
+    [self snapshot:^(XGSnapshot *frame) {
+        if(generation!=self.generation) return;
+        [self readCardsInFrame:frame completion:^(TPScan *scan,NSError *error) {
+            if(generation!=self.generation) return;
+            self.busy=NO;
+            if(!scan) { self.cardScan=nil; [self renderCardFrames]; self.status.text=error.localizedDescription; return; }
+            self.status.text=[NSString stringWithFormat:@"Mục tiêu %@ · %lu lá mở · Sẵn sàng",LCTPRankName(scan.targetRank),(unsigned long)scan.cards.count];
+        }];
+    }];
+}
+- (void)renderCardFrames {
+    if(!self.cardFrames) return;
+    for(CALayer *layer in self.cardFrames.layer.sublayers.copy) [layer removeFromSuperlayer];
+    if(!self.cardScan) return;
+    CGSize size=self.gameWindow.bounds.size;
+    XGRect viewport=XGGameViewport(size.width,size.height);
+    void (^outline)(CGRect,UIColor *)=^(CGRect r,UIColor *color) {
+        if(CGRectIsEmpty(r)) return;
+        CGRect logical=CGRectMake(self.gameWindow.bounds.origin.x+(viewport.x+r.origin.x*viewport.width)*size.width,
+            self.gameWindow.bounds.origin.y+(viewport.y+r.origin.y*viewport.height)*size.height,
+            r.size.width*viewport.width*size.width,r.size.height*viewport.height*size.height);
+        CGRect rect=[self.gameWindow convertRect:logical toWindow:self.overlay];
+        CAShapeLayer *shape=[CAShapeLayer layer]; shape.path=[UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:3].CGPath;
+        shape.fillColor=UIColor.clearColor.CGColor; shape.strokeColor=color.CGColor; shape.lineWidth=1.5;
+        [self.cardFrames.layer addSublayer:shape];
+    };
+    outline(self.targetCardArea,UIColor.systemYellowColor);
+    outline(self.stockArea,UIColor.systemBlueColor);
+    for(TPOpenCard *card in self.cardScan.cards)
+        outline(card.rect,TPCanJoin(self.cardScan.targetRank,card.rank) ? UIColor.systemGreenColor : UIColor.systemOrangeColor);
+}
+
 - (void)finishCardCalibration {
     CGPoint a=self.calibrationPoints[0].CGPointValue,b=self.calibrationPoints[1].CGPointValue;
     CGRect board=CGRectMake(a.x,a.y,b.x-a.x,b.y-a.y);
@@ -744,15 +839,30 @@ static NSString *LCTPRankName(int rank) {
     if(!frame) {
         completion(nil,[NSError errorWithDomain:@"TriPeaks" code:1 userInfo:@{NSLocalizedDescriptionKey:self.captureError ?: @"Chưa nhận được ảnh game."}]); return;
     }
-    if(!self.calibrated || ![self frameMatchesWindow:frame]) {
+    if(![self frameMatchesWindow:frame]) {
         completion(nil,[NSError errorWithDomain:@"TriPeaks" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Cần lấy ảnh và căn vùng bài trước."}]); return;
     }
-    CGRect board=self.cardBoardArea,target=self.targetCardArea; CGSize size=self.cardSize;
+    NSUInteger requestGeneration=self.generation;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
         NSError *error=nil;
-        TPScan *scan=[LCTriPeaksRecognizer scanImage:frame.image.CGImage pixels:frame.pixels width:frame.width height:frame.height
-            boardArea:board targetArea:target cardSize:size error:&error];
-        dispatch_async(dispatch_get_main_queue(),^{ completion(scan,error); });
+        TPLayout detected={0}; TPScan *scan=nil;
+        CGRect board=CGRectZero,target=CGRectZero,stock=CGRectZero; CGSize size=CGSizeZero; CGPoint stockPoint=CGPointZero;
+        if(TPDetectLayout(frame.pixels.bytes,(int)frame.width,(int)frame.height,&detected)) {
+            board=CGRectMake(detected.board.x,detected.board.y,detected.board.width,detected.board.height);
+            target=CGRectIntersection(CGRectMake(0,0,1,1),CGRectInset(CGRectMake(detected.target.x,detected.target.y,detected.target.width,detected.target.height),-.01,-.008));
+            stock=CGRectMake(detected.stock.x,detected.stock.y,detected.stock.width,detected.stock.height);
+            size=CGSizeMake(detected.cardWidth,detected.cardHeight);
+            stockPoint=CGPointMake(MAX(CGRectGetMinX(stock),CGRectGetMaxX(stock)-size.width*.45),CGRectGetMidY(stock));
+            scan=[LCTriPeaksRecognizer scanImage:frame.image.CGImage pixels:frame.pixels width:frame.width height:frame.height
+                boardArea:board targetArea:target cardSize:size error:&error];
+        } else error=[NSError errorWithDomain:@"TriPeaks" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Chưa thấy bàn bài và lá mục tiêu. Mở ván bài, đóng hướng dẫn rồi thử lại."}];
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(requestGeneration!=self.generation || !self.cardMode || self.overlay.hidden) return;
+            self.cardBoardArea=board; self.targetCardArea=target; self.stockArea=stock;
+            self.stockPoint=stockPoint; self.cardSize=size; self.calibrated=scan!=nil;
+            self.cardScan=scan; [self renderCardFrames];
+            completion(scan,error);
+        });
     });
 }
 - (void)cardPreview {
@@ -802,7 +912,7 @@ static NSString *LCTPRankName(int rank) {
         [self currentCardScan:generation completion:^(TPScan *second,XGSnapshot *frame,NSError *error) {
             if(!second) { [self stopWithMessage:error.localizedDescription]; return; }
             if(![LCTriPeaksRecognizer scan:first matches:second]) { [self stopWithMessage:@"Bài đang lật hoặc nhận diện chưa ổn định. Chờ rồi Chạy lại."]; return; }
-            if(!second.cards.count) { [self stopWithMessage:@"Không còn lá mở đọc được. Kiểm tra ván đã xong hoặc Quét / Xem lại."]; return; }
+            if(!second.cards.count) { [self stopWithMessage:@"Không còn lá mở đọc được. Kiểm tra ván đã xong rồi bấm Bắt đầu auto lại."]; return; }
             TPCard cards[TP_MAX_CARDS]={0};
             for(NSUInteger i=0;i<second.cards.count;i++) cards[i]=(TPCard){second.cards[i].rank,true,0};
             NSData *input=[NSData dataWithBytes:cards length:sizeof(cards)];
@@ -858,7 +968,7 @@ static NSString *LCTPRankName(int rank) {
                 [self verifyCardTarget:wanted previous:previous generation:generation attempts:attempts-1];
             });
         } else {
-            [self stopWithMessage:@"Lá mục tiêu chưa đổi đúng hoặc ván đã kết thúc. Đã dừng; kiểm tra game và Quét / Xem trước khi chạy lại."];
+            [self stopWithMessage:@"Lá mục tiêu chưa đổi đúng hoặc ván đã kết thúc. Đã dừng; kiểm tra game rồi bấm Bắt đầu auto lại."];
         }
     }];
 }
