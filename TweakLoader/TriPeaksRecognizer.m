@@ -139,6 +139,12 @@ static int TPUniqueRank(unsigned mask) {
 }
 static int TPReadFaceRank(CGImageRef image,NSData *pixels,NSInteger width,NSInteger height,CGRect face,float minimumConfidence,NSError **error) {
     if(error) *error=nil;
+    // This game's fixed central font is more reliable than a language OCR
+    // model for isolated ranks. Require a close, unambiguous glyph match;
+    // unsupported ranks (including J) and uncertain matches still use Vision.
+    int matched=TPMatchRank(pixels.bytes,(int)width,(int)height,
+        (TPRect){face.origin.x,face.origin.y,face.size.width,face.size.height});
+    if(matched) return matched;
     CGRect corner=CGRectMake(face.origin.x+face.size.width*.065,face.origin.y+face.size.height*.035,
         face.size.width*.34,face.size.height*.29);
     NSArray<TPRankObservation *> *observations=TPRecognize(image,corner,YES,error);

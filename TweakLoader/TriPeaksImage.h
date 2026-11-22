@@ -13,3 +13,5 @@ int TPRegionChanged(const uint8_t *before,const uint8_t *after,int width,int hei
 // Validate a Vision 6/9 result from the position of the digit's enclosed hole.
 // Returns 0 if the glyph is cropped, has multiple holes, or remains ambiguous.
 int TPReadSixNine(const uint8_t *rgba,int width,int height,TPRect face);
+// Game-font central-glyph match; 0 means unsupported/ambiguous (use OCR).
+int TPMatchRank(const uint8_t *rgba,int width,int height,TPRect face);

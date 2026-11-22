@@ -55,6 +55,9 @@ static void testSixNineShapes(void) {
     assert(TPReadSixNine(nine,100,240,face)==9);
     assert(TPReadSixNine(eight,100,240,face)==0);
     memset(six,255,sizeof(six)); assert(TPReadSixNine(six,100,240,face)==0);
+    assert(TPMatchRank(six,100,240,face)==0); // blank must never be a rank
+    fill(six,100,0,0,100,240,140,70,180);
+    assert(TPMatchRank(six,100,240,face)==0); // purple back must never be a rank
 }
 int main(int argc,char **argv) {
     testAutomaticLayout();

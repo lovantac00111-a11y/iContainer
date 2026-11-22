@@ -1,6 +1,63 @@
 #include "TriPeaksImage.h"
+#include "TriPeaksRankTemplates.h"
 #include <stdlib.h>
 #include <math.h>
+
+int TPMatchRank(const uint8_t *rgba,int width,int height,TPRect face) {
+    if(!rgba || width<=0 || height<=0 || width>8192 || height>8192 ||
+       !isfinite(face.x+face.y+face.width+face.height) || face.x<0 || face.y<0 ||
+       face.width<=0 || face.height<=0 || face.x+face.width>1 || face.y+face.height>1) return 0;
+    int left=(int)((face.x+face.width*.04)*width),top=(int)((face.y+face.height*.32)*height);
+    int w=(int)(face.width*.92*width),h=(int)(face.height*.62*height);
+    if(w<10 || h<14 || left+w>width || top+h>height) return 0;
+    size_t size=(size_t)w*h;
+    int *labels=calloc(size,sizeof(int)),*counts=calloc(size+1,sizeof(int)),*queue=malloc(size*sizeof(int));
+    if(!labels || !counts || !queue) { free(labels);free(counts);free(queue);return 0; }
+    int light=0;
+    for(int y=0;y<h;y++) for(int x=0;x<w;x++) {
+        const uint8_t *p=rgba+((size_t)(top+y)*width+left+x)*4;
+        if(p[0]>175 && p[1]>175 && p[2]>175) light++;
+        labels[y*w+x]=(p[3]>100 && (p[0]<140 || p[1]<140 || p[2]<140)) ? -1 : 0;
+    }
+    int components=0,largest=0;
+    for(int start=0;start<w*h;start++) if(labels[start]==-1) {
+        int head=0,tail=1; components++; queue[0]=start; labels[start]=components;
+        while(head<tail) {
+            int pos=queue[head++],x=pos%w,y=pos/w;
+            int ns[4]={x>0 ? pos-1:-1,x+1<w ? pos+1:-1,y>0 ? pos-w:-1,y+1<h ? pos+w:-1};
+            for(int i=0;i<4;i++) if(ns[i]>=0 && labels[ns[i]]==-1) { labels[ns[i]]=components; queue[tail++]=ns[i]; }
+        }
+        counts[components]=tail; if(tail>largest) largest=tail;
+    }
+    int x0=w,y0=h,x1=0,y1=0;
+    for(int y=0;y<h;y++) for(int x=0;x<w;x++) if(labels[y*w+x]>0 && counts[labels[y*w+x]]*100>=largest*15) {
+        if(x<x0) x0=x; if(x>x1) x1=x; if(y<y0) y0=y; if(y>y1) y1=y;
+    }
+    int result=0;
+    if(largest>=12 && light>(int)size*4/10 && x0>0 && y0>0 && x1<w-1 && y1<h-1 && x1-x0>=3 && y1-y0>=8) {
+        int bw=x1-x0+1,bh=y1-y0+1;
+        uint32_t rows[48]={0};
+        for(int y=0;y<48;y++) for(int x=0;x<32;x++) {
+            int sx=x0+(2*x+1)*bw/64,sy=y0+(2*y+1)*bh/96;
+            int label=labels[sy*w+sx];
+            if(label>0 && counts[label]*100>=largest*15) rows[y]|=UINT32_C(1)<<x;
+        }
+        double aspect=(double)bw/bh,best=10,second=10;
+        for(size_t i=0;i<sizeof(TPRankTemplates)/sizeof(TPRankTemplates[0]);i++) {
+            const TPRankTemplate *t=&TPRankTemplates[i]; int differences=0;
+            for(int y=0;y<48;y++) {
+                uint32_t bits=rows[y]^t->rows[y];
+                while(bits) { differences++; bits&=bits-1; }
+            }
+            double score=differences/(32.0*48)+fabs(aspect-t->aspect)*.12;
+            if(score<best) { second=best;best=score;result=t->rank; }
+            else if(score<second) second=score;
+        }
+        if(best>.13 || second-best<.025) result=0;
+        if((result==6 || result==9) && TPReadSixNine(rgba,width,height,face)!=result) result=0;
+    }
+    free(labels);free(counts);free(queue);return result;
+}
 
 int TPReadSixNine(const uint8_t *rgba,int width,int height,TPRect face) {
     if(!rgba || width<=0 || height<=0 || width>8192 || height>8192 ||
