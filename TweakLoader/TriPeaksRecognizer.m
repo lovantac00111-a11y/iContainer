@@ -121,7 +121,7 @@ static NSArray<TPRankObservation *> *TPRecognize(CGImageRef image,CGRect area,NS
     }
     return recognized;
 }
-static int TPReadFaceRank(CGImageRef image,CGRect face,float minimumConfidence,NSError **error) {
+static int TPReadFaceRank(CGImageRef image,NSData *pixels,NSInteger width,NSInteger height,CGRect face,float minimumConfidence,NSError **error) {
     CGRect corner=CGRectMake(face.origin.x+face.size.width*.065,face.origin.y+face.size.height*.035,
         face.size.width*.34,face.size.height*.29);
     NSArray<TPRankObservation *> *observations=TPRecognize(image,corner,error);
@@ -132,6 +132,15 @@ static int TPReadFaceRank(CGImageRef image,CGRect face,float minimumConfidence,N
         if(!rank || observation.confidence<minimumConfidence) continue;
         if(result && result!=rank) { if(error) *error=TPError(@"Các ký tự hạng bài không nhất quán. Quét lại."); return 0; }
         result=rank;
+    }
+    if(result==6 || result==9) {
+        int shape=TPReadSixNine(pixels.bytes,(int)width,(int)height,(TPRect){face.origin.x,face.origin.y,face.size.width,face.size.height});
+        if(!shape) {
+            if(error) *error=TPError(@"Chưa phân biệt chắc chắn số 6 và 9. Chờ ảnh rõ rồi quét lại.");
+            return 0;
+        }
+        if(shape!=result) NSLog(@"[TriPeaks] Corrected OCR %d to %d from rank loop position",result,shape);
+        result=shape;
     }
     if(!result) {
         for(TPRankObservation *observation in observations)
@@ -150,14 +159,14 @@ static int TPReadFaceRank(CGImageRef image,CGRect face,float minimumConfidence,N
     TPRect faces[TP_MAX_CARDS];
     int targetCount=TPFindFaces(pixels.bytes,(int)width,(int)height,(TPRect){target.origin.x,target.origin.y,target.size.width,target.size.height},cardSize.width,cardSize.height,faces,TP_MAX_CARDS);
     if(targetCount!=1) { if(error) *error=TPError(@"Cần thấy đủ một mặt lá bài trong vùng mục tiêu. Căn lại vùng."); return nil; }
-    int targetRank=TPReadFaceRank(image,CGRectMake(faces[0].x,faces[0].y,faces[0].width,faces[0].height),.75,error);
+    int targetRank=TPReadFaceRank(image,pixels,width,height,CGRectMake(faces[0].x,faces[0].y,faces[0].width,faces[0].height),.75,error);
     if(!targetRank) return nil;
     int count=TPFindFaces(pixels.bytes,(int)width,(int)height,(TPRect){board.origin.x,board.origin.y,board.size.width,board.size.height},cardSize.width,cardSize.height,faces,TP_MAX_CARDS);
     if(count<0) { if(error) *error=TPError(@"Không tách được các mặt bài. Kiểm tra vùng bàn và kích thước lá."); return nil; }
     NSMutableArray<TPOpenCard *> *cards=[NSMutableArray new];
     for(int i=0;i<count;i++) {
         CGRect rect=CGRectMake(faces[i].x,faces[i].y,faces[i].width,faces[i].height);
-        int rank=TPReadFaceRank(image,rect,.8,error);
+        int rank=TPReadFaceRank(image,pixels,width,height,rect,.8,error);
         if(!rank) return nil;
         TPOpenCard *card=[TPOpenCard new]; card.rank=rank; card.rect=rect; [cards addObject:card];
     }

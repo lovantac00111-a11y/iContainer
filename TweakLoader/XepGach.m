@@ -907,12 +907,10 @@ static NSString *LCTPRankName(int rank) {
 - (void)nextCardTurn:(NSUInteger)generation {
     if(![self canRun:generation]) return;
     self.status.text=@"Đang đọc bài và tìm chuỗi nối K ↔ A…";
-    [self currentCardScan:generation completion:^(TPScan *first,XGSnapshot *unused,NSError *firstError) {
-        if(!first) { [self stopWithMessage:firstError.localizedDescription]; return; }
-        [self currentCardScan:generation completion:^(TPScan *second,XGSnapshot *frame,NSError *error) {
-            if(!second) { [self stopWithMessage:error.localizedDescription]; return; }
-            if(![LCTriPeaksRecognizer scan:first matches:second]) { [self stopWithMessage:@"Bài đang lật hoặc nhận diện chưa ổn định. Chờ rồi Chạy lại."]; return; }
-            if(!second.cards.count) { [self stopWithMessage:@"Không còn lá mở đọc được. Kiểm tra ván đã xong rồi bấm Bắt đầu auto lại."]; return; }
+    [self stableCardScan:nil generation:generation attempts:6 completion:^(TPScan *second,XGSnapshot *frame,NSError *error) {
+            if(!second) { [self stopWithMessage:error.localizedDescription ?: @"Chưa đọc ổn định bàn bài. Đã dừng."]; return; }
+            // No exposed card is also a valid no-move state. Let the solver
+            // request one stock draw, then read the resulting board again.
             TPCard cards[TP_MAX_CARDS]={0};
             for(NSUInteger i=0;i<second.cards.count;i++) cards[i]=(TPCard){second.cards[i].rank,true,0};
             NSData *input=[NSData dataWithBytes:cards length:sizeof(cards)];
@@ -922,53 +920,104 @@ static NSString *LCTPRankName(int rank) {
                     if([self canRun:generation]) [self performCardChoice:choice scan:second generation:generation];
                 });
             });
-        }];
+    }];
+}
+- (void)stableCardScan:(TPScan *)previous generation:(NSUInteger)generation attempts:(int)attempts
+            completion:(void (^)(TPScan *,XGSnapshot *,NSError *))completion {
+    if(![self canRun:generation]) return;
+    [self currentCardScan:generation completion:^(TPScan *scan,XGSnapshot *frame,NSError *error) {
+        if(scan && previous && [LCTriPeaksRecognizer scan:previous matches:scan]) { completion(scan,frame,nil); return; }
+        if(attempts<=0) { completion(nil,frame,error); return; }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+            [self stableCardScan:scan generation:generation attempts:attempts-1 completion:completion];
+        });
     }];
 }
 - (void)performCardChoice:(TPChoice)choice scan:(TPScan *)expected generation:(NSUInteger)generation {
     [self currentCardScan:generation completion:^(TPScan *fresh,XGSnapshot *frame,NSError *error) {
         if(!fresh || ![LCTriPeaksRecognizer scan:fresh matches:expected]) {
-            [self stopWithMessage:error.localizedDescription ?: @"Bài đã đổi trong lúc tính. Đã dừng trước khi bấm."]; return;
+            // Never execute a choice against a stale board. Rescan and replan
+            // instead of continuing the previously predicted chain.
+            [self nextCardTurn:generation]; return;
         }
         BOOL draw=choice.firstIndex<0;
-        if(draw && !self.automaticDraw) { [self stopWithMessage:@"Không có lá nối được. Rút bài thủ công hoặc bật Tự rút bài úp."]; return; }
-        if(draw && ![LCTriPeaksRecognizer stockBackVisibleInPixels:frame.pixels width:frame.width height:frame.height point:self.stockPoint]) {
-            [self stopWithMessage:@"Không thấy bài úp ở chồng rút. Đã dừng; không bấm mua thêm hoặc vạn năng."]; return;
-        }
         CGPoint normalized=self.stockPoint; int wanted=0;
+        if(draw) {
+            for(TPOpenCard *card in fresh.cards) if(TPCanJoin(fresh.targetRank,card.rank)) {
+                [self nextCardTurn:generation]; return;
+            }
+            if(![self stockTapPointInFrame:frame point:&normalized]) {
+                [self stopWithMessage:@"Không còn thấy lá bài úp trong vùng rút. Auto đã dừng."]; return;
+            }
+        }
         if(!draw) {
             if((NSUInteger)choice.firstIndex>=expected.cards.count) { [self stop]; return; }
             TPOpenCard *card=expected.cards[choice.firstIndex];
             if(!TPCanJoin(fresh.targetRank,card.rank)) { [self stop]; return; }
-            wanted=card.rank; normalized=CGPointMake(CGRectGetMidX(card.rect),CGRectGetMidY(card.rect));
+            wanted=card.rank;
+            normalized=CGPointMake(CGRectGetMidX(card.rect),CGRectGetMidY(card.rect));
         }
         CGSize size=self.gameWindow.bounds.size; XGRect viewport=XGGameViewport(size.width,size.height);
         CGPoint point=CGPointMake(self.gameWindow.bounds.origin.x+(viewport.x+normalized.x*viewport.width)*size.width,
             self.gameWindow.bounds.origin.y+(viewport.y+normalized.y*viewport.height)*size.height);
         [self minimize];
-        self.status.text=draw ? @"Đang rút một lá bài úp…" : [NSString stringWithFormat:@"%@ → %@ · chuỗi nhìn thấy %d lá",LCTPRankName(fresh.targetRank),LCTPRankName(wanted),choice.chainLength];
+        CGRect beforeStock=self.stockArea;
+        self.status.text=draw ? @"Không có lá nối được · Rút 1 lá rồi tính lại…" : [NSString stringWithFormat:@"%@ → %@ · chuỗi nhìn thấy %d lá",LCTPRankName(fresh.targetRank),LCTPRankName(wanted),choice.chainLength];
         [LCAutoClicker.shared tapInWindow:self.gameWindow point:point shouldCancel:^BOOL { return ![self canRun:generation]; }
             completion:^(NSError *touchError) {
                 if(![self canRun:generation]) return;
                 if(touchError) { [self stopWithMessage:touchError.localizedDescription]; return; }
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
-                    [self verifyCardTarget:wanted previous:fresh.targetRank generation:generation attempts:3];
+                    [self verifyCardMoveFrom:fresh frame:frame stock:beforeStock draw:draw observation:nil observedFrame:nil generation:generation attempts:10];
                 });
             }];
     }];
 }
-- (void)verifyCardTarget:(int)wanted previous:(int)previous generation:(NSUInteger)generation attempts:(int)attempts {
+- (BOOL)stockTapPointInFrame:(XGSnapshot *)frame point:(CGPoint *)point {
+    CGRect stock=self.stockArea;
+    if(!frame || CGRectIsEmpty(stock) || !CGRectContainsRect(CGRectMake(0,0,1,1),stock)) return NO;
+    if(CGRectContainsPoint(stock,self.stockPoint) &&
+       [LCTriPeaksRecognizer stockBackVisibleInPixels:frame.pixels width:frame.width height:frame.height point:self.stockPoint]) {
+        *point=self.stockPoint; return YES;
+    }
+    // A logo/highlight may cover the card's center. Find another confirmed
+    // purple patch on the rightmost stock card, staying inside the drawn box.
+    CGFloat width=MIN(stock.size.width,self.cardSize.width);
+    for(int row=0;row<3;row++) for(int col=0;col<5;col++) {
+        CGPoint candidate=CGPointMake(CGRectGetMaxX(stock)-width*(.25+col*.1),
+            stock.origin.y+stock.size.height*(.35+row*.15));
+        if(CGRectContainsPoint(stock,candidate) &&
+           [LCTriPeaksRecognizer stockBackVisibleInPixels:frame.pixels width:frame.width height:frame.height point:candidate]) {
+            *point=candidate; return YES;
+        }
+    }
+    return NO;
+}
+- (void)verifyCardMoveFrom:(TPScan *)before frame:(XGSnapshot *)beforeFrame stock:(CGRect)beforeStock
+                     draw:(BOOL)draw observation:(TPScan *)observation observedFrame:(XGSnapshot *)observedFrame
+               generation:(NSUInteger)generation attempts:(int)attempts {
     if(![self canRun:generation]) return;
+    self.status.text=@"Đang chờ bài ổn định để tính nước đi mới…";
     [self currentCardScan:generation completion:^(TPScan *scan,XGSnapshot *frame,NSError *error) {
-        BOOL correct=scan && (wanted ? scan.targetRank==wanted : scan.targetRank!=previous);
-        if(correct) {
+        BOOL stable=scan && observation && [LCTriPeaksRecognizer scan:observation matches:scan];
+        BOOL changed=scan && ![LCTriPeaksRecognizer scan:before matches:scan];
+        if(draw && stable && !changed && !CGRectIsEmpty(beforeStock) &&
+           beforeFrame.width==frame.width && beforeFrame.height==frame.height &&
+           observedFrame.width==frame.width && observedFrame.height==frame.height) {
+            TPRect stock={beforeStock.origin.x,beforeStock.origin.y,beforeStock.size.width,beforeStock.size.height};
+            // Drawing can produce the same rank. Require a changed stock image
+            // that has itself settled, rather than repeatedly tapping a frozen frame.
+            changed=TPRegionChanged(beforeFrame.pixels.bytes,frame.pixels.bytes,(int)frame.width,(int)frame.height,stock) &&
+                !TPRegionChanged(observedFrame.pixels.bytes,frame.pixels.bytes,(int)frame.width,(int)frame.height,stock);
+        }
+        if(stable && changed) {
             self.cardScan=scan; [self nextCardTurn:generation];
         } else if(attempts>0) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
-                [self verifyCardTarget:wanted previous:previous generation:generation attempts:attempts-1];
+                [self verifyCardMoveFrom:before frame:beforeFrame stock:beforeStock draw:draw observation:scan observedFrame:frame generation:generation attempts:attempts-1];
             });
         } else {
-            [self stopWithMessage:@"Lá mục tiêu chưa đổi đúng hoặc ván đã kết thúc. Đã dừng; kiểm tra game rồi bấm Bắt đầu auto lại."];
+            [self stopWithMessage:error.localizedDescription ?: @"Chưa xác nhận game đã nhận cú bấm hoặc bàn chưa ổn định. Đã dừng để tránh bấm lặp; kiểm tra game rồi Bắt đầu auto lại."];
         }
     }];
 }

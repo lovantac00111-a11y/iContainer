@@ -26,8 +26,40 @@ static void testAutomaticLayout(void) {
         free(image);
     }
 }
+static void testStockChanges(void) {
+    uint8_t before[100*200*4]={0},after[100*200*4]={0};
+    TPRect stock={.1,.8,.6,.15};
+    fill(before,100,10,160,60,30,140,70,180);
+    memcpy(after,before,sizeof(before));
+    assert(!TPRegionChanged(before,after,100,200,stock)); // frozen frame
+    fill(after,100,20,20,20,20,255,255,255);
+    assert(!TPRegionChanged(before,after,100,200,stock)); // animation elsewhere
+    fill(after,100,10,160,60,30,145,75,185);
+    assert(!TPRegionChanged(before,after,100,200,stock)); // small color noise
+    fill(after,100,10,160,5,30,0,90,0);
+    assert(TPRegionChanged(before,after,100,200,stock)); // deck shrinks, rank can repeat
+    assert(!TPRegionChanged(after,after,100,200,stock)); // new deck has settled
+    assert(!TPRegionChanged(before,after,100,200,(TPRect){.9,.9,.3,.3}));
+}
+static void testSixNineShapes(void) {
+    uint8_t six[100*240*4],nine[100*240*4],eight[100*240*4];
+    memset(six,255,sizeof(six)); memset(nine,255,sizeof(nine)); memset(eight,255,sizeof(eight));
+    fill(six,100,12,20,4,46,0,0,0);
+    fill(six,100,12,43,20,23,0,0,0); fill(six,100,16,47,12,15,255,255,255);
+    for(int y=20;y<66;y++) for(int x=12;x<32;x++)
+        memcpy(nine+((size_t)y*100+x)*4,six+((size_t)(85-y)*100+43-x)*4,4);
+    fill(eight,100,12,20,20,46,0,0,0);
+    fill(eight,100,16,24,12,16,255,255,255); fill(eight,100,16,46,12,16,255,255,255);
+    TPRect face={0,0,1,1};
+    assert(TPReadSixNine(six,100,240,face)==6);
+    assert(TPReadSixNine(nine,100,240,face)==9);
+    assert(TPReadSixNine(eight,100,240,face)==0);
+    memset(six,255,sizeof(six)); assert(TPReadSixNine(six,100,240,face)==0);
+}
 int main(int argc,char **argv) {
     testAutomaticLayout();
+    testStockChanges();
+    testSixNineShapes();
     uint8_t image[200*400*4]={0}; TPRect faces[52];
     TPRect all={0,0,1,1};
     assert(TPFindFaces(image,200,400,all,.2,.15,faces,52)==0);

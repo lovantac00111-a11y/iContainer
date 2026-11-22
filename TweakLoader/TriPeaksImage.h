@@ -8,3 +8,8 @@ typedef struct { TPRect board,target,stock; double cardWidth,cardHeight; } TPLay
 // Detect the bottom-right target and purple stock in this game's TriPeaks layout.
 // Returns 0 for a menu, ambiguous layout, or missing target. Never infers ranks.
 int TPDetectLayout(const uint8_t *rgba,int width,int height,TPLayout *layout);
+// Detect a visible stock change even when drawing produces the same rank.
+int TPRegionChanged(const uint8_t *before,const uint8_t *after,int width,int height,TPRect region);
+// Validate a Vision 6/9 result from the position of the digit's enclosed hole.
+// Returns 0 if the glyph is cropped, has multiple holes, or remains ambiguous.
+int TPReadSixNine(const uint8_t *rgba,int width,int height,TPRect face);

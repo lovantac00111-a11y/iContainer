@@ -6,6 +6,22 @@
 #import "../TweakLoader/TriPeaksImage.h"
 #include <assert.h>
 
+static void testSixNineFixture(NSURL *folder) {
+    NSURL *url=[folder URLByAppendingPathComponent:@"tripeaks-six-nine.png"];
+    CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)url,NULL); assert(source);
+    CGImageRef image=CGImageSourceCreateImageAtIndex(source,0,NULL); CFRelease(source); assert(image);
+    size_t w=CGImageGetWidth(image),h=CGImageGetHeight(image);
+    NSMutableData *data=[NSMutableData dataWithLength:w*h*4];
+    CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
+    CGContextRef context=CGBitmapContextCreate(data.mutableBytes,w,h,8,w*4,rgb,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(rgb); assert(context);
+    CGContextDrawImage(context,CGRectMake(0,0,w,h),image); CGContextRelease(context); CGImageRelease(image);
+    // Actual 9, 6, 9 faces cropped from the reported screenshot.
+    assert(TPReadSixNine(data.bytes,(int)w,(int)h,(TPRect){4.0/w,4.0/h,88.0/w,116.0/h})==9);
+    assert(TPReadSixNine(data.bytes,(int)w,(int)h,(TPRect){96.0/w,4.0/h,88.0/w,116.0/h})==6);
+    assert(TPReadSixNine(data.bytes,(int)w,(int)h,(TPRect){188.0/w,4.0/h,86.0/w,117.0/h})==9);
+}
+
 int main(int argc,const char *argv[]) {
     @autoreleasepool {
         if(argc!=2) { fprintf(stderr,"Usage: tripeaks-vision-tests level1.png\n"); return 2; }
@@ -14,6 +30,7 @@ int main(int argc,const char *argv[]) {
             boardArea:CGRectZero targetArea:CGRectZero cardSize:CGSizeZero error:&invalidError];
         assert(!invalid && invalidError);
         NSURL *url=[NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]];
+        testSixNineFixture(url.URLByDeletingLastPathComponent);
         CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)url,NULL);
         assert(source);
         CGImageRef original=CGImageSourceCreateImageAtIndex(source,0,NULL); CFRelease(source);

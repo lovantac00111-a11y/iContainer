@@ -35,6 +35,12 @@ int main(void) {
     assert(TPChooseMove(0,example,1,1000).firstIndex==-1);
     assert(TPChooseMove(1,NULL,1,1000).firstIndex==-1);
     assert(TPChooseMove(1,example,53,1000).firstIndex==-1);
+    // No move requests a stock draw; reevaluate immediately with the drawn rank.
+    TPCard noJoin[]={{9,true,0},{3,true,0},{8,true,0}};
+    assert(TPChooseMove(5,noJoin,3,1000).firstIndex==-1);
+    assert(TPChooseMove(5,noJoin,0,1000).firstIndex==-1);
+    move=TPChooseMove(9,noJoin,3,1000);
+    assert(move.firstIndex==2 && noJoin[move.firstIndex].rank==8);
     // Exhaustive independent oracle on randomized small visible/hidden boards.
     srand(1901);
     for(int trial=0;trial<500;trial++) {

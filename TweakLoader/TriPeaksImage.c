@@ -2,6 +2,74 @@
 #include <stdlib.h>
 #include <math.h>
 
+int TPReadSixNine(const uint8_t *rgba,int width,int height,TPRect face) {
+    if(!rgba || width<=0 || height<=0 || width>8192 || height>8192 ||
+       !isfinite(face.x+face.y+face.width+face.height) || face.x<0 || face.y<0 ||
+       face.width<=0 || face.height<=0 || face.x+face.width>1 || face.y+face.height>1) return 0;
+    int left=(int)((face.x+face.width*.065)*width),top=(int)((face.y+face.height*.035)*height);
+    int w=(int)(face.width*.34*width),h=(int)(face.height*.29*height);
+    if(w<5 || h<7 || left+w>width || top+h>height) return 0;
+    size_t size=(size_t)w*h;
+    uint8_t *ink=calloc(size,1),*visited=calloc(size,1); int *queue=malloc(size*sizeof(int));
+    if(!ink || !visited || !queue) { free(ink); free(visited); free(queue); return 0; }
+    for(int y=0;y<h;y++) for(int x=0;x<w;x++) {
+        const uint8_t *p=rgba+((size_t)(top+y)*width+left+x)*4;
+        ink[y*w+x]=(uint8_t)(p[3]>100 && (p[0]<140 || p[1]<140 || p[2]<140));
+    }
+    int best=0,x0=0,y0=0,x1=0,y1=0;
+    for(int start=0;start<w*h;start++) if(ink[start] && !visited[start]) {
+        int head=0,tail=1,l=w,t=h,r=0,b=0; queue[0]=start; visited[start]=1;
+        while(head<tail) {
+            int pos=queue[head++],x=pos%w,y=pos/w;
+            if(x<l) l=x; if(x>r) r=x; if(y<t) t=y; if(y>b) b=y;
+            int ns[4]={x>0 ? pos-1:-1,x+1<w ? pos+1:-1,y>0 ? pos-w:-1,y+1<h ? pos+w:-1};
+            for(int i=0;i<4;i++) if(ns[i]>=0 && ink[ns[i]] && !visited[ns[i]]) { visited[ns[i]]=1; queue[tail++]=ns[i]; }
+        }
+        if(tail>best) { best=tail; x0=l;y0=t;x1=r;y1=b; }
+    }
+    int result=0;
+    if(best>=8 && x1-x0>=3 && y1-y0>=5 && x0>0 && y0>0 && x1<w-1 && y1<h-1) {
+        for(size_t i=0;i<size;i++) visited[i]=0;
+        int largest=0,second=0; double center=0;
+        for(int y=y0;y<=y1;y++) for(int x=x0;x<=x1;x++) {
+            int start=y*w+x; if(ink[start] || visited[start]) continue;
+            int head=0,tail=1,border=0; double sum=0; queue[0]=start; visited[start]=1;
+            while(head<tail) {
+                int pos=queue[head++],px=pos%w,py=pos/w; sum+=py;
+                if(px==x0 || px==x1 || py==y0 || py==y1) border=1;
+                int ns[4]={px>x0 ? pos-1:-1,px<x1 ? pos+1:-1,py>y0 ? pos-w:-1,py<y1 ? pos+w:-1};
+                for(int i=0;i<4;i++) if(ns[i]>=0 && !ink[ns[i]] && !visited[ns[i]]) { visited[ns[i]]=1; queue[tail++]=ns[i]; }
+            }
+            if(!border && tail>=2) {
+                if(tail>largest) { second=largest; largest=tail; center=sum/tail; }
+                else if(tail>second) second=tail;
+            }
+        }
+        if(largest>=2 && largest>second*3) {
+            double position=(center-y0)/(y1-y0);
+            if(position>.55) result=6;
+            else if(position<.45) result=9;
+        }
+    }
+    free(ink); free(visited); free(queue); return result;
+}
+
+int TPRegionChanged(const uint8_t *before,const uint8_t *after,int width,int height,TPRect region) {
+    if(!before || !after || width<=0 || height<=0 || width>8192 || height>8192 ||
+       !isfinite(region.x+region.y+region.width+region.height) || region.x<0 || region.y<0 ||
+       region.width<=0 || region.height<=0 || region.x+region.width>1 || region.y+region.height>1) return 0;
+    int changed=0,total=0,step=width/300; if(step<1) step=1;
+    for(int y=(int)(region.y*height);y<(int)((region.y+region.height)*height);y+=step)
+        for(int x=(int)(region.x*width);x<(int)((region.x+region.width)*width);x+=step) {
+            size_t pos=((size_t)y*width+x)*4;
+            int delta=0;
+            for(int c=0;c<3;c++) { int d=abs((int)before[pos+c]-after[pos+c]); if(d>delta) delta=d; }
+            if(delta>=32) changed++;
+            total++;
+        }
+    return total>=20 && changed>total/100;
+}
+
 int TPDetectLayout(const uint8_t *rgba,int width,int height,TPLayout *layout) {
     if(!rgba || !layout || width<100 || height<200 || width>8192 || height>8192) return 0;
     TPRect target={0}; int found=0;
