@@ -15,3 +15,10 @@ int TPRegionChanged(const uint8_t *before,const uint8_t *after,int width,int hei
 int TPReadSixNine(const uint8_t *rgba,int width,int height,TPRect face);
 // Game-font central-glyph match; 0 means unsupported/ambiguous (use OCR).
 int TPMatchRank(const uint8_t *rgba,int width,int height,TPRect face);
+// Requires the WINNER title, red exit and enabled gold next-level buttons.
+// Does not recognize purchase/retry dialogs. Output is normalized top-left.
+int TPDetectVictory(const uint8_t *rgba,int width,int height,TPRect *nextButton);
+int TPFindWildTarget(const uint8_t *rgba,int width,int height,TPRect region,TPRect *face);
+typedef enum { TP_DIALOG_NONE,TP_DIALOG_WIN,TP_DIALOG_GIVE_UP,TP_DIALOG_LOSE } TPDialogKind;
+// Returns the recognized dialog and only its authorized continue/give-up button.
+TPDialogKind TPDetectDialog(const uint8_t *rgba,int width,int height,TPRect *button);

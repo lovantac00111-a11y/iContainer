@@ -8,7 +8,7 @@ static int oracle(int target,const TPCard *cards,int count,unsigned used) {
     for(int i=0;i<count;i++) if(!(used & (1u<<i)) && cards[i].exposed) {
         int rank=cards[i].rank;
         // Independent modular-rank rule, including A/K wrap.
-        if(rank<1 || rank>13 || ((rank-target+13)%13!=1 && (target-rank+13)%13!=1)) continue;
+        if(rank<1 || rank>13 || (target!=TP_RANK_WILD && (rank-target+13)%13!=1 && (target-rank+13)%13!=1)) continue;
         int length=1+oracle(rank,cards,count,used | (1u<<i));
         if(length>best) best=length;
     }
@@ -19,6 +19,11 @@ int main(void) {
     assert(TPCanJoin(1,2) && TPCanJoin(12,13));
     assert(!TPCanJoin(1,1) && !TPCanJoin(0,1) && !TPCanJoin(13,14));
     assert(!TPCanJoin(4,6));
+    for(int rank=1;rank<=13;rank++) assert(TPCanJoin(TP_RANK_WILD,rank));
+    assert(!TPCanJoin(TP_RANK_WILD,0) && !TPCanJoin(TP_RANK_WILD,TP_RANK_WILD));
+    TPCard wildStart[]={{7,true,0},{9,true,0},{10,true,0},{11,true,0},{0,true,0}};
+    TPChoice wildMove=TPChooseMove(TP_RANK_WILD,wildStart,5,10000);
+    assert(wildMove.firstIndex==1 && wildMove.chainLength==3);
     TPCard example[]={{1,true,0}};
     TPChoice move=TPChooseMove(13,example,1,1000);
     assert(move.firstIndex==0 && move.chainLength==1);
@@ -44,7 +49,7 @@ int main(void) {
     // Exhaustive independent oracle on randomized small visible/hidden boards.
     srand(1901);
     for(int trial=0;trial<500;trial++) {
-        TPCard cards[9]; int target=1+rand()%13, count=1+rand()%9;
+        TPCard cards[9]; int target=1+rand()%14, count=1+rand()%9;
         for(int i=0;i<count;i++) cards[i]=(TPCard){1+rand()%13,rand()%5!=0,rand()%3};
         move=TPChooseMove(target,cards,count,100000);
         int best=oracle(target,cards,count,0);

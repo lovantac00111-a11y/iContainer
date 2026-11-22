@@ -141,7 +141,7 @@ static int TPReadFaceRank(CGImageRef image,NSData *pixels,NSInteger width,NSInte
     if(error) *error=nil;
     // This game's fixed central font is more reliable than a language OCR
     // model for isolated ranks. Require a close, unambiguous glyph match;
-    // unsupported ranks (including J) and uncertain matches still use Vision.
+    // unrecognized fonts and uncertain matches still use Vision.
     int matched=TPMatchRank(pixels.bytes,(int)width,(int)height,
         (TPRect){face.origin.x,face.origin.y,face.size.width,face.size.height});
     if(matched) return matched;
@@ -190,9 +190,15 @@ static int TPReadFaceRank(CGImageRef image,NSData *pixels,NSInteger width,NSInte
        !isfinite(cardSize.width+cardSize.height) || cardSize.width<=0 || cardSize.height<=0 ||
        !TPValidRegion(board) || !TPValidRegion(target)) { if(error) *error=TPError(@"Ảnh bài, vùng đọc hoặc kích thước lá chưa hợp lệ."); return nil; }
     TPRect faces[TP_MAX_CARDS];
-    int targetCount=TPFindFaces(pixels.bytes,(int)width,(int)height,(TPRect){target.origin.x,target.origin.y,target.size.width,target.size.height},cardSize.width,cardSize.height,faces,TP_MAX_CARDS);
-    if(targetCount!=1) { if(error) *error=TPError(@"Cần thấy đủ một mặt lá bài trong vùng mục tiêu. Căn lại vùng."); return nil; }
-    int targetRank=TPReadFaceRank(image,pixels,width,height,CGRectMake(faces[0].x,faces[0].y,faces[0].width,faces[0].height),.75,error);
+    TPRect targetRegion={target.origin.x,target.origin.y,target.size.width,target.size.height},wildFace;
+    int targetRank=0;
+    if(TPFindWildTarget(pixels.bytes,(int)width,(int)height,targetRegion,&wildFace)) {
+        targetRank=TP_RANK_WILD;
+    } else {
+        int targetCount=TPFindFaces(pixels.bytes,(int)width,(int)height,targetRegion,cardSize.width,cardSize.height,faces,TP_MAX_CARDS);
+        if(targetCount!=1) { if(error) *error=TPError(@"Chưa thấy rõ lá mục tiêu hoặc WILD. Chờ ảnh ổn định rồi quét lại."); return nil; }
+        targetRank=TPReadFaceRank(image,pixels,width,height,CGRectMake(faces[0].x,faces[0].y,faces[0].width,faces[0].height),.75,error);
+    }
     if(!targetRank) return nil;
     int count=TPFindFaces(pixels.bytes,(int)width,(int)height,(TPRect){board.origin.x,board.origin.y,board.size.width,board.size.height},cardSize.width,cardSize.height,faces,TP_MAX_CARDS);
     if(count<0) { if(error) *error=TPError(@"Không tách được các mặt bài. Kiểm tra vùng bàn và kích thước lá."); return nil; }

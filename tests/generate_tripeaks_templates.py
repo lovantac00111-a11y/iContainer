@@ -18,6 +18,7 @@ SAMPLES = [
     ("tripeaks-open-ranks.png", 8, (301, 299, 89, 118)),
     ("tripeaks-six-nine.png", 9, (4, 4, 88, 116)),
     ("tripeaks-red-ranks.png", 10, (204, 413, 93, 116)),
+    ("tripeaks-wild.png", 11, (159, 183, 69, 92)),
     ("tripeaks-open-ranks.png", 12, (160, 425, 89, 118)),
     ("tripeaks-open-ranks.png", 13, (395, 550, 89, 119)),
 ]
@@ -44,7 +45,8 @@ def glyph(image, face):
                     remaining.remove(point)
                     component.add(point)
                     queue.append(point)
-        components.append(component)
+        if all(0 < x < w-1 and 0 < y < h-1 for x, y in component):
+            components.append(component)
     largest = max(map(len, components))
     kept = set.union(*(c for c in components if len(c) * 100 >= largest * 15))
     x0, x1 = min(x for x, y in kept), max(x for x, y in kept)

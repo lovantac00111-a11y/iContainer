@@ -21,6 +21,17 @@ static void testAutomaticLayout(void) {
         assert(layout.target.x>.70 && layout.target.x<.73);
         assert(layout.stock.width>.40 && layout.stock.x<.18);
         assert(layout.board.y+layout.board.height<layout.target.y);
+        fill(image,w,0,240*scale,45*scale,60*scale,255,255,255);
+        fill(image,w,255*scale,240*scale,45*scale,60*scale,255,255,255);
+        TPRect edgeFaces[8];
+        int edgeCount=TPFindFaces(image,w,h,layout.board,layout.cardWidth,layout.cardHeight,edgeFaces,8);
+        assert(edgeCount==3); // existing center card plus complete cards on both image edges
+        int leftFound=0,rightFound=0;
+        for(int i=0;i<edgeCount;i++) {
+            if(edgeFaces[i].x<.01) leftFound=1;
+            if(edgeFaces[i].x+edgeFaces[i].width>.99) rightFound=1;
+        }
+        assert(leftFound && rightFound);
         fill(image,w,170*scale,430*scale,40*scale,54*scale,255,255,255);
         assert(!TPDetectLayout(image,w,h,&layout)); // two plausible targets: refuse
         free(image);
@@ -64,6 +75,16 @@ int main(int argc,char **argv) {
     testStockChanges();
     testSixNineShapes();
     uint8_t image[200*400*4]={0}; TPRect faces[52];
+    TPRect next;
+    assert(!TPDetectVictory(image,200,400,&next));
+    fill(image,200,112,284,62,16,220,150,30);
+    fill(image,200,25,284,62,16,180,40,30);
+    assert(!TPDetectVictory(image,200,400,&next)); // matching buttons, no WINNER title
+    assert(TPDetectDialog(image,200,400,&next)==TP_DIALOG_NONE);
+    fill(image,200,140,320,30,40,210,155,40);
+    TPRect wild;
+    assert(!TPFindWildTarget(image,200,400,(TPRect){.5,.65,.48,.34},&wild)); // gold alone is not WILD
+    memset(image,0,sizeof(image));
     TPRect all={0,0,1,1};
     assert(TPFindFaces(image,200,400,all,.2,.15,faces,52)==0);
     for(int y=50;y<110;y++) for(int x=50;x<90;x++) {

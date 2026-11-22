@@ -2,6 +2,7 @@
 #include <string.h>
 
 bool TPCanJoin(int target, int rank) {
+    if(target==TP_RANK_WILD) return rank>=1 && rank<=13;
     if(target<1 || target>13 || rank<1 || rank>13) return false;
     int delta=target>rank ? target-rank : rank-target;
     return delta==1 || delta==12;
@@ -38,7 +39,7 @@ static void visit(TPSearch *s,int target,uint64_t used,int first,int length,int 
 }
 TPChoice TPChooseMove(int target,const TPCard *cards,int count,unsigned nodeLimit) {
     TPSearch s={0}; s.result.firstIndex=-1;
-    if(!cards || count<1 || count>TP_MAX_CARDS || target<1 || target>13) return s.result;
+    if(!cards || count<1 || count>TP_MAX_CARDS || target<1 || target>TP_RANK_WILD) return s.result;
     s.cards=cards; s.count=count; s.limit=nodeLimit ? nodeLimit : 100000;
     visit(&s,target,0,-1,0,0);
     return s.result;

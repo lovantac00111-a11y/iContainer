@@ -3,7 +3,8 @@
 #include <stdint.h>
 
 #define TP_MAX_CARDS 52
-// Ranks: A=1, J=11, Q=12, K=13. Unknown cards are never legal moves.
+#define TP_RANK_WILD 14
+// Ranks: A=1, J=11, Q=12, K=13. WILD is target-only; unknown ranks stay illegal.
 typedef struct {
     int rank;
     bool exposed;
