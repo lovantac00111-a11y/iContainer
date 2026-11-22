@@ -129,6 +129,9 @@ class AppInfoProvider {
 @available(iOS 16.0, *)
 @objc public class MultitaskDockManager: NSObject, ObservableObject {
     @objc public static let shared = MultitaskDockManager()
+    private static weak var existingInstance: MultitaskDockManager?
+    private weak var hostWindow: UIWindow?
+    private var dockEdgeGestures: [UIScreenEdgePanGestureRecognizer] = []
     
     @Published var apps: [DockAppModel] = []
     @Published var isVisible: Bool = false
@@ -302,7 +305,13 @@ class AppInfoProvider {
     }
 
     public var keyWindow: UIWindow? {
-        (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first
+        // The root is briefly nil while host PiP restores the same controller.
+        // Keep the known window through that gap instead of selecting AVKit's.
+        if let hostWindow, let scene = hostWindow.windowScene, scene.activationState != .unattached { return hostWindow }
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive }.flatMap { $0.windows }
+            .filter { !$0.isHidden && $0.alpha > 0.01 && $0.windowLevel == .normal && $0.rootViewController != nil }
+        return windows.first(where: { $0.isKeyWindow }) ?? windows.first
     }
 
     public var safeAreaInsets: UIEdgeInsets {
@@ -318,7 +327,12 @@ class AppInfoProvider {
     
     override init() {
         super.init()
-        keyWindow!.rootViewController!.view.subviews.first!.addSubview(self.windowHostingView)
+        Self.existingInstance = self
+        if let window = keyWindow, let root = window.rootViewController?.view {
+            hostWindow = window
+            if let content = root.subviews.first { content.addSubview(self.windowHostingView) }
+            else { root.addSubview(self.windowHostingView) }
+        }
         setupDockView()
         NotificationCenter.default.addObserver(
             self,
@@ -367,6 +381,31 @@ class AppInfoProvider {
             self.hostingController?.view.autoresizingMask = [.flexibleTopMargin, .flexibleLeftMargin, .flexibleRightMargin, .flexibleBottomMargin]
             self.hostingController?.view.backgroundColor = .clear
         }
+    }
+
+    // Avoid constructing a dock for a host that has never used multitasking.
+    @objc(restoreAfterPiPInWindow:)
+    static func restoreAfterPiP(in window: UIWindow) {
+        guard let dock = existingInstance, dock.isDockEnabled(),
+              let root = window.rootViewController?.view else { return }
+        dock.hostWindow = window
+        if dock.windowHostingView.window !== window {
+            dock.windowHostingView.frame = root.bounds
+            root.addSubview(dock.windowHostingView)
+        }
+        guard dock.isVisible, let view = dock.hostingController?.view else { return }
+        UIView.performWithoutAnimation {
+            // UIWindow may detach accessory views when its root is restored.
+            // isVisible remains true, so showDock() alone would return early.
+            if view.superview !== window { window.addSubview(view) }
+            view.layer.removeAllAnimations()
+            view.isHidden = false
+            view.alpha = 1
+            view.transform = .identity
+            dock.updateDockFrame(animated: false)
+            window.bringSubviewToFront(view)
+        }
+        dock.setupEdgeGestureRecognizers()
     }
 
     private func updateDockFrame(animated: Bool = true) {
@@ -865,21 +904,20 @@ class AppInfoProvider {
     
     // Add edge gesture recognition areas when dock is hidden
     private func setupEdgeGestureRecognizers() {
-        guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-              let keyWindow = windowScene.windows.first else { return }
-        
-        keyWindow.gestureRecognizers?.removeAll { gesture in
-            return gesture is UITapGestureRecognizer || gesture is UIScreenEdgePanGestureRecognizer
-        }
+        for gesture in dockEdgeGestures { gesture.view?.removeGestureRecognizer(gesture) }
+        dockEdgeGestures.removeAll()
+        guard let keyWindow else { return }
         
         if isDockHidden {
             let leftEdgeGesture = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgeSwipe(_:)))
             leftEdgeGesture.edges = .left
             keyWindow.addGestureRecognizer(leftEdgeGesture)
+            dockEdgeGestures.append(leftEdgeGesture)
             
             let rightEdgeGesture = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleEdgeSwipe(_:)))
             rightEdgeGesture.edges = .right
             keyWindow.addGestureRecognizer(rightEdgeGesture)
+            dockEdgeGestures.append(rightEdgeGesture)
         }
     }
     

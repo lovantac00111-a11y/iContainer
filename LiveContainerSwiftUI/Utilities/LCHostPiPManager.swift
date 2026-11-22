@@ -381,7 +381,10 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
             window.layoutIfNeeded()
             root.layoutIfNeeded()
         }
-        if complete { needsHostLayoutRestoration = false }
+        if complete {
+            needsHostLayoutRestoration = false
+            if #available(iOS 16.0, *) { MultitaskDockManager.restoreAfterPiP(in: window) }
+        }
     }
 
     private func showRestorationCover(for root: UIView) {

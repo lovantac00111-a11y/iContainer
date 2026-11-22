@@ -180,6 +180,8 @@ static PiPManager* sharedInstance = nil;
         self.pipVideoCallViewController = nil;
     }
     // FIXME: HostingController path causes a tiny flicker during transition to and from PiP.
+    UIWindow *window = self.displayingVC.view.window;
+    if (window) [MultitaskDockManager restoreAfterPiPInWindow:window];
     [LCHostPiPManager.shared guestPiPDidStop];
 }
 

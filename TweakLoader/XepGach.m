@@ -97,6 +97,7 @@ static NSString *LCTPRankName(int rank) {
 @property(nonatomic,strong) NSMutableArray<CAShapeLayer *> *cardFrameLayers;
 @property(nonatomic,strong) dispatch_queue_t imageProcessingQueue;
 @property(nonatomic) NSTimeInterval lastDirectCapture;
+@property(nonatomic) NSUInteger cardRecoveryRounds;
 @end
 
 @implementation LCXepGach
@@ -798,11 +799,23 @@ static NSString *LCTPRankName(int rank) {
 - (void)startCardAuto {
     if(self.running) return;
     [self stopWithMessage:@"Đang tự quét và căn vùng bài…"];
+    self.cardRecoveryRounds=0;
     self.busy=YES; NSUInteger generation=self.generation;
+    [self prepareCardAuto:generation attempts:4];
+}
+- (void)prepareCardAuto:(NSUInteger)generation attempts:(int)attempts {
+    if(generation!=self.generation || !self.cardMode || self.overlay.hidden) return;
     [self snapshot:^(XGSnapshot *frame) {
         if(generation!=self.generation || !self.cardMode || self.overlay.hidden) return;
+        if(!frame && attempts>0) {
+            self.status.text=@"Chưa có ảnh rõ · Đang lấy ảnh lại…";
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                [self prepareCardAuto:generation attempts:attempts-1];
+            });
+            return;
+        }
         self.busy=NO;
-        if(!frame) { [self stopWithMessage:self.captureError ?: @"Chưa lấy được ảnh game."]; return; }
+        if(!frame) { [self stopWithMessage:self.captureError ?: @"Đã lấy ảnh nhiều lần nhưng chưa nhận được ảnh game."]; return; }
         self.running=YES; self.runBounds=self.gameWindow.bounds.size; self.automaticDraw=YES;
         [self.startButton setTitle:@"Đang chạy…" forState:UIControlStateNormal];
         [self nextCardTurn:generation];
@@ -996,12 +1009,22 @@ static NSString *LCTPRankName(int rank) {
     self.cardScan=nil; [self renderCardFrames];
     self.status.text=dialog==TP_DIALOG_WIN ? @"Đã thắng · Đang xác nhận nút Ải sau…" :
         dialog==TP_DIALOG_GIVE_UP ? @"Đã thua · Đang xác nhận nút Từ bỏ…" : @"Đã thua · Đang xác nhận Bắt đầu lại…";
+    [self confirmCardDialog:dialog generation:transition attempts:4];
+}
+- (void)confirmCardDialog:(TPDialogKind)dialog generation:(NSUInteger)transition attempts:(int)attempts {
+    if(![self canRun:transition]) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
         if(![self canRun:transition]) return;
         [self snapshot:^(XGSnapshot *frame) {
             if(![self canRun:transition]) return;
             TPRect next={0};
-            if(!frame) { [self stopWithMessage:self.captureError ?: @"Chưa lấy được ảnh khi chuyển ải."]; return; }
+            if(!frame) {
+                if(attempts>0) {
+                    self.status.text=@"Đang lấy ảnh lại để xác nhận màn chuyển ải…";
+                    [self confirmCardDialog:dialog generation:transition attempts:attempts-1]; return;
+                }
+                [self stopWithMessage:self.captureError ?: @"Đã lấy ảnh nhiều lần nhưng chưa xác nhận được màn chuyển ải."]; return;
+            }
             TPDialogKind actual=TPDetectDialog(frame.pixels.bytes,(int)frame.width,(int)frame.height,&next);
             if(actual!=dialog) {
                 self.advancingCardLevel=NO;
@@ -1037,7 +1060,7 @@ static NSString *LCTPRankName(int rank) {
             }
             if(frame && dialog!=TP_DIALOG_GIVE_UP && actual==TP_DIALOG_NONE &&
                TPDetectLayout(frame.pixels.bytes,(int)frame.width,(int)frame.height,&layout)) {
-                self.advancingCardLevel=NO; [self nextCardTurn:generation]; return;
+                self.advancingCardLevel=NO; self.cardRecoveryRounds=0; [self nextCardTurn:generation]; return;
             }
             // Tap once per confirmed dialog; never repeatedly press
             // through loading screens, exhausted free entries, or purchase UI.
@@ -1050,8 +1073,8 @@ static NSString *LCTPRankName(int rank) {
 - (void)nextCardTurn:(NSUInteger)generation {
     if(![self canRun:generation]) return;
     self.status.text=@"Đang đọc bài và tìm chuỗi nối K ↔ A…";
-    [self stableCardScan:nil generation:generation attempts:6 completion:^(TPScan *second,XGSnapshot *frame,NSError *error) {
-            if(!second) { [self stopWithMessage:error.localizedDescription ?: @"Chưa đọc ổn định bàn bài. Đã dừng."]; return; }
+    [self stableCardScan:nil generation:generation attempts:10 completion:^(TPScan *second,XGSnapshot *frame,NSError *error) {
+            if(!second) { [self retryCardCheck:error.localizedDescription ?: @"Chưa đọc ổn định bàn bài." generation:generation]; return; }
             // No exposed card is also a valid no-move state. Let the solver
             // request one stock draw, then read the resulting board again.
             TPCard cards[TP_MAX_CARDS]={0};
@@ -1064,6 +1087,18 @@ static NSString *LCTPRankName(int rank) {
                 });
             });
     }];
+}
+- (void)retryCardCheck:(NSString *)reason generation:(NSUInteger)generation {
+    if(![self canRun:generation]) return;
+    if(self.cardRecoveryRounds>=3) {
+        [self stopWithMessage:[NSString stringWithFormat:@"Đã kiểm tra lại nhiều đợt nhưng chưa xác nhận được bàn bài. %@",reason]];
+        return;
+    }
+    self.cardRecoveryRounds++;
+    self.status.text=[NSString stringWithFormat:@"Đang kiểm tra lại đợt %lu/3…",(unsigned long)self.cardRecoveryRounds];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        if([self canRun:generation]) [self nextCardTurn:generation];
+    });
 }
 - (void)waitForCardEndDialog:(NSUInteger)generation attempts:(int)attempts {
     if(![self canRun:generation]) return;
@@ -1086,7 +1121,8 @@ static NSString *LCTPRankName(int rank) {
     [self currentCardScan:generation completion:^(TPScan *scan,XGSnapshot *frame,NSError *error) {
         if(scan && previous && [LCTriPeaksRecognizer scan:previous matches:scan]) { completion(scan,frame,nil); return; }
         if(attempts<=0) { completion(nil,frame,error); return; }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        self.status.text=@"Đang quét lại để xác nhận bàn bài ổn định…";
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,400*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
             [self stableCardScan:scan generation:generation attempts:attempts-1 completion:completion];
         });
     }];
@@ -1096,7 +1132,7 @@ static NSString *LCTPRankName(int rank) {
         if(!fresh || ![LCTriPeaksRecognizer scan:fresh matches:expected]) {
             // Never execute a choice against a stale board. Rescan and replan
             // instead of continuing the previously predicted chain.
-            [self nextCardTurn:generation]; return;
+            [self retryCardCheck:@"Bàn bài thay đổi trong lúc tính nước đi." generation:generation]; return;
         }
         BOOL draw=choice.firstIndex<0;
         CGPoint normalized=self.stockPoint; int wanted=0;
@@ -1126,7 +1162,7 @@ static NSString *LCTPRankName(int rank) {
                 if(![self canRun:generation]) return;
                 if(touchError) { [self stopWithMessage:touchError.localizedDescription]; return; }
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
-                    [self verifyCardMoveFrom:fresh frame:frame stock:beforeStock draw:draw observation:nil observedFrame:nil generation:generation attempts:10];
+                    [self verifyCardMoveFrom:fresh frame:frame stock:beforeStock draw:draw observation:nil observedFrame:nil generation:generation attempts:20];
                 });
             }];
     }];
@@ -1169,6 +1205,7 @@ static NSString *LCTPRankName(int rank) {
                 !TPRegionChanged(observedFrame.pixels.bytes,frame.pixels.bytes,(int)frame.width,(int)frame.height,stock);
         }
         if(stable && changed) {
+            self.cardRecoveryRounds=0;
             self.cardScan=scan; [self nextCardTurn:generation];
         } else if(attempts>0) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
