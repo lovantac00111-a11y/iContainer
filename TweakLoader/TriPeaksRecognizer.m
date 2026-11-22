@@ -43,7 +43,7 @@ static BOOL TPValidRegion(CGRect rect) {
 @implementation TPRankObservation
 @end
 
-static NSArray<TPRankObservation *> *TPRecognize(CGImageRef image,CGRect area,NSError **error) {
+static NSArray<TPRankObservation *> *TPRecognize(CGImageRef image,CGRect area,BOOL repeat,NSError **error) {
     double width=CGImageGetWidth(image),height=CGImageGetHeight(image);
     CGRect bounds=CGRectMake(0,0,width,height);
     CGRect crop=CGRectIntersection(bounds,CGRectIntegral(CGRectMake(area.origin.x*width,area.origin.y*height,area.size.width*width,area.size.height*height)));
@@ -58,9 +58,10 @@ static NSArray<TPRankObservation *> *TPRecognize(CGImageRef image,CGRect area,NS
     // Vision's text detector is more reliable with a line than one isolated glyph.
     // Repeat the same crop, without inventing characters or treating copies as independent evidence.
     CGFloat tileWidth=input.extent.size.width,tileHeight=input.extent.size.height,padding=20;
-    CGRect lineRect=CGRectMake(0,0,3*tileWidth+4*padding,tileHeight+2*padding);
+    int copies=repeat ? 3 : 1;
+    CGRect lineRect=CGRectMake(0,0,copies*tileWidth+(copies+1)*padding,tileHeight+2*padding);
     CIImage *line=[[CIImage imageWithColor:[CIColor colorWithRed:1 green:1 blue:1 alpha:1]] imageByCroppingToRect:lineRect];
-    for(int i=0;i<3;i++) {
+    for(int i=0;i<copies;i++) {
         CIImage *tile=[input imageByApplyingTransform:CGAffineTransformMakeTranslation(padding+i*(tileWidth+padding),padding)];
         line=[tile imageByCompositingOverImage:line];
     }
@@ -121,20 +122,46 @@ static NSArray<TPRankObservation *> *TPRecognize(CGImageRef image,CGRect area,NS
     }
     return recognized;
 }
-static int TPReadFaceRank(CGImageRef image,NSData *pixels,NSInteger width,NSInteger height,CGRect face,float minimumConfidence,NSError **error) {
-    CGRect corner=CGRectMake(face.origin.x+face.size.width*.065,face.origin.y+face.size.height*.035,
-        face.size.width*.34,face.size.height*.29);
-    NSArray<TPRankObservation *> *observations=TPRecognize(image,corner,error);
-    if(!observations) return 0;
-    int result=0;
+static unsigned TPRankMask(NSArray<TPRankObservation *> *observations,float minimumConfidence,int shape) {
+    unsigned mask=0;
     for(TPRankObservation *observation in observations) {
         int rank=TPRank(observation.text);
         if(!rank || observation.confidence<minimumConfidence) continue;
-        if(result && result!=rank) { if(error) *error=TPError(@"Các ký tự hạng bài không nhất quán. Quét lại."); return 0; }
-        result=rank;
+        if((rank==6 || rank==9) && shape) rank=shape;
+        mask|=1u<<rank;
+    }
+    return mask;
+}
+static int TPUniqueRank(unsigned mask) {
+    if(!mask || (mask & (mask-1))) return 0;
+    for(int rank=1;rank<=13;rank++) if(mask==(1u<<rank)) return rank;
+    return 0;
+}
+static int TPReadFaceRank(CGImageRef image,NSData *pixels,NSInteger width,NSInteger height,CGRect face,float minimumConfidence,NSError **error) {
+    if(error) *error=nil;
+    CGRect corner=CGRectMake(face.origin.x+face.size.width*.065,face.origin.y+face.size.height*.035,
+        face.size.width*.34,face.size.height*.29);
+    NSArray<TPRankObservation *> *observations=TPRecognize(image,corner,YES,error);
+    int shape=TPReadSixNine(pixels.bytes,(int)width,(int)height,(TPRect){face.origin.x,face.origin.y,face.size.width,face.size.height});
+    unsigned cornerMask=TPRankMask(observations,minimumConfidence,shape);
+    int result=TPUniqueRank(cornerMask);
+    if(!result) {
+        // The repeated corner crop can yield separate conflicting observations
+        // (e.g. 1 and 10). Read the physically separate large central rank, not
+        // a majority vote among copies of the same corner.
+        CGRect center=CGRectMake(face.origin.x+face.size.width*.04,face.origin.y+face.size.height*.32,
+            face.size.width*.92,face.size.height*.62);
+        for(int attempt=0;attempt<2 && !result;attempt++) {
+            NSArray<TPRankObservation *> *central=TPRecognize(image,center,attempt==1,nil);
+            int confirmed=TPUniqueRank(TPRankMask(central,minimumConfidence,shape));
+            if(confirmed && (!cornerMask || (cornerMask & (1u<<confirmed)))) result=confirmed;
+        }
+        if(result) {
+            NSLog(@"[TriPeaks] Resolved corner mask=%u with central rank=%d face=%@",cornerMask,result,TPRectDescription(face));
+            if(error) *error=nil;
+        }
     }
     if(result==6 || result==9) {
-        int shape=TPReadSixNine(pixels.bytes,(int)width,(int)height,(TPRect){face.origin.x,face.origin.y,face.size.width,face.size.height});
         if(!shape) {
             if(error) *error=TPError(@"Chưa phân biệt chắc chắn số 6 và 9. Chờ ảnh rõ rồi quét lại.");
             return 0;
@@ -145,7 +172,7 @@ static int TPReadFaceRank(CGImageRef image,NSData *pixels,NSInteger width,NSInte
     if(!result) {
         for(TPRankObservation *observation in observations)
             NSLog(@"[TriPeaks] Rank corner text=%@ confidence=%.3f region=%@",observation.text,observation.confidence,TPRectDescription(corner));
-        if(error) *error=TPError(@"Không đọc chắc chắn hạng A–K ở góc lá bài. Kiểm tra vùng và kích thước lá mẫu.");
+        if(error) *error=TPError(@"Chưa xác nhận được hạng bài giữa góc và giữa lá. Chờ ảnh rõ rồi quét lại.");
     }
     return result;
 }

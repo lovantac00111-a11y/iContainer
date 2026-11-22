@@ -21,6 +21,28 @@ static void testSixNineFixture(NSURL *folder) {
     assert(TPReadSixNine(data.bytes,(int)w,(int)h,(TPRect){96.0/w,4.0/h,88.0/w,116.0/h})==6);
     assert(TPReadSixNine(data.bytes,(int)w,(int)h,(TPRect){188.0/w,4.0/h,86.0/w,117.0/h})==9);
 }
+static void testReportedRankConflict(NSURL *folder) {
+    NSURL *url=[folder URLByAppendingPathComponent:@"tripeaks-red-ranks.png"];
+    CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)url,NULL); assert(source);
+    CGImageRef image=CGImageSourceCreateImageAtIndex(source,0,NULL); CFRelease(source); assert(image);
+    size_t w=CGImageGetWidth(image),h=CGImageGetHeight(image);
+    NSMutableData *data=[NSMutableData dataWithLength:w*h*4];
+    CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
+    CGContextRef context=CGBitmapContextCreate(data.mutableBytes,w,h,8,w*4,rgb,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(rgb); assert(context);
+    CGContextDrawImage(context,CGRectMake(0,0,w,h),image); CGContextRelease(context);
+    TPLayout layout; assert(TPDetectLayout(data.bytes,(int)w,(int)h,&layout));
+    CGRect target=CGRectInset(CGRectMake(layout.target.x,layout.target.y,layout.target.width,layout.target.height),-.01,-.008);
+    NSError *error=nil;
+    TPScan *scan=[LCTriPeaksRecognizer scanImage:image pixels:data width:(NSInteger)w height:(NSInteger)h
+        boardArea:CGRectMake(layout.board.x,layout.board.y,layout.board.width,layout.board.height)
+        targetArea:target cardSize:CGSizeMake(layout.cardWidth,layout.cardHeight) error:&error];
+    CGImageRelease(image);
+    if(!scan) fprintf(stderr,"Reported rank-conflict fixture: %s\n",error.description.UTF8String);
+    assert(scan && scan.targetRank==3 && scan.cards.count==4);
+    int ranks[]={8,10,4,6};
+    for(int i=0;i<4;i++) assert(scan.cards[i].rank==ranks[i]);
+}
 
 int main(int argc,const char *argv[]) {
     @autoreleasepool {
@@ -31,6 +53,7 @@ int main(int argc,const char *argv[]) {
         assert(!invalid && invalidError);
         NSURL *url=[NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]];
         testSixNineFixture(url.URLByDeletingLastPathComponent);
+        testReportedRankConflict(url.URLByDeletingLastPathComponent);
         CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)url,NULL);
         assert(source);
         CGImageRef original=CGImageSourceCreateImageAtIndex(source,0,NULL); CFRelease(source);
