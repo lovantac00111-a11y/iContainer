@@ -308,10 +308,21 @@ class AppInfoProvider {
         // The root is briefly nil while host PiP restores the same controller.
         // Keep the known window through that gap instead of selecting AVKit's.
         if let hostWindow, let scene = hostWindow.windowScene, scene.activationState != .unattached { return hostWindow }
-        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            .filter { $0.activationState == .foregroundActive }.flatMap { $0.windows }
-            .filter { !$0.isHidden && $0.alpha > 0.01 && $0.windowLevel == .normal && $0.rootViewController != nil }
-        return windows.first(where: { $0.isKeyWindow }) ?? windows.first
+        let scenes: Set<UIScene> = UIApplication.shared.connectedScenes
+        var fallbackWindow: UIWindow?
+        for scene in scenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            guard windowScene.activationState == UIScene.ActivationState.foregroundActive else { continue }
+            let windows: [UIWindow] = windowScene.windows
+            for window in windows {
+                guard !window.isHidden && window.alpha > 0.01 else { continue }
+                guard window.windowLevel == UIWindow.Level.normal else { continue }
+                guard window.rootViewController != nil else { continue }
+                if window.isKeyWindow { return window }
+                if fallbackWindow == nil { fallbackWindow = window }
+            }
+        }
+        return fallbackWindow
     }
 
     public var safeAreaInsets: UIEdgeInsets {
