@@ -24,3 +24,13 @@ void TPAutoRetryReset(TPAutoRetryState *state);
 void TPAutoRetryConfirmClick(TPAutoRetryState *state);
 // One automatic restart per stall. Only a confirmed game response rearms it.
 bool TPAutoRetryBegin(TPAutoRetryState *state);
+
+// A visible result button must settle before each tap. Repeated screenshots
+// cannot advance the gate; at most three taps are allowed for one dialog.
+typedef struct {
+    double stableSince,lastSampleAt,lastTapAt;
+    unsigned stableSamples,taps;
+} TPDialogTapState;
+void TPDialogTapReset(TPDialogTapState *state);
+bool TPDialogTapReady(TPDialogTapState *state,double timestamp,bool visible,bool unchanged);
+void TPDialogTapRecord(TPDialogTapState *state,double timestamp);

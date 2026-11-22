@@ -13,6 +13,24 @@ bool TPAutoRetryBegin(TPAutoRetryState *state) {
     return true;
 }
 
+void TPDialogTapReset(TPDialogTapState *state) {
+    if(state) *state=(TPDialogTapState){0};
+}
+bool TPDialogTapReady(TPDialogTapState *state,double timestamp,bool visible,bool unchanged) {
+    if(!state || !(timestamp>state->lastSampleAt)) return false;
+    state->lastSampleAt=timestamp;
+    if(!visible) { state->stableSamples=0; return false; }
+    if(!state->stableSamples || !unchanged) {
+        state->stableSince=timestamp; state->stableSamples=1;
+    } else state->stableSamples++;
+    return state->taps<3 && state->stableSamples>=3 && timestamp-state->stableSince>=1.5 &&
+        (!state->taps || timestamp-state->lastTapAt>=3);
+}
+void TPDialogTapRecord(TPDialogTapState *state,double timestamp) {
+    if(!state) return;
+    state->taps++;state->lastTapAt=timestamp;state->stableSamples=0;
+}
+
 bool TPCanJoin(int target, int rank) {
     if(target==TP_RANK_WILD) return rank>=1 && rank<=13;
     if(target<1 || target>13 || rank<1 || rank>13) return false;

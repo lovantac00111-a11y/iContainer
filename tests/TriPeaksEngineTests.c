@@ -15,6 +15,33 @@ static int oracle(int target,const TPCard *cards,int count,unsigned used) {
     return best;
 }
 int main(void) {
+    TPDialogTapState dialog;
+    TPDialogTapReset(&dialog);
+    assert(!TPDialogTapReady(&dialog,1,true,false));
+    assert(!TPDialogTapReady(&dialog,1.3,true,true));
+    assert(!TPDialogTapReady(&dialog,1.6,true,true)); // 300 ms confirmation is too early
+    assert(!TPDialogTapReady(&dialog,2,true,false)); // animation resets settling time
+    assert(!TPDialogTapReady(&dialog,2.5,true,true));
+    assert(!TPDialogTapReady(&dialog,3,true,true));
+    assert(TPDialogTapReady(&dialog,3.5,true,true));
+    TPDialogTapRecord(&dialog,3.5);
+    assert(!TPDialogTapReady(&dialog,3.5,true,true)); // stale capture cannot confirm a tap
+    assert(!TPDialogTapReady(&dialog,4,true,true));
+    assert(!TPDialogTapReady(&dialog,5.5,true,true));
+    assert(TPDialogTapReady(&dialog,6.5,true,true)); // ignored tap: same dialog is still settled
+    TPDialogTapRecord(&dialog,6.5);
+    assert(!TPDialogTapReady(&dialog,7,false,false)); // loading/purchase UI cannot be tapped
+    assert(!TPDialogTapReady(&dialog,8,true,true));
+    assert(!TPDialogTapReady(&dialog,9,true,true));
+    assert(TPDialogTapReady(&dialog,9.5,true,true));
+    TPDialogTapRecord(&dialog,9.5);
+    for(int i=10;i<30;i++) assert(!TPDialogTapReady(&dialog,i,true,true)); // bounded retries
+    TPDialogTapReset(&dialog);
+    assert(!TPDialogTapReady(&dialog,30,true,false));
+    assert(!TPDialogTapReady(&dialog,31,true,true));
+    assert(TPDialogTapReady(&dialog,31.5,true,true)); // next dialog has its own gate
+    assert(!TPDialogTapReady(NULL,40,true,true));
+    puts("PASS: result animation settling, stale captures, bounded tap retries and new-dialog reset");
     TPAutoRetryState retry;
     TPAutoRetryReset(&retry);
     assert(TPAutoRetryBegin(&retry));

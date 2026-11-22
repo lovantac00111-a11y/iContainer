@@ -64,6 +64,7 @@ static NSString *LCTPRankName(int rank) {
     double _sourceX[3], _sourceY[3];
     XGPlan _plan;
     TPAutoRetryState _cardRetry;
+    TPDialogTapState _cardDialogTap;
 }
 @property(nonatomic,strong) XGOverlayWindow *overlay;
 @property(nonatomic,weak) UIWindow *gameWindow;
@@ -102,6 +103,11 @@ static NSString *LCTPRankName(int rank) {
 @property(nonatomic) NSUInteger cardRecoveryRounds;
 @property(nonatomic) BOOL cardRestartPending,cardControlsCompact;
 @property(nonatomic,strong) UIButton *cardStopButton;
+@property(nonatomic) CGSize cardReferenceSize;
+@property(nonatomic) CGRect lastCardAvailableBounds;
+@property(nonatomic,strong) XGSnapshot *cardDialogFrame;
+@property(nonatomic) BOOL cardPiPTransitionPending;
+@property(nonatomic,copy) NSString *cardStopMessage;
 @end
 
 @implementation LCXepGach
@@ -125,7 +131,8 @@ static NSString *LCTPRankName(int rank) {
             if(note.object==self.gameWindow.windowScene) [self checkAutomationBackgroundState];
         }];
         [[NSNotificationCenter defaultCenter] addObserverForName:LCAutomationHostPiPDidChangeNotificationName() object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-            if(!LCAutomationHostPiPIsActive()) [self checkAutomationBackgroundState];
+            if(LCAutomationHostPiPIsActive()) [self prepareCardAutoForHostPiP];
+            else [self checkAutomationBackgroundState];
         }];
     }
     return self;
@@ -136,6 +143,38 @@ static NSString *LCTPRankName(int rank) {
         BOOL background=scene && (scene.activationState==UISceneActivationStateBackground || scene.activationState==UISceneActivationStateUnattached);
         if(background && !LCAutomationHostPiPIsActive())
             [self stopWithMessage:@"Đã dừng khi game xuống nền ngoài PiP iContainer."];
+    });
+}
+- (void)prepareCardAutoForHostPiP {
+    if(!self.cardMode || self.cardPiPTransitionPending || !self.cardControlsCompact ||
+       (!self.running && !self.busy && !self.cardRestartPending) || !LCAutomationHostPiPIsActive()) return;
+    // Reparenting the host can briefly change guest geometry. Cancel old scans
+    // and touches, retain the user's running session, then replan from fresh pixels.
+    NSUInteger generation=++self.generation;
+    self.running=NO;self.busy=YES;self.cardPiPTransitionPending=YES;
+    self.cardRestartPending=NO;self.advancingCardLevel=NO;
+    self.cardScan=nil;self.cardDialogFrame=nil;[self renderCardFrames];
+    self.status.text=@"Đang chờ cửa sổ PiP ổn định để tiếp tục auto…";
+    [self waitForCardPiPWindow:generation previousSize:CGSizeZero stableSamples:0 attempts:40];
+}
+- (void)waitForCardPiPWindow:(NSUInteger)generation previousSize:(CGSize)previousSize stableSamples:(int)stableSamples attempts:(int)attempts {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        if(generation!=self.generation || !self.cardPiPTransitionPending) return;
+        UIWindow *window=self.gameWindow;
+        BOOL pip=LCAutomationHostPiPIsActive();
+        BOOL foreground=window.windowScene && window.windowScene.activationState==UISceneActivationStateForegroundActive;
+        if(!pip && !foreground) { [self stopWithMessage:@"Đã dừng khi đóng PiP iContainer."];return; }
+        CGSize size=window.bounds.size;
+        BOOL visible=window && !window.hidden && !self.overlay.hidden && size.width>0 && size.height>0;
+        int settled=visible && CGSizeEqualToSize(previousSize,size) ? stableSamples+1 : 0;
+        if(settled>=6) {
+            self.cardPiPTransitionPending=NO;self.runBounds=size;self.cardRecoveryRounds=0;
+            [self prepareCardAuto:generation attempts:10];return;
+        }
+        if(attempts>0) {
+            [self waitForCardPiPWindow:generation previousSize:size stableSamples:settled attempts:attempts-1];return;
+        }
+        [self stopWithMessage:@"Cửa sổ PiP chưa ổn định. Bấm Bắt đầu auto để thử lại."];
     });
 }
 - (void)toggle { [self toggleCardMode:NO]; }
@@ -149,12 +188,14 @@ static NSString *LCTPRankName(int rank) {
         self.panel=nil; self.bubble=nil;
     }
     self.cardMode=cardMode;
+    self.cardStopMessage=nil;
     self.calibrated=NO;
     self.configurationURL=[self.configurationURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:cardMode ? @"TriPeaks.plist" : @"XepGach.plist"];
     [self loadConfiguration];
     UIWindow *game=[LCAutoClicker.shared automationTargetWindow];
     if(!game.windowScene) return;
     self.gameWindow=game;
+    self.cardReferenceSize=game.windowScene.screen.bounds.size;
     [LCAutoClicker.shared setExternalAutomationActive:YES];
     if(!self.overlay || self.overlay.windowScene!=game.windowScene) {
         self.overlay.hidden=YES;
@@ -194,6 +235,7 @@ static NSString *LCTPRankName(int rank) {
 - (void)buildPanel {
     UIView *root=self.overlay.rootViewController.view;
     if(self.cardMode) {
+        self.lastCardAvailableBounds=CGRectZero;
         self.cardFrames=[[UIView alloc] initWithFrame:root.bounds];
         self.cardFrames.userInteractionEnabled=NO; [root insertSubview:self.cardFrames atIndex:0];
         self.panel=[UIView new]; self.panel.backgroundColor=[UIColor.secondarySystemBackgroundColor colorWithAlphaComponent:.95];
@@ -248,12 +290,34 @@ static NSString *LCTPRankName(int rank) {
 - (void)layout {
     CGRect available=UIEdgeInsetsInsetRect(self.overlay.rootViewController.view.bounds,self.overlay.safeAreaInsets);
     if(self.cardMode) {
+        if(!self.panel || CGRectIsEmpty(available)) return;
+        CGSize windowSize=self.overlay.rootViewController.view.bounds.size;
+        CGFloat referenceShort=MIN(self.cardReferenceSize.width,self.cardReferenceSize.height);
+        CGFloat referenceLong=MAX(self.cardReferenceSize.width,self.cardReferenceSize.height);
+        // Scale the complete control, including text, background and hit areas.
+        // Comparing short/long edges keeps rotation from shrinking a full window.
+        CGFloat scale=referenceShort>0 && referenceLong>0 ? MIN(1,MIN(
+            MIN(windowSize.width,windowSize.height)/referenceShort,
+            MAX(windowSize.width,windowSize.height)/referenceLong)) : 1;
         CGFloat width=self.cardControlsCompact ? 44 : 220,height=self.cardControlsCompact ? 44 : 80;
-        if(CGRectIsEmpty(self.panel.frame)) self.panel.frame=CGRectMake(available.origin.x+6,available.origin.y+6,width,height);
-        CGRect f=self.panel.frame; f.size=CGSizeMake(width,height);
+        scale=MIN(scale,MIN(available.size.width/width,available.size.height/height));
+        CGRect previous=self.lastCardAvailableBounds;
+        CGPoint origin=self.panel.frame.origin;
+        if(CGRectIsEmpty(self.panel.bounds)) {
+            origin=CGPointMake(available.origin.x+6*scale,available.origin.y+6*scale);
+        } else if(!CGRectIsEmpty(previous) && !CGRectEqualToRect(previous,available)) {
+            origin=CGPointMake(available.origin.x+(origin.x-previous.origin.x)*available.size.width/previous.size.width,
+                available.origin.y+(origin.y-previous.origin.y)*available.size.height/previous.size.height);
+        }
+        CGRect f=(CGRect){origin,CGSizeMake(width*scale,height*scale)};
         f.origin.x=MAX(available.origin.x,MIN(f.origin.x,CGRectGetMaxX(available)-f.size.width));
         f.origin.y=MAX(available.origin.y,MIN(f.origin.y,CGRectGetMaxY(available)-f.size.height));
-        self.panel.frame=f; self.panel.layer.cornerRadius=self.cardControlsCompact ? 22 : 16;
+        // Use local bounds + center; assigning frame on a transformed view is undefined.
+        self.panel.bounds=CGRectMake(0,0,width,height);
+        self.panel.transform=CGAffineTransformMakeScale(scale,scale);
+        self.panel.center=CGPointMake(CGRectGetMidX(f),CGRectGetMidY(f));
+        self.lastCardAvailableBounds=available;
+        self.panel.layer.cornerRadius=self.cardControlsCompact ? 22 : 16;
         self.startButton.hidden=self.cardControlsCompact;
         self.status.hidden=self.cardControlsCompact;
         self.cardStopButton.frame=self.cardControlsCompact ? CGRectMake(0,0,44,44) : CGRectMake(140,3,75,38);
@@ -261,7 +325,10 @@ static NSString *LCTPRankName(int rank) {
         self.cardStopButton.titleLabel.font=[UIFont systemFontOfSize:self.cardControlsCompact ? 18 : 13 weight:UIFontWeightSemibold];
         self.cardFrames.frame=self.overlay.rootViewController.view.bounds;
         [self renderCardFrames];
-        if(self.running && !CGSizeEqualToSize(self.runBounds,self.gameWindow.bounds.size)) [self stopWithMessage:@"Cửa sổ đã đổi kích thước. Bấm Bắt đầu auto lại."];
+        if(self.running && !CGSizeEqualToSize(self.runBounds,self.gameWindow.bounds.size)) {
+            if(LCAutomationHostPiPIsActive()) [self prepareCardAutoForHostPiP];
+            else [self stopWithMessage:@"Cửa sổ đã đổi kích thước. Bấm Bắt đầu auto lại."];
+        }
         return;
     }
     CGFloat width=MIN(300,MAX(160,available.size.width-12));
@@ -287,6 +354,8 @@ static NSString *LCTPRankName(int rank) {
 - (void)expand { self.panel.hidden=NO; self.bubble.hidden=YES; }
 - (void)stop { [self stopWithMessage:@"Đã dừng."]; }
 - (void)stopWithMessage:(NSString *)message {
+    self.cardStopMessage=message;self.cardPiPTransitionPending=NO;
+    self.cardDialogFrame=nil;
     self.generation++; self.running=NO; self.busy=NO;
     self.advancingCardLevel=NO;
     self.cardRestartPending=NO; self.cardControlsCompact=NO;
@@ -726,6 +795,7 @@ static NSString *LCTPRankName(int rank) {
     if(!self.running || generation!=self.generation) return NO;
     if(!self.gameWindow || !self.capturing || self.gameWindow.hidden ||
        !CGSizeEqualToSize(self.runBounds,self.gameWindow.bounds.size)) {
+        if(self.cardMode && LCAutomationHostPiPIsActive()) { [self prepareCardAutoForHostPiP];return NO; }
         [self stopWithMessage:@"Game hoặc ảnh game thay đổi. Kiểm tra và Chạy lại."]; return NO;
     }
     return YES;
@@ -850,6 +920,7 @@ static NSString *LCTPRankName(int rank) {
 - (void)startCardAuto {
     if(self.running || self.cardRestartPending) return;
     [self stopWithMessage:@"Đang tự quét và căn vùng bài…"];
+    self.cardStopMessage=nil;
     self.cardRecoveryRounds=0;
     self.cardControlsCompact=YES; self.runBounds=self.gameWindow.bounds.size;
     [self layout];
@@ -883,14 +954,14 @@ static NSString *LCTPRankName(int rank) {
         TPDialogKind dialog=frame ? TPDetectDialog(frame.pixels.bytes,(int)frame.width,(int)frame.height,&next) : TP_DIALOG_NONE;
         if(dialog!=TP_DIALOG_NONE) {
             self.busy=NO; self.cardScan=nil; [self renderCardFrames];
-            self.status.text=dialog==TP_DIALOG_WIN ? @"Đã thắng · Bấm Bắt đầu auto để sang ải sau." :
-                @"Đã hết nước đi · Bấm Bắt đầu auto để từ bỏ và chơi lại."; return;
+            self.status.text=self.cardStopMessage ?: (dialog==TP_DIALOG_WIN ? @"Đã thắng · Bấm Bắt đầu auto để sang ải sau." :
+                @"Đã hết nước đi · Bấm Bắt đầu auto để từ bỏ và chơi lại."); return;
         }
         [self readCardsInFrame:frame completion:^(TPScan *scan,NSError *error) {
             if(generation!=self.generation) return;
             self.busy=NO;
-            if(!scan) { self.cardScan=nil; [self renderCardFrames]; self.status.text=error.localizedDescription; return; }
-            self.status.text=[NSString stringWithFormat:@"Mục tiêu %@ · %lu lá mở · Sẵn sàng",LCTPRankName(scan.targetRank),(unsigned long)scan.cards.count];
+            if(!scan) { self.cardScan=nil; [self renderCardFrames]; self.status.text=self.cardStopMessage ?: error.localizedDescription; return; }
+            self.status.text=self.cardStopMessage ?: [NSString stringWithFormat:@"Mục tiêu %@ · %lu lá mở · Sẵn sàng",LCTPRankName(scan.targetRank),(unsigned long)scan.cards.count];
         }];
     }];
 }
@@ -1071,10 +1142,33 @@ static NSString *LCTPRankName(int rank) {
     self.advancingCardLevel=YES;
     // Invalidate old solver/verification callbacks without stopping auto.
     NSUInteger transition=++self.generation;
+    TPDialogTapReset(&_cardDialogTap);self.cardDialogFrame=nil;
     self.cardScan=nil; [self renderCardFrames];
     self.status.text=dialog==TP_DIALOG_WIN ? @"Đã thắng · Đang xác nhận nút Ải sau…" :
         dialog==TP_DIALOG_GIVE_UP ? @"Đã thua · Đang xác nhận nút Từ bỏ…" : @"Đã thua · Đang xác nhận Bắt đầu lại…";
-    [self confirmCardDialog:dialog generation:transition attempts:4];
+    [self confirmCardDialog:dialog generation:transition attempts:60];
+}
+- (BOOL)cardDialogReadyInFrame:(XGSnapshot *)frame button:(TPRect)button {
+    XGSnapshot *previous=self.cardDialogFrame;
+    BOOL unchanged=previous && previous.width==frame.width && previous.height==frame.height &&
+        !TPRegionChanged(previous.pixels.bytes,frame.pixels.bytes,(int)frame.width,(int)frame.height,button);
+    self.cardDialogFrame=frame;
+    return TPDialogTapReady(&_cardDialogTap,frame.timestamp,true,unchanged);
+}
+- (void)tapCardDialog:(TPDialogKind)dialog frame:(XGSnapshot *)frame button:(TPRect)button generation:(NSUInteger)generation {
+    if(![self canRun:generation]) return;
+    CGSize size=self.gameWindow.bounds.size;XGRect viewport=LCAutomationViewport(size,self.cardMode);
+    CGPoint point=CGPointMake(self.gameWindow.bounds.origin.x+(viewport.x+(button.x+button.width/2)*viewport.width)*size.width,
+        self.gameWindow.bounds.origin.y+(viewport.y+(button.y+button.height/2)*viewport.height)*size.height);
+    TPDialogTapRecord(&_cardDialogTap,frame.timestamp);self.cardDialogFrame=nil;
+    self.status.text=dialog==TP_DIALOG_WIN ? @"Đang mở ải sau…" :
+        dialog==TP_DIALOG_GIVE_UP ? @"Đang từ bỏ · Chờ màn LOSE…" : @"Đang bắt đầu lại…";
+    [LCAutoClicker.shared tapInWindow:self.gameWindow point:point shouldCancel:^BOOL { return ![self canRun:generation]; }
+        completion:^(NSError *error) {
+            if(![self canRun:generation]) return;
+            if(error) { [self finishCardAuto:error.localizedDescription]; return; }
+            [self waitForCardDialogResult:dialog generation:generation attempts:60];
+        }];
 }
 - (void)confirmCardDialog:(TPDialogKind)dialog generation:(NSUInteger)transition attempts:(int)attempts {
     if(![self canRun:transition]) return;
@@ -1083,31 +1177,23 @@ static NSString *LCTPRankName(int rank) {
         [self snapshot:^(XGSnapshot *frame) {
             if(![self canRun:transition]) return;
             TPRect next={0};
-            if(!frame) {
-                if(attempts>0) {
-                    self.status.text=@"Đang lấy ảnh lại để xác nhận màn chuyển ải…";
-                    [self confirmCardDialog:dialog generation:transition attempts:attempts-1]; return;
-                }
-                [self finishCardAuto:self.captureError ?: @"Đã lấy ảnh nhiều lần nhưng chưa xác nhận được màn chuyển ải."]; return;
-            }
-            TPDialogKind actual=TPDetectDialog(frame.pixels.bytes,(int)frame.width,(int)frame.height,&next);
-            if(actual!=dialog) {
+            TPDialogKind actual=frame ? TPDetectDialog(frame.pixels.bytes,(int)frame.width,(int)frame.height,&next) : TP_DIALOG_NONE;
+            if(actual!=TP_DIALOG_NONE && actual!=dialog) {
                 self.advancingCardLevel=NO;
-                if(actual!=TP_DIALOG_NONE) [self beginCardDialog:actual generation:transition];
-                else [self nextCardTurn:transition];
-                return;
+                [self beginCardDialog:actual generation:transition];return;
             }
-            CGSize size=self.gameWindow.bounds.size; XGRect viewport=LCAutomationViewport(size,self.cardMode);
-            CGPoint point=CGPointMake(self.gameWindow.bounds.origin.x+(viewport.x+(next.x+next.width/2)*viewport.width)*size.width,
-                self.gameWindow.bounds.origin.y+(viewport.y+(next.y+next.height/2)*viewport.height)*size.height);
-            self.status.text=dialog==TP_DIALOG_WIN ? @"Đang mở ải sau…" :
-                dialog==TP_DIALOG_GIVE_UP ? @"Đang từ bỏ · Chờ màn LOSE…" : @"Đang bắt đầu lại…";
-            [LCAutoClicker.shared tapInWindow:self.gameWindow point:point shouldCancel:^BOOL { return ![self canRun:transition]; }
-                completion:^(NSError *error) {
-                    if(![self canRun:transition]) return;
-                    if(error) { [self finishCardAuto:error.localizedDescription]; return; }
-                    [self waitForCardDialogResult:dialog generation:transition attempts:30];
-                }];
+            if(actual==dialog && [self cardDialogReadyInFrame:frame button:next]) {
+                [self tapCardDialog:dialog frame:frame button:next generation:transition];return;
+            }
+            if(actual!=dialog) {
+                TPDialogTapReady(&self->_cardDialogTap,frame ? frame.timestamp : NSProcessInfo.processInfo.systemUptime,false,false);
+                self.cardDialogFrame=nil;
+            }
+            if(attempts>0) {
+                self.status.text=@"Đang chờ màn kết quả và nút tiếp tục hiện ổn định…";
+                [self confirmCardDialog:dialog generation:transition attempts:attempts-1];return;
+            }
+            [self finishCardAuto:self.captureError ?: @"Chưa xác nhận được nút tiếp tục sau khi chờ màn kết quả."];
         }];
     });
 }
@@ -1129,8 +1215,16 @@ static NSString *LCTPRankName(int rank) {
                 TPAutoRetryConfirmClick(&self->_cardRetry);
                 self.advancingCardLevel=NO; self.cardRecoveryRounds=0; [self nextCardTurn:generation]; return;
             }
-            // Tap once per confirmed dialog; never repeatedly press
-            // through loading screens, exhausted free entries, or purchase UI.
+            if(actual==dialog) {
+                // A tap during the entrance animation may be ignored. Retry
+                // only this same enabled, settled dialog, with a cooldown/cap.
+                if([self cardDialogReadyInFrame:frame button:next]) {
+                    [self tapCardDialog:dialog frame:frame button:next generation:generation];return;
+                }
+            } else {
+                TPDialogTapReady(&self->_cardDialogTap,frame ? frame.timestamp : NSProcessInfo.processInfo.systemUptime,false,false);
+                self.cardDialogFrame=nil;
+            }
             if(attempts>0) { [self waitForCardDialogResult:dialog generation:generation attempts:attempts-1]; return; }
             [self finishCardAuto:dialog==TP_DIALOG_GIVE_UP ? @"Chưa thấy màn LOSE sau Từ bỏ. Kiểm tra game rồi Bắt đầu auto lại." :
                 @"Chưa thấy bàn mới sau khi tiếp tục. Kiểm tra lượt chơi hoặc kết nối rồi Bắt đầu auto lại."];
@@ -1208,7 +1302,7 @@ static NSString *LCTPRankName(int rank) {
                 [self nextCardTurn:generation]; return;
             }
             if(![self stockTapPointInFrame:frame point:&normalized]) {
-                [self waitForCardEndDialog:generation attempts:12]; return;
+                [self waitForCardEndDialog:generation attempts:45]; return;
             }
         }
         if(!draw) {
