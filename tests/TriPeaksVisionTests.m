@@ -1,10 +1,46 @@
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
+#import <CoreText/CoreText.h>
+#import <Vision/Vision.h>
 #import "../TweakLoader/TriPeaksRecognizer.h"
 #import "../TweakLoader/TriPeaksEngine.h"
 #import "../TweakLoader/TriPeaksImage.h"
 #include <assert.h>
+#include <string.h>
+
+// Probe execution capability using ordinary text, independent of card OCR.
+// Empty/incorrect results from a completed request are NOT an unavailable runtime.
+static BOOL accurateVisionAvailable(void) {
+    CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
+    CGContextRef context=CGBitmapContextCreate(NULL,900,140,8,900*4,rgb,kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(rgb); assert(context);
+    CGContextSetRGBFillColor(context,1,1,1,1); CGContextFillRect(context,CGRectMake(0,0,900,140));
+    CTFontRef font=CTFontCreateWithName(CFSTR("Helvetica"),48,NULL);
+    NSAttributedString *text=[[NSAttributedString alloc] initWithString:@"TRIPEAKS 1234567890"
+        attributes:@{(__bridge NSString *)kCTFontAttributeName:(__bridge id)font}];
+    CTLineRef line=CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)text);
+    CGContextSetRGBFillColor(context,0,0,0,1); CGContextSetTextPosition(context,20,50);
+    CTLineDraw(line,context); CFRelease(line); CFRelease(font);
+    CGImageRef image=CGBitmapContextCreateImage(context); CGContextRelease(context); assert(image);
+    BOOL available=NO;
+    for(int cpu=0;cpu<2 && !available;cpu++) {
+        VNRecognizeTextRequest *request=[VNRecognizeTextRequest new];
+        request.recognitionLevel=VNRequestTextRecognitionLevelAccurate;
+        request.recognitionLanguages=@[@"en-US"]; request.usesLanguageCorrection=NO;
+        if(cpu) {
+            #pragma clang diagnostic push
+            #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            request.usesCPUOnly=YES;
+            #pragma clang diagnostic pop
+        }
+        NSError *error=nil;
+        VNImageRequestHandler *handler=[[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+        available=[handler performRequests:@[request] error:&error];
+        if(!available) fprintf(stderr,"Vision Accurate capability probe (CPU=%d) failed: %s\n",cpu,(error.description ?: @"no NSError returned").UTF8String);
+    }
+    CGImageRelease(image); return available;
+}
 
 static void testSixNineFixture(NSURL *folder) {
     NSURL *url=[folder URLByAppendingPathComponent:@"tripeaks-six-nine.png"];
@@ -21,7 +57,7 @@ static void testSixNineFixture(NSURL *folder) {
     assert(TPReadSixNine(data.bytes,(int)w,(int)h,(TPRect){96.0/w,4.0/h,88.0/w,116.0/h})==6);
     assert(TPReadSixNine(data.bytes,(int)w,(int)h,(TPRect){188.0/w,4.0/h,86.0/w,117.0/h})==9);
 }
-static void testReportedRankConflict(NSURL *folder) {
+static BOOL testReportedRankConflict(NSURL *folder,BOOL runOCR) {
     NSURL *url=[folder URLByAppendingPathComponent:@"tripeaks-red-ranks.png"];
     CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)url,NULL); assert(source);
     CGImageRef image=CGImageSourceCreateImageAtIndex(source,0,NULL); CFRelease(source); assert(image);
@@ -32,28 +68,44 @@ static void testReportedRankConflict(NSURL *folder) {
     CGColorSpaceRelease(rgb); assert(context);
     CGContextDrawImage(context,CGRectMake(0,0,w,h),image); CGContextRelease(context);
     TPLayout layout; assert(TPDetectLayout(data.bytes,(int)w,(int)h,&layout));
+    TPRect faces[52];
+    int count=TPFindFaces(data.bytes,(int)w,(int)h,layout.board,layout.cardWidth,layout.cardHeight,faces,52);
+    assert(count==4);
+    assert(TPReadSixNine(data.bytes,(int)w,(int)h,faces[3])==6);
+    if(!runOCR) { CGImageRelease(image); return YES; }
     CGRect target=CGRectInset(CGRectMake(layout.target.x,layout.target.y,layout.target.width,layout.target.height),-.01,-.008);
     NSError *error=nil;
     TPScan *scan=[LCTriPeaksRecognizer scanImage:image pixels:data width:(NSInteger)w height:(NSInteger)h
         boardArea:CGRectMake(layout.board.x,layout.board.y,layout.board.width,layout.board.height)
         targetArea:target cardSize:CGSizeMake(layout.cardWidth,layout.cardHeight) error:&error];
     CGImageRelease(image);
-    if(!scan) fprintf(stderr,"Reported rank-conflict fixture: %s\n",error.description.UTF8String);
-    assert(scan && scan.targetRank==3 && scan.cards.count==4);
+    if(!scan) {
+        fprintf(stderr,"Reported rank-conflict fixture: %s\n",(error.description ?: @"no NSError returned").UTF8String);
+        return NO;
+    }
+    if(scan.targetRank!=3 || scan.cards.count!=4) {
+        fprintf(stderr,"Reported rank-conflict fixture: expected target=3, cards=4; received target=%d, cards=%lu\n",scan.targetRank,(unsigned long)scan.cards.count);
+        return NO;
+    }
     int ranks[]={8,10,4,6};
-    for(int i=0;i<4;i++) assert(scan.cards[i].rank==ranks[i]);
+    for(int i=0;i<4;i++) if(scan.cards[i].rank!=ranks[i]) {
+        fprintf(stderr,"Reported rank-conflict fixture: card %d expected=%d, received=%d\n",i,ranks[i],scan.cards[i].rank);
+        return NO;
+    }
+    return YES;
 }
 
 int main(int argc,const char *argv[]) {
     @autoreleasepool {
-        if(argc!=2) { fprintf(stderr,"Usage: tripeaks-vision-tests level1.png\n"); return 2; }
+        BOOL allowUnavailable=argc==3 && strcmp(argv[2],"--allow-unavailable-vision")==0;
+        if(argc!=2 && !allowUnavailable) { fprintf(stderr,"Usage: tripeaks-vision-tests level1.png [--allow-unavailable-vision]\n"); return 2; }
         NSError *invalidError=nil;
         TPScan *invalid=[LCTriPeaksRecognizer scanImage:NULL pixels:[NSData data] width:0 height:0
             boardArea:CGRectZero targetArea:CGRectZero cardSize:CGSizeZero error:&invalidError];
         assert(!invalid && invalidError);
         NSURL *url=[NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]];
         testSixNineFixture(url.URLByDeletingLastPathComponent);
-        testReportedRankConflict(url.URLByDeletingLastPathComponent);
+        if(!testReportedRankConflict(url.URLByDeletingLastPathComponent,NO)) return 1;
         CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)url,NULL);
         assert(source);
         CGImageRef original=CGImageSourceCreateImageAtIndex(source,0,NULL); CFRelease(source);
@@ -89,6 +141,17 @@ int main(int argc,const char *argv[]) {
             cardSize:CGSizeMake(64.0/width,86.0/h) error:&blankError];
         CGImageRelease(blankImage);
         assert(!empty && blankError.localizedDescription.length);
+        puts("PASS: image validation, face/layout segmentation, real 6/9 glyphs, and blank-image errors");
+        if(!accurateVisionAvailable()) {
+            CGImageRelease(image);
+            if(allowUnavailable) {
+                puts("SKIP: live OCR assertions only; Vision Accurate cannot execute on this runner (exit 77).");
+                return 77;
+            }
+            fprintf(stderr,"FAIL: Vision Accurate unavailable; rerun on a supported macOS environment.\n");
+            return 1;
+        }
+        if(!testReportedRankConflict(url.URLByDeletingLastPathComponent,YES)) { CGImageRelease(image); return 1; }
         NSError *error=nil;
         TPScan *scan=[LCTriPeaksRecognizer scanImage:image pixels:pixels width:width height:h
             boardArea:CGRectMake(.04,.12,.92,.56) targetArea:CGRectMake(.71,.87,.20,.12)
