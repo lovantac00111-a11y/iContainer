@@ -21,9 +21,12 @@ static bool uniform(const SSTube *t) {
     for(int i=1;i<t->size;i++) if(t->cells[i]!=t->cells[0]) return false;
     return true;
 }
+static bool complete(const SSTube *tube) {
+    return tube->size==SS_CAPACITY && uniform(tube);
+}
 bool SSSolved(const SSBoard *b) {
     if(!SSValidate(b)) return false;
-    for(int i=0;i<b->count;i++) if(b->tubes[i].size && (b->tubes[i].size!=SS_CAPACITY || !uniform(&b->tubes[i]))) return false;
+    for(int i=0;i<b->count;i++) if(b->tubes[i].size && !complete(&b->tubes[i])) return false;
     return true;
 }
 int SSAmount(const SSBoard *b,int from,int to) {
@@ -63,10 +66,36 @@ uint64_t SSHash(const SSBoard *b) {
     }
     return h;
 }
-void SSMemoryReset(SSMemory *m) {if(m) {*m=(SSMemory){0};m->lastFrom=m->lastTo=-1;}}
-void SSMemoryRecord(SSMemory *m,const SSBoard *b,int from,int to) {
-    if(!m || !b) return;
-    m->states[m->count%64]=SSHash(b);m->count++;m->lastFrom=from;m->lastTo=to;
+void SSMemoryReset(SSMemory *memory) {
+    if(memory) *memory=(SSMemory){0};
+}
+static bool visited(const SSMemory *memory,uint64_t hash) {
+    if(!memory) return false;
+    for(unsigned i=0;i<memory->count;i++) {
+        if(memory->states[i]==hash) return true;
+    }
+    return false;
+}
+bool SSMemoryRecord(SSMemory *memory,const SSBoard *board) {
+    if(!memory || !SSValidate(board)) return false;
+    uint64_t hash=SSHash(board);
+    if(memory->count && memory->states[memory->count-1]==hash) return true;
+    if(visited(memory,hash)) return false;
+
+    int unknown=0,completed=0;
+    for(int i=0;i<board->count;i++) {
+        const SSTube *tube=&board->tubes[i];
+        if(complete(tube)) completed++;
+        for(int j=0;j<tube->size;j++) if(tube->cells[j]==SS_UNKNOWN) unknown++;
+    }
+    if(!memory->count || unknown<memory->fewestUnknown || completed>memory->mostCompleted) {
+        if(!memory->count || unknown<memory->fewestUnknown) memory->fewestUnknown=unknown;
+        if(completed>memory->mostCompleted) memory->mostCompleted=completed;
+        memory->count=0;
+    }
+    if(memory->count>=SS_HISTORY_LIMIT) return false;
+    memory->states[memory->count++]=hash;
+    return true;
 }
 bool SSSampleFrontier(const SSBoard *b,SSBoard *sample,uint32_t *seed) {
     if(!SSValidate(b) || !sample || !seed) return false;
@@ -123,10 +152,12 @@ static double future(const SSBoard *b,int depth,int from,int to,unsigned *budget
 }
 SSMove SSChooseMove(const SSBoard *b,const SSMemory *m,unsigned samples) {
     SSMove best={.from=-1,.to=-1,.score=-DBL_MAX};if(!SSValidate(b) || SSSolved(b)) return best;
+    if(m && m->count>=SS_HISTORY_LIMIT) return best;
     if(samples<16) samples=16;if(samples>256) samples=256;
     uint32_t initial=(uint32_t)(SSHash(b)^(SSHash(b)>>32));
     for(int i=0;i<b->count;i++) for(int j=0;j<b->count;j++) if(useful(b,i,j)) {
         SSBoard observed=*b;int n=SSAmount(b,i,j);SSApply(&observed,i,j);
+        if(visited(m,SSHash(&observed))) continue;
         int reveals=observed.tubes[i].size && observed.tubes[i].cells[observed.tubes[i].size-1]==SS_UNKNOWN;
         double sum=0,worst=DBL_MAX;unsigned stalled=0,done=0;uint32_t seed=initial;
         for(unsigned s=0;s<samples;s++) {
@@ -138,11 +169,6 @@ SSMove SSChooseMove(const SSBoard *b,const SSMemory *m,unsigned samples) {
             sum+=v;if(v<worst) worst=v;done++;
         }
         double score=.75*sum/done+.25*worst-80.0*stalled/done+reveals*12;
-        if(m) {
-            uint64_t hash=SSHash(&observed);unsigned limit=m->count<64 ? m->count:64;
-            for(unsigned k=0;k<limit;k++) if(m->states[k]==hash) {score-=45;break;}
-            if(m->lastFrom==j && m->lastTo==i && !reveals) score-=60;
-        }
         if(score>best.score) best=(SSMove){i,j,n,score,done};
     }
     return best;

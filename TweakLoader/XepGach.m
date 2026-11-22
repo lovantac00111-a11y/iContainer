@@ -989,14 +989,19 @@ static NSString *LCTPRankName(int rank) {
                 [self nextSymbolTurn:generation previous:current attempts:attempts-1];
             });return;
         }
-        SSBoard board=self->_symbolScan.board;SSMemory memory=self->_symbolMemory;
+        SSBoard board=self->_symbolScan.board;
         if(SSSolved(&board)) { [self stopWithMessage:@"Đã xếp xong các ống."];return; }
+        if(!SSMemoryRecord(&self->_symbolMemory,&board)) {
+            [self stopWithMessage:@"Đã dừng xếp ống để tránh lặp nước đổ."];
+            return;
+        }
+        SSMemory memory=self->_symbolMemory;
         self.status.text=@"Đang mô phỏng lớp ? đầu tiên của từng ống…";
         dispatch_async(self.imageProcessingQueue,^{
             SSMove move=SSChooseMove(&board,&memory,96);
             dispatch_async(dispatch_get_main_queue(),^{
                 if(![self canRun:generation]) return;
-                if(move.from<0) { [self finishCardAuto:@"Chưa có nước chuyển hợp lệ. Auto không dùng Rút về hoặc vật phẩm."];return; }
+                if(move.from<0) { [self stopWithMessage:@"Không còn nước chuyển mới. Đã dừng để tránh lặp."];return; }
                 [self performSymbolMove:move expected:board generation:generation];
             });
         });
@@ -1038,7 +1043,10 @@ static NSString *LCTPRankName(int rank) {
     [self currentSymbolScan:generation completion:^(BOOL valid) {
         BOOL stable=valid && previous.length==sizeof(SSScan) && [self symbolScan:previous.bytes matches:&self->_symbolScan];
         if(stable && SSMoveObserved(&before.board,&self->_symbolScan.board,move.from,move.to)) {
-            SSMemoryRecord(&self->_symbolMemory,&self->_symbolScan.board,move.from,move.to);
+            if(!SSMemoryRecord(&self->_symbolMemory,&self->_symbolScan.board)) {
+                [self stopWithMessage:@"Đã dừng xếp ống để tránh lặp nước đổ."];
+                return;
+            }
             TPAutoRetryConfirmClick(&self->_cardRetry);
             [self nextSymbolTurn:generation previous:nil attempts:12];return;
         }
