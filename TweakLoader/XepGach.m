@@ -885,12 +885,7 @@ static NSString *LCTPRankName(int rank) {
     CGSize size=self.gameWindow.bounds.size;
     XGRect viewport=LCAutomationViewport(size,self.cardMode);
     __block NSUInteger index=0;
-    void (^outline)(CGRect,UIColor *)=^(CGRect r,UIColor *color) {
-        if(CGRectIsEmpty(r)) return;
-        CGRect logical=CGRectMake(self.gameWindow.bounds.origin.x+(viewport.x+r.origin.x*viewport.width)*size.width,
-            self.gameWindow.bounds.origin.y+(viewport.y+r.origin.y*viewport.height)*size.height,
-            r.size.width*viewport.width*size.width,r.size.height*viewport.height*size.height);
-        CGRect rect=[self.gameWindow convertRect:logical toWindow:self.overlay];
+    void (^paintPath)(UIBezierPath *,UIColor *)=^(UIBezierPath *path,UIColor *color) {
         CAShapeLayer *shape;
         if(index<self.cardFrameLayers.count) shape=self.cardFrameLayers[index];
         else {
@@ -898,17 +893,34 @@ static NSString *LCTPRankName(int rank) {
             [self.cardFrameLayers addObject:shape]; [self.cardFrames.layer addSublayer:shape];
         }
         index++;
-        if(!shape.path || !CGRectEqualToRect(shape.frame,rect)) {
-            shape.frame=rect;
-            shape.path=[UIBezierPath bezierPathWithRoundedRect:shape.bounds cornerRadius:3].CGPath;
-        }
+        if(!CGRectEqualToRect(shape.frame,self.cardFrames.bounds)) shape.frame=self.cardFrames.bounds;
+        if(!shape.path || !CGPathEqualToPath(shape.path,path.CGPath)) shape.path=path.CGPath;
         if(!shape.strokeColor || !CGColorEqualToColor(shape.strokeColor,color.CGColor)) shape.strokeColor=color.CGColor;
         shape.hidden=NO;
     };
+    void (^outline)(CGRect,UIColor *)=^(CGRect r,UIColor *color) {
+        if(CGRectIsEmpty(r)) return;
+        CGRect logical=CGRectMake(self.gameWindow.bounds.origin.x+(viewport.x+r.origin.x*viewport.width)*size.width,
+            self.gameWindow.bounds.origin.y+(viewport.y+r.origin.y*viewport.height)*size.height,
+            r.size.width*viewport.width*size.width,r.size.height*viewport.height*size.height);
+        CGRect rect=[self.gameWindow convertRect:logical toWindow:self.overlay];
+        paintPath([UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:3],color);
+    };
     outline(self.targetCardArea,UIColor.systemYellowColor);
     outline(self.stockArea,UIColor.systemBlueColor);
-    for(TPOpenCard *card in self.cardScan.cards)
-        outline(card.rect,TPCanJoin(self.cardScan.targetRank,card.rank) ? UIColor.systemGreenColor : UIColor.systemOrangeColor);
+    for(TPOpenCard *card in self.cardScan.cards) {
+        UIColor *color=TPCanJoin(self.cardScan.targetRank,card.rank) ? UIColor.systemGreenColor : UIColor.systemOrangeColor;
+        if(card.corners.count!=4) {outline(card.rect,color);continue;}
+        UIBezierPath *path=[UIBezierPath bezierPath];
+        for(NSUInteger i=0;i<4;i++) {
+            CGPoint point;[card.corners[i] getValue:&point size:sizeof(point)];
+            CGPoint logical=CGPointMake(self.gameWindow.bounds.origin.x+(viewport.x+point.x*viewport.width)*size.width,
+                self.gameWindow.bounds.origin.y+(viewport.y+point.y*viewport.height)*size.height);
+            CGPoint overlay=[self.gameWindow convertPoint:logical toWindow:self.overlay];
+            if(i==0) [path moveToPoint:overlay];else [path addLineToPoint:overlay];
+        }
+        [path closePath];paintPath(path,color);
+    }
     for(NSUInteger i=index;i<self.cardFrameLayers.count;i++) self.cardFrameLayers[i].hidden=YES;
     [CATransaction commit];
 }

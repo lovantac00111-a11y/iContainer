@@ -339,3 +339,143 @@ int TPFindFaces(const uint8_t *rgba,int width,int height,TPRect region,double ca
     }
     free(mask); free(queue); return count;
 }
+
+static double TPCross(TPPoint a,TPPoint b,TPPoint c) {
+    return (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x);
+}
+static int TPPointOrder(const void *av,const void *bv) {
+    const TPPoint *a=av,*b=bv;
+    if(a->x!=b->x) return a->x<b->x ? -1:1;
+    return a->y<b->y ? -1:a->y>b->y;
+}
+static int TPFitFace(const int *pixels,int n,int stride,int left,int top,int radius,int width,int height,
+                     double expectedW,double expectedH,TPFace *face) {
+    TPPoint *points=malloc((size_t)n*sizeof(TPPoint)),*hull=malloc((size_t)(2*n+1)*sizeof(TPPoint));
+    if(!points || !hull) {free(points);free(hull);return -1;}
+    for(int i=0;i<n;i++) points[i]=(TPPoint){left+pixels[i]%stride,top+pixels[i]/stride};
+    qsort(points,(size_t)n,sizeof(TPPoint),TPPointOrder);
+    int k=0;
+    for(int i=0;i<n;i++) {
+        while(k>=2 && TPCross(hull[k-2],hull[k-1],points[i])<=0) k--;
+        hull[k++]=points[i];
+    }
+    int lower=k+1;
+    for(int i=n-2;i>=0;i--) {
+        while(k>=lower && TPCross(hull[k-2],hull[k-1],points[i])<=0) k--;
+        hull[k++]=points[i];
+    }
+    k--; free(points);
+    double best=1e100,bux=1,buy=0,bminu=0,bmaxu=0,bminv=0,bmaxv=0;
+    for(int i=0;i<k;i++) {
+        TPPoint a=hull[i],b=hull[(i+1)%k];
+        double dx=b.x-a.x,dy=b.y-a.y,length=sqrt(dx*dx+dy*dy);
+        if(length<1) continue;
+        double ux=dx/length,uy=dy/length,minu=1e100,maxu=-1e100,minv=1e100,maxv=-1e100;
+        for(int j=0;j<k;j++) {
+            double u=hull[j].x*ux+hull[j].y*uy,v=-hull[j].x*uy+hull[j].y*ux;
+            if(u<minu) minu=u;if(u>maxu) maxu=u;if(v<minv) minv=v;if(v>maxv) maxv=v;
+        }
+        double area=(maxu-minu)*(maxv-minv);
+        if(area<best) {best=area;bux=ux;buy=uy;bminu=minu;bmaxu=maxu;bminv=minv;bmaxv=maxv;}
+    }
+    free(hull);
+    if(best==1e100) return 0;
+    double cx=bux*(bminu+bmaxu)/2-buy*(bminv+bmaxv)/2;
+    double cy=buy*(bminu+bmaxu)/2+bux*(bminv+bmaxv)/2;
+    double fw=bmaxu-bminu,fh=bmaxv-bminv,ux=bux,uy=buy;
+    if(fw>fh) {double temp=fw;fw=fh;fh=temp;ux=-buy;uy=bux;}
+    // Undo the cross-shaped erosion in the fitted rectangle's own axes.
+    double padding=radius*fmax(fabs(ux),fabs(uy));fw+=1+2*padding;fh+=1+2*padding;
+    if(fw<expectedW*.78 || fw>expectedW*1.18 || fh<expectedH*.78 || fh>expectedH*1.18) return 0;
+    double signs[4][2]={{-1,-1},{1,-1},{1,1},{-1,1}};
+    double minx=1,miny=1,maxx=0,maxy=0;
+    for(int i=0;i<4;i++) {
+        double x=cx+signs[i][0]*ux*fw/2-signs[i][1]*uy*fh/2;
+        double y=cy+signs[i][0]*uy*fw/2+signs[i][1]*ux*fh/2;
+        if(x < -2 || y < -2 || x>width+1 || y>height+1) return 0;
+        x=fmax(0,fmin(1,x/width));y=fmax(0,fmin(1,y/height));
+        face->corners[i]=(TPPoint){x,y};
+        if(x<minx) minx=x;if(x>maxx) maxx=x;if(y<miny) miny=y;if(y>maxy) maxy=y;
+    }
+    face->bounds=(TPRect){minx,miny,maxx-minx,maxy-miny};return 1;
+}
+int TPFindOrientedFaces(const uint8_t *rgba,int width,int height,TPRect region,double cardWidth,double cardHeight,TPFace *faces,int capacity) {
+    if(!rgba || !faces || width<=0 || height<=0 || width>8192 || height>8192 || capacity<=0 ||
+       !isfinite(region.x+region.y+region.width+region.height+cardWidth+cardHeight) ||
+       region.x<0 || region.y<0 || region.width<=0 || region.height<=0 || region.x+region.width>1 || region.y+region.height>1 ||
+       cardWidth<=0 || cardHeight<=0 || cardWidth>1 || cardHeight>1) return -1;
+    int left=(int)(region.x*width),top=(int)(region.y*height),w=(int)(region.width*width),h=(int)(region.height*height);
+    if(w<=0 || h<=0) return -1;
+    size_t size=(size_t)w*h;uint8_t *mask=calloc(size,1);int *queue=malloc(size*sizeof(int));
+    if(!mask || !queue) {free(mask);free(queue);return -1;}
+    int radius=(int)(cardWidth*width*.035);if(radius<2) radius=2;
+    for(int y=0;y<h;y++) for(int x=0;x<w;x++) {
+        int px=left+x,py=top+y;
+        mask[y*w+x]=(uint8_t)(white(rgba,width,height,px,py) && white(rgba,width,height,px-radius,py) &&
+            white(rgba,width,height,px+radius,py) && white(rgba,width,height,px,py-radius) && white(rgba,width,height,px,py+radius));
+    }
+    int count=0;
+    for(int start=0;start<w*h;start++) if(mask[start]) {
+        int head=0,tail=1;queue[0]=start;mask[start]=0;
+        while(head<tail) {
+            int pos=queue[head++],x=pos%w,y=pos/w;
+            int ns[4]={x>0 ? pos-1:-1,x+1<w ? pos+1:-1,y>0 ? pos-w:-1,y+1<h ? pos+w:-1};
+            for(int i=0;i<4;i++) if(ns[i]>=0 && mask[ns[i]]) {mask[ns[i]]=0;queue[tail++]=ns[i];}
+        }
+        double area=cardWidth*width*cardHeight*height;
+        if(tail<area*.32 || tail>area*1.4) continue;
+        TPFace face;int fit=TPFitFace(queue,tail,w,left,top,radius,width,height,cardWidth*width,cardHeight*height,&face);
+        if(fit<0) {count=-1;break;}
+        if(!fit) continue;
+        if(count>=capacity) {count=-1;break;}
+        faces[count++]=face;
+    }
+    free(mask);free(queue);return count;
+}
+int TPWarpFace(const uint8_t *rgba,int width,int height,const TPFace *face,int flipped,uint8_t *output,int ow,int oh) {
+    if(!rgba || !face || !output || width<=0 || height<=0 || width>8192 || height>8192 || ow<1 || oh<1 || ow>512 || oh>512) return 0;
+    for(int i=0;i<4;i++) if(!isfinite(face->corners[i].x+face->corners[i].y) || face->corners[i].x<0 || face->corners[i].x>1 || face->corners[i].y<0 || face->corners[i].y>1) return 0;
+    for(int y=0;y<oh;y++) for(int x=0;x<ow;x++) {
+        double u=(x+.5)/ow,v=(y+.5)/oh;if(flipped) {u=1-u;v=1-v;}
+        double weights[4]={(1-u)*(1-v),u*(1-v),u*v,(1-u)*v},sx=0,sy=0;
+        for(int i=0;i<4;i++) {sx+=weights[i]*face->corners[i].x*width;sy+=weights[i]*face->corners[i].y*height;}
+        sx=fmax(0,fmin(width-1,sx));sy=fmax(0,fmin(height-1,sy));
+        int x0=(int)sx,y0=(int)sy,x1=x0+1<width ? x0+1:x0,y1=y0+1<height ? y0+1:y0;
+        double tx=sx-x0,ty=sy-y0;
+        for(int c=0;c<4;c++) output[((size_t)y*ow+x)*4+c]=(uint8_t)(
+            rgba[((size_t)y0*width+x0)*4+c]*(1-tx)*(1-ty)+rgba[((size_t)y0*width+x1)*4+c]*tx*(1-ty)+
+            rgba[((size_t)y1*width+x0)*4+c]*(1-tx)*ty+rgba[((size_t)y1*width+x1)*4+c]*tx*ty+.5);
+    }
+    return 1;
+}
+int TPMatchOrientedRank(const uint8_t *rgba,int width,int height,const TPFace *face) {
+    uint8_t normalized[96*128*4];int result=0;
+    for(int flipped=0;flipped<2;flipped++) {
+        if(!TPWarpFace(rgba,width,height,face,flipped,normalized,96,128)) return 0;
+        int rank=TPMatchRank(normalized,96,128,(TPRect){0,0,1,1});
+        if(rank && result && rank!=result) return 0;
+        if(rank) result=rank;
+    }
+    return result;
+}
+double TPFaceOverlap(const TPFace *a,const TPFace *b) {
+    if(!a || !b) return 0;
+    TPPoint polygon[32],next[32];int n=4;
+    for(int i=0;i<4;i++) polygon[i]=a->corners[i];
+    for(int edge=0;edge<4 && n;edge++) {
+        TPPoint p=b->corners[edge],q=b->corners[(edge+1)%4];int count=0;
+        TPPoint previous=polygon[n-1];double prev=TPCross(p,q,previous);
+        for(int i=0;i<n;i++) {
+            TPPoint current=polygon[i];double cur=TPCross(p,q,current);
+            if((prev>=0)!=(cur>=0)) {
+                double t=prev/(prev-cur);
+                next[count++]=(TPPoint){previous.x+t*(current.x-previous.x),previous.y+t*(current.y-previous.y)};
+            }
+            if(cur>=0) next[count++]=current;
+            previous=current;prev=cur;
+        }
+        n=count;for(int i=0;i<n;i++) polygon[i]=next[i];
+    }
+    double area=0;for(int i=0;i<n;i++) area+=polygon[i].x*polygon[(i+1)%n].y-polygon[i].y*polygon[(i+1)%n].x;
+    return fabs(area)/2;
+}

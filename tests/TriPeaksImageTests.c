@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 static void fill(uint8_t *image,int width,int x,int y,int w,int h,int r,int g,int b) {
     for(int row=y;row<y+h;row++) for(int col=x;col<x+w;col++) {
         uint8_t *p=image+((size_t)row*width+col)*4;
@@ -32,6 +33,9 @@ static void testAutomaticLayout(void) {
             if(edgeFaces[i].x+edgeFaces[i].width>.99) rightFound=1;
         }
         assert(leftFound && rightFound);
+        TPFace oriented[8];
+        assert(TPFindOrientedFaces(image,w,h,layout.board,layout.cardWidth,layout.cardHeight,oriented,8)==3);
+        assert(TPFindOrientedFaces(image,w,h,layout.board,layout.cardWidth,layout.cardHeight,oriented,2)==-1);
         fill(image,w,170*scale,430*scale,40*scale,54*scale,255,255,255);
         assert(!TPDetectLayout(image,w,h,&layout)); // two plausible targets: refuse
         free(image);
@@ -70,10 +74,26 @@ static void testSixNineShapes(void) {
     fill(six,100,0,0,100,240,140,70,180);
     assert(TPMatchRank(six,100,240,face)==0); // purple back must never be a rank
 }
+static void testOrientedGeometry(void) {
+    TPFace a={.corners={{.1,.1},{.4,.1},{.4,.4},{.1,.4}}};
+    TPFace b={.corners={{.3,.1},{.6,.1},{.6,.4},{.3,.4}}};
+    assert(fabs(TPFaceOverlap(&a,&a)-.09)<1e-9);
+    assert(fabs(TPFaceOverlap(&a,&b)-.03)<1e-9);
+    assert(fabs(TPFaceOverlap(&a,&b)-TPFaceOverlap(&b,&a))<1e-9);
+    TPFace tiltedA={.corners={{.1,.1},{.2,.1},{.8,.7},{.7,.7}}};
+    TPFace tiltedB={.corners={{.1,.3},{.2,.3},{.8,.9},{.7,.9}}};
+    assert(TPFaceOverlap(&tiltedA,&tiltedB)<1e-9); // bounding boxes overlap, actual cards don't
+    assert(TPFindOrientedFaces(NULL,100,200,(TPRect){0,0,1,1},.2,.2,&a,1)==-1);
+    uint8_t blank[100*200*4]={0},warped[96*128*4];
+    assert(TPFindOrientedFaces(blank,100,200,(TPRect){0,0,1,1},.2,.2,&a,1)==0);
+    assert(TPWarpFace(blank,100,200,&b,0,warped,96,128));
+    assert(TPMatchOrientedRank(blank,100,200,&b)==0);
+}
 int main(int argc,char **argv) {
     testAutomaticLayout();
     testStockChanges();
     testSixNineShapes();
+    testOrientedGeometry();
     uint8_t image[200*400*4]={0}; TPRect faces[52];
     TPRect next;
     assert(!TPDetectVictory(image,200,400,&next));

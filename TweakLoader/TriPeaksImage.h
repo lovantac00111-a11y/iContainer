@@ -1,6 +1,13 @@
 #pragma once
 #include <stdint.h>
 typedef struct { double x,y,width,height; } TPRect;
+typedef struct { double x,y; } TPPoint;
+typedef struct { TPPoint corners[4]; TPRect bounds; } TPFace;
+int TPFindOrientedFaces(const uint8_t *rgba,int width,int height,TPRect region,double cardWidth,double cardHeight,TPFace *faces,int capacity);
+int TPWarpFace(const uint8_t *rgba,int width,int height,const TPFace *face,int flipped,uint8_t *output,int outputWidth,int outputHeight);
+// Match both possible portrait directions; return 0 if they disagree.
+int TPMatchOrientedRank(const uint8_t *rgba,int width,int height,const TPFace *face);
+double TPFaceOverlap(const TPFace *a,const TPFace *b);
 // Returns full light card faces; thin borders of purple backs are excluded.
 // Rectangles are normalized top-left image coordinates. -1 means invalid input/allocation/overflow.
 int TPFindFaces(const uint8_t *rgba,int width,int height,TPRect region,double cardWidth,double cardHeight,TPRect *faces,int capacity);

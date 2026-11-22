@@ -228,6 +228,69 @@ static void testWildTarget(NSURL *folder) {
     }
     CGImageRelease(original);
 }
+static void testRotatedCards(NSURL *folder) {
+    CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)[folder URLByAppendingPathComponent:@"tripeaks-rotated.png"],NULL);assert(source);
+    CGImageRef original=CGImageSourceCreateImageAtIndex(source,0,NULL);CFRelease(source);assert(original);
+    for(int variant=0;variant<3;variant++) {
+        double scale=.75+variant*.25;
+        int w=(int)round(CGImageGetWidth(original)*scale),h=(int)round(CGImageGetHeight(original)*scale);
+        NSMutableData *pixels=[NSMutableData dataWithLength:(NSUInteger)w*h*4];
+        CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
+        CGContextRef context=CGBitmapContextCreate(pixels.mutableBytes,(size_t)w,(size_t)h,8,(size_t)w*4,rgb,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(rgb);assert(context);CGContextDrawImage(context,CGRectMake(0,0,w,h),original);
+        CGImageRef image=CGBitmapContextCreateImage(context);CGContextRelease(context);assert(image);
+        TPLayout layout;assert(TPDetectLayout(pixels.bytes,w,h,&layout));
+        NSError *error=nil;
+        TPScan *scan=[LCTriPeaksRecognizer scanImage:image pixels:pixels width:w height:h
+            boardArea:CGRectMake(layout.board.x,layout.board.y,layout.board.width,layout.board.height)
+            targetArea:CGRectInset(CGRectMake(layout.target.x,layout.target.y,layout.target.width,layout.target.height),-.01,-.008)
+            cardSize:CGSizeMake(layout.cardWidth,layout.cardHeight) error:&error];
+        CGImageRelease(image);
+        if(!scan) fprintf(stderr,"Rotated fixture: %s\n",error.description.UTF8String);
+        assert(scan && scan.targetRank==8 && scan.cards.count==5);
+        int counts[14]={0},tilted=0;
+        for(TPOpenCard *card in scan.cards) {
+            assert(card.rank>=1 && card.rank<=13 && card.corners.count==4);counts[card.rank]++;
+            CGPoint a,b;[card.corners[0] getValue:&a size:sizeof(a)];[card.corners[1] getValue:&b size:sizeof(b)];
+            if(fabs(a.x-b.x)>.002 && fabs(a.y-b.y)>.002) tilted++;
+        }
+        assert(counts[10]==1 && counts[6]==1 && counts[4]==1 && counts[8]==1 && counts[7]==1 && tilted==4);
+    }
+    CGImageRelease(original);
+}
+static void testRankRotationMatrix(NSURL *folder) {
+    struct {const char *file;int rank,x,y,w,h;} samples[]={
+        {"tripeaks-open-ranks.png",1,254,425,89,118},{"tripeaks-open-ranks.png",2,348,425,89,118},
+        {"tripeaks-open-ranks.png",3,207,550,89,119},{"tripeaks-open-ranks.png",4,301,550,89,119},
+        {"tripeaks-open-ranks.png",5,207,299,89,118},{"tripeaks-open-ranks.png",6,254,174,89,118},
+        {"tripeaks-open-ranks.png",7,113,550,89,119},{"tripeaks-open-ranks.png",8,301,299,89,118},
+        {"tripeaks-six-nine.png",9,4,4,88,116},{"tripeaks-red-ranks.png",10,204,413,93,116},
+        {"tripeaks-wild.png",11,159,183,69,92},{"tripeaks-open-ranks.png",12,160,425,89,118},
+        {"tripeaks-open-ranks.png",13,395,550,89,119}};
+    int angles[]={0,17,45,90,135,180,270};
+    for(size_t i=0;i<sizeof(samples)/sizeof(samples[0]);i++) {
+        NSURL *url=[folder URLByAppendingPathComponent:[NSString stringWithUTF8String:samples[i].file]];
+        CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)url,NULL);assert(source);
+        CGImageRef image=CGImageSourceCreateImageAtIndex(source,0,NULL);CFRelease(source);assert(image);
+        CGImageRef card=CGImageCreateWithImageInRect(image,CGRectMake(samples[i].x,samples[i].y,samples[i].w,samples[i].h));
+        CGImageRelease(image);assert(card);
+        for(size_t angle=0;angle<sizeof(angles)/sizeof(angles[0]);angle++) { @autoreleasepool {
+            NSMutableData *pixels=[NSMutableData dataWithLength:300*400*4];
+            CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
+            CGContextRef context=CGBitmapContextCreate(pixels.mutableBytes,300,400,8,300*4,rgb,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
+            CGColorSpaceRelease(rgb);assert(context);
+            CGContextSetRGBFillColor(context,10/255.0,80/255.0,45/255.0,1);CGContextFillRect(context,CGRectMake(0,0,300,400));
+            CGContextTranslateCTM(context,150,200);CGContextRotateCTM(context,angles[angle]*3.141592653589793/180);
+            CGContextSetInterpolationQuality(context,kCGInterpolationHigh);
+            CGContextDrawImage(context,CGRectMake(-samples[i].w/2.0,-samples[i].h/2.0,samples[i].w,samples[i].h),card);CGContextRelease(context);
+            TPFace faces[4];int n=TPFindOrientedFaces(pixels.bytes,300,400,(TPRect){0,0,1,1},samples[i].w/300.0,samples[i].h/400.0,faces,4);
+            int rank=n==1 ? TPMatchOrientedRank(pixels.bytes,300,400,&faces[0]) : 0;
+            if(rank!=samples[i].rank) fprintf(stderr,"Rank rotation matrix expected=%d angle=%d got=%d faces=%d\n",samples[i].rank,angles[angle],rank,n);
+            assert(n==1 && rank==samples[i].rank);
+        }}
+        CGImageRelease(card);
+    }
+}
 static void testGameFontFixtures(NSURL *folder) {
     NSArray *names=@[@"tripeaks-open-ranks.png",@"tripeaks-red-ranks.png",@"tripeaks-level1.png"];
     int expected[3][12]={{6,5,8,12,1,2,7,3,4,13,1,2},{8,10,4,6},{1}};
@@ -275,6 +338,8 @@ int main(int argc,const char *argv[]) {
         testGameFontFixtures(url.URLByDeletingLastPathComponent);
         testEdgeCards(url.URLByDeletingLastPathComponent);
         testWildTarget(url.URLByDeletingLastPathComponent);
+        testRotatedCards(url.URLByDeletingLastPathComponent);
+        testRankRotationMatrix(url.URLByDeletingLastPathComponent);
         testVictoryDialog(url.URLByDeletingLastPathComponent);
         testLossDialogs(url.URLByDeletingLastPathComponent);
         if(!testReportedRankConflict(url.URLByDeletingLastPathComponent,NO)) return 1;

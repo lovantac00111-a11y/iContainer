@@ -182,6 +182,27 @@ static int TPReadFaceRank(CGImageRef image,NSData *pixels,NSInteger width,NSInte
     }
     return result;
 }
+static int TPReadOrientedRank(NSData *pixels,NSInteger width,NSInteger height,const TPFace *face,NSError **error) {
+    int matched=TPMatchOrientedRank(pixels.bytes,(int)width,(int)height,face);
+    if(matched) return matched;
+    int result=0;NSError *lastError=nil;
+    for(int flipped=0;flipped<2;flipped++) {
+        NSMutableData *upright=[NSMutableData dataWithLength:96*128*4];
+        if(!TPWarpFace(pixels.bytes,(int)width,(int)height,face,flipped,upright.mutableBytes,96,128)) continue;
+        CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
+        CGContextRef context=CGBitmapContextCreate(upright.mutableBytes,96,128,8,96*4,rgb,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(rgb);if(!context) continue;
+        CGImageRef image=CGBitmapContextCreateImage(context);CGContextRelease(context);if(!image) continue;
+        int rank=TPReadFaceRank(image,upright,96,128,CGRectMake(0,0,1,1),.8,&lastError);
+        CGImageRelease(image);
+        if(result && rank && rank!=result) {
+            if(error) *error=TPError(@"Hai hướng xoay của lá cho hạng khác nhau. Chờ ảnh rõ rồi quét lại.");return 0;
+        }
+        if(rank) result=rank;
+    }
+    if(!result && error) *error=lastError ?: TPError(@"Chưa đọc rõ lá bài nghiêng. Đang chờ quét lại.");
+    return result;
+}
 @implementation LCTriPeaksRecognizer
 + (TPScan *)scanImage:(CGImageRef)image pixels:(NSData *)pixels width:(NSInteger)width height:(NSInteger)height
            boardArea:(CGRect)board targetArea:(CGRect)target cardSize:(CGSize)cardSize error:(NSError **)error {
@@ -200,19 +221,27 @@ static int TPReadFaceRank(CGImageRef image,NSData *pixels,NSInteger width,NSInte
         targetRank=TPReadFaceRank(image,pixels,width,height,CGRectMake(faces[0].x,faces[0].y,faces[0].width,faces[0].height),.75,error);
     }
     if(!targetRank) return nil;
-    int count=TPFindFaces(pixels.bytes,(int)width,(int)height,(TPRect){board.origin.x,board.origin.y,board.size.width,board.size.height},cardSize.width,cardSize.height,faces,TP_MAX_CARDS);
+    TPFace orientedFaces[TP_MAX_CARDS];
+    int count=TPFindOrientedFaces(pixels.bytes,(int)width,(int)height,(TPRect){board.origin.x,board.origin.y,board.size.width,board.size.height},cardSize.width,cardSize.height,orientedFaces,TP_MAX_CARDS);
     if(count<0) { if(error) *error=TPError(@"Không tách được các mặt bài. Kiểm tra vùng bàn và kích thước lá."); return nil; }
     NSMutableArray<TPOpenCard *> *cards=[NSMutableArray new];
     for(int i=0;i<count;i++) {
-        CGRect rect=CGRectMake(faces[i].x,faces[i].y,faces[i].width,faces[i].height);
-        int rank=TPReadFaceRank(image,pixels,width,height,rect,.8,error);
+        TPFace face=orientedFaces[i];
+        CGRect rect=CGRectMake(face.bounds.x,face.bounds.y,face.bounds.width,face.bounds.height);
+        int rank=TPReadOrientedRank(pixels,width,height,&face,error);
         if(!rank) return nil;
-        TPOpenCard *card=[TPOpenCard new]; card.rank=rank; card.rect=rect; [cards addObject:card];
+        TPOpenCard *card=[TPOpenCard new]; card.rank=rank; card.rect=rect;
+        NSMutableArray<NSValue *> *corners=[NSMutableArray new];
+        for(int j=0;j<4;j++) {
+            CGPoint point=CGPointMake(face.corners[j].x,face.corners[j].y);
+            [corners addObject:[NSValue value:&point withObjCType:@encode(CGPoint)]];
+        }
+        card.corners=corners;[cards addObject:card];
     }
     // Overlapping recognized faces cannot both be exposed. Never guess their stacking order.
     for(NSUInteger i=0;i<cards.count;i++) for(NSUInteger j=i+1;j<cards.count;j++) {
-        CGRect overlap=CGRectIntersection(cards[i].rect,cards[j].rect);
-        if(!CGRectIsNull(overlap) && overlap.size.width*overlap.size.height>cardSize.width*cardSize.height*.12) {
+        double overlap=TPFaceOverlap(&orientedFaces[i],&orientedFaces[j]);
+        if(overlap>cardSize.width*cardSize.height*.12) {
             if(error) *error=TPError(@"Có lá bài chồng nhau chưa rõ. Chờ lật bài và quét lại."); return nil;
         }
     }

@@ -4,6 +4,8 @@
 @interface TPOpenCard : NSObject
 @property(nonatomic) int rank;
 @property(nonatomic) CGRect rect;
+// Four normalized clockwise corners; rect remains the axis-aligned hit bounds.
+@property(nonatomic,strong) NSArray<NSValue *> *corners;
 @end
 
 @interface TPScan : NSObject
