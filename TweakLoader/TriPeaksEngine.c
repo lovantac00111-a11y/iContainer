@@ -1,6 +1,18 @@
 #include "TriPeaksEngine.h"
 #include <string.h>
 
+void TPAutoRetryReset(TPAutoRetryState *state) {
+    if(state) *state=(TPAutoRetryState){0};
+}
+void TPAutoRetryConfirmClick(TPAutoRetryState *state) {
+    if(state) state->confirmedClick=true;
+}
+bool TPAutoRetryBegin(TPAutoRetryState *state) {
+    if(!state || (state->retried && !state->confirmedClick)) return false;
+    state->retried=true; state->confirmedClick=false;
+    return true;
+}
+
 bool TPCanJoin(int target, int rank) {
     if(target==TP_RANK_WILD) return rank>=1 && rank<=13;
     if(target<1 || target>13 || rank<1 || rank>13) return false;

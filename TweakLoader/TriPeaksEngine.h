@@ -18,3 +18,9 @@ typedef struct {
 } TPChoice;
 bool TPCanJoin(int target, int rank);
 TPChoice TPChooseMove(int target, const TPCard *cards, int count, unsigned nodeLimit);
+
+typedef struct { bool retried; bool confirmedClick; } TPAutoRetryState;
+void TPAutoRetryReset(TPAutoRetryState *state);
+void TPAutoRetryConfirmClick(TPAutoRetryState *state);
+// One automatic restart per stall. Only a confirmed game response rearms it.
+bool TPAutoRetryBegin(TPAutoRetryState *state);

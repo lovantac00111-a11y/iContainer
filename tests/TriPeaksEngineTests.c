@@ -15,6 +15,16 @@ static int oracle(int target,const TPCard *cards,int count,unsigned used) {
     return best;
 }
 int main(void) {
+    TPAutoRetryState retry;
+    TPAutoRetryReset(&retry);
+    assert(TPAutoRetryBegin(&retry));
+    assert(!TPAutoRetryBegin(&retry)); // second stop with no confirmed click is final
+    TPAutoRetryConfirmClick(&retry);
+    assert(TPAutoRetryBegin(&retry)); // actual progress permits a retry after a later stall
+    assert(!TPAutoRetryBegin(&retry));
+    TPAutoRetryReset(&retry); // user starts a new session
+    assert(TPAutoRetryBegin(&retry));
+    assert(!TPAutoRetryBegin(NULL));
     assert(TPCanJoin(13,1) && TPCanJoin(1,13));
     assert(TPCanJoin(1,2) && TPCanJoin(12,13));
     assert(!TPCanJoin(1,1) && !TPCanJoin(0,1) && !TPCanJoin(13,14));

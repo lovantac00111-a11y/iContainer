@@ -62,6 +62,7 @@ static NSString *LCTPRankName(int rank) {
     XGPiece _pieces[3];
     double _sourceX[3], _sourceY[3];
     XGPlan _plan;
+    TPAutoRetryState _cardRetry;
 }
 @property(nonatomic,strong) XGOverlayWindow *overlay;
 @property(nonatomic,weak) UIWindow *gameWindow;
@@ -98,6 +99,8 @@ static NSString *LCTPRankName(int rank) {
 @property(nonatomic,strong) dispatch_queue_t imageProcessingQueue;
 @property(nonatomic) NSTimeInterval lastDirectCapture;
 @property(nonatomic) NSUInteger cardRecoveryRounds;
+@property(nonatomic) BOOL cardRestartPending,cardControlsCompact;
+@property(nonatomic,strong) UIButton *cardStopButton;
 @end
 
 @implementation LCXepGach
@@ -184,8 +187,9 @@ static NSString *LCTPRankName(int rank) {
         self.panel.layer.cornerRadius=16; [root addSubview:self.panel];
         self.startButton=[self button:@"▶ Bắt đầu auto" action:@selector(startCardAuto)];
         self.startButton.frame=CGRectMake(5,3,135,38); [self.panel addSubview:self.startButton];
-        UIButton *stop=[self button:@"■ Dừng" action:@selector(stop)];
-        stop.frame=CGRectMake(140,3,75,38); [self.panel addSubview:stop];
+        self.cardStopButton=[self button:@"■ Dừng" action:@selector(stop)];
+        self.cardStopButton.frame=CGRectMake(140,3,75,38); [self.panel addSubview:self.cardStopButton];
+        self.cardStopButton.accessibilityLabel=@"Dừng giải bài tự động";
         self.status=[UILabel new]; self.status.font=[UIFont systemFontOfSize:10]; self.status.numberOfLines=2;
         self.status.frame=CGRectMake(8,42,204,32); [self.panel addSubview:self.status];
         self.status.text=@"Đang tự lấy ảnh và nhận diện vùng bài…";
@@ -231,11 +235,18 @@ static NSString *LCTPRankName(int rank) {
 - (void)layout {
     CGRect available=UIEdgeInsetsInsetRect(self.overlay.rootViewController.view.bounds,self.overlay.safeAreaInsets);
     if(self.cardMode) {
-        if(CGRectIsEmpty(self.panel.frame)) self.panel.frame=CGRectMake(available.origin.x+6,available.origin.y+6,220,80);
-        CGRect f=self.panel.frame; f.size=CGSizeMake(220,80);
+        CGFloat width=self.cardControlsCompact ? 44 : 220,height=self.cardControlsCompact ? 44 : 80;
+        if(CGRectIsEmpty(self.panel.frame)) self.panel.frame=CGRectMake(available.origin.x+6,available.origin.y+6,width,height);
+        CGRect f=self.panel.frame; f.size=CGSizeMake(width,height);
         f.origin.x=MAX(available.origin.x,MIN(f.origin.x,CGRectGetMaxX(available)-f.size.width));
         f.origin.y=MAX(available.origin.y,MIN(f.origin.y,CGRectGetMaxY(available)-f.size.height));
-        self.panel.frame=f; self.cardFrames.frame=self.overlay.rootViewController.view.bounds;
+        self.panel.frame=f; self.panel.layer.cornerRadius=self.cardControlsCompact ? 22 : 16;
+        self.startButton.hidden=self.cardControlsCompact;
+        self.status.hidden=self.cardControlsCompact;
+        self.cardStopButton.frame=self.cardControlsCompact ? CGRectMake(0,0,44,44) : CGRectMake(140,3,75,38);
+        [self.cardStopButton setTitle:self.cardControlsCompact ? @"■" : @"■ Dừng" forState:UIControlStateNormal];
+        self.cardStopButton.titleLabel.font=[UIFont systemFontOfSize:self.cardControlsCompact ? 18 : 13 weight:UIFontWeightSemibold];
+        self.cardFrames.frame=self.overlay.rootViewController.view.bounds;
         [self renderCardFrames];
         if(self.running && !CGSizeEqualToSize(self.runBounds,self.gameWindow.bounds.size)) [self stopWithMessage:@"Cửa sổ đã đổi kích thước. Bấm Bắt đầu auto lại."];
         return;
@@ -265,9 +276,28 @@ static NSString *LCTPRankName(int rank) {
 - (void)stopWithMessage:(NSString *)message {
     self.generation++; self.running=NO; self.busy=NO;
     self.advancingCardLevel=NO;
+    self.cardRestartPending=NO; self.cardControlsCompact=NO;
+    TPAutoRetryReset(&_cardRetry);
     [self.startButton setTitle:self.cardMode ? @"▶ Bắt đầu auto" : @"Chạy" forState:UIControlStateNormal];
     if(self.cardMode) { self.panel.hidden=NO; self.cardFrames.hidden=NO; }
     self.status.text=message;
+    if(self.cardMode && self.panel) [self layout];
+}
+- (void)finishCardAuto:(NSString *)message {
+    BOOL usable=self.cardMode && self.cardControlsCompact && self.capturing && self.gameWindow &&
+        !self.gameWindow.hidden && !self.overlay.hidden && CGSizeEqualToSize(self.runBounds,self.gameWindow.bounds.size);
+    if(!usable || !TPAutoRetryBegin(&_cardRetry)) { [self stopWithMessage:message]; return; }
+    // Cancel old callbacks, but keep only the small Stop control available
+    // throughout the single restart. An explicit Stop never enters this path.
+    NSUInteger generation=++self.generation;
+    self.running=NO; self.busy=YES; self.cardRestartPending=YES;
+    self.advancingCardLevel=NO; self.cardRecoveryRounds=0;
+    self.status.text=@"Đang tự chạy lại một lần…";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        if(generation!=self.generation || !self.cardRestartPending || self.overlay.hidden) return;
+        self.cardRestartPending=NO;
+        [self prepareCardAuto:generation attempts:4];
+    });
 }
 - (void)close {
     [self.cardPreviewTimer invalidate]; self.cardPreviewTimer=nil;
@@ -797,9 +827,11 @@ static NSString *LCTPRankName(int rank) {
 #pragma mark - TriPeaks
 
 - (void)startCardAuto {
-    if(self.running) return;
+    if(self.running || self.cardRestartPending) return;
     [self stopWithMessage:@"Đang tự quét và căn vùng bài…"];
     self.cardRecoveryRounds=0;
+    self.cardControlsCompact=YES; self.runBounds=self.gameWindow.bounds.size;
+    [self layout];
     self.busy=YES; NSUInteger generation=self.generation;
     [self prepareCardAuto:generation attempts:4];
 }
@@ -815,7 +847,7 @@ static NSString *LCTPRankName(int rank) {
             return;
         }
         self.busy=NO;
-        if(!frame) { [self stopWithMessage:self.captureError ?: @"Đã lấy ảnh nhiều lần nhưng chưa nhận được ảnh game."]; return; }
+        if(!frame) { [self finishCardAuto:self.captureError ?: @"Đã lấy ảnh nhiều lần nhưng chưa nhận được ảnh game."]; return; }
         self.running=YES; self.runBounds=self.gameWindow.bounds.size; self.automaticDraw=YES;
         [self.startButton setTitle:@"Đang chạy…" forState:UIControlStateNormal];
         [self nextCardTurn:generation];
@@ -1023,7 +1055,7 @@ static NSString *LCTPRankName(int rank) {
                     self.status.text=@"Đang lấy ảnh lại để xác nhận màn chuyển ải…";
                     [self confirmCardDialog:dialog generation:transition attempts:attempts-1]; return;
                 }
-                [self stopWithMessage:self.captureError ?: @"Đã lấy ảnh nhiều lần nhưng chưa xác nhận được màn chuyển ải."]; return;
+                [self finishCardAuto:self.captureError ?: @"Đã lấy ảnh nhiều lần nhưng chưa xác nhận được màn chuyển ải."]; return;
             }
             TPDialogKind actual=TPDetectDialog(frame.pixels.bytes,(int)frame.width,(int)frame.height,&next);
             if(actual!=dialog) {
@@ -1040,7 +1072,7 @@ static NSString *LCTPRankName(int rank) {
             [LCAutoClicker.shared tapInWindow:self.gameWindow point:point shouldCancel:^BOOL { return ![self canRun:transition]; }
                 completion:^(NSError *error) {
                     if(![self canRun:transition]) return;
-                    if(error) { [self stopWithMessage:error.localizedDescription]; return; }
+                    if(error) { [self finishCardAuto:error.localizedDescription]; return; }
                     [self waitForCardDialogResult:dialog generation:transition attempts:30];
                 }];
         }];
@@ -1055,17 +1087,19 @@ static NSString *LCTPRankName(int rank) {
             TPLayout layout; TPRect next;
             TPDialogKind actual=frame ? TPDetectDialog(frame.pixels.bytes,(int)frame.width,(int)frame.height,&next) : TP_DIALOG_NONE;
             if(dialog==TP_DIALOG_GIVE_UP && actual==TP_DIALOG_LOSE) {
+                TPAutoRetryConfirmClick(&self->_cardRetry);
                 self.advancingCardLevel=NO;
                 [self beginCardDialog:TP_DIALOG_LOSE generation:generation]; return;
             }
             if(frame && dialog!=TP_DIALOG_GIVE_UP && actual==TP_DIALOG_NONE &&
                TPDetectLayout(frame.pixels.bytes,(int)frame.width,(int)frame.height,&layout)) {
+                TPAutoRetryConfirmClick(&self->_cardRetry);
                 self.advancingCardLevel=NO; self.cardRecoveryRounds=0; [self nextCardTurn:generation]; return;
             }
             // Tap once per confirmed dialog; never repeatedly press
             // through loading screens, exhausted free entries, or purchase UI.
             if(attempts>0) { [self waitForCardDialogResult:dialog generation:generation attempts:attempts-1]; return; }
-            [self stopWithMessage:dialog==TP_DIALOG_GIVE_UP ? @"Chưa thấy màn LOSE sau Từ bỏ. Kiểm tra game rồi Bắt đầu auto lại." :
+            [self finishCardAuto:dialog==TP_DIALOG_GIVE_UP ? @"Chưa thấy màn LOSE sau Từ bỏ. Kiểm tra game rồi Bắt đầu auto lại." :
                 @"Chưa thấy bàn mới sau khi tiếp tục. Kiểm tra lượt chơi hoặc kết nối rồi Bắt đầu auto lại."];
         }];
     });
@@ -1091,7 +1125,7 @@ static NSString *LCTPRankName(int rank) {
 - (void)retryCardCheck:(NSString *)reason generation:(NSUInteger)generation {
     if(![self canRun:generation]) return;
     if(self.cardRecoveryRounds>=3) {
-        [self stopWithMessage:[NSString stringWithFormat:@"Đã kiểm tra lại nhiều đợt nhưng chưa xác nhận được bàn bài. %@",reason]];
+        [self finishCardAuto:[NSString stringWithFormat:@"Đã kiểm tra lại nhiều đợt nhưng chưa xác nhận được bàn bài. %@",reason]];
         return;
     }
     self.cardRecoveryRounds++;
@@ -1111,7 +1145,7 @@ static NSString *LCTPRankName(int rank) {
             TPDialogKind dialog=frame ? TPDetectDialog(frame.pixels.bytes,(int)frame.width,(int)frame.height,&button) : TP_DIALOG_NONE;
             if(dialog!=TP_DIALOG_NONE) { [self beginCardDialog:dialog generation:generation]; return; }
             if(attempts>0) { [self waitForCardEndDialog:generation attempts:attempts-1]; return; }
-            [self stopWithMessage:@"Hết bài rút nhưng chưa thấy màn kết quả. Kiểm tra game rồi Bắt đầu auto lại."];
+            [self finishCardAuto:@"Hết bài rút nhưng chưa thấy màn kết quả. Kiểm tra game rồi Bắt đầu auto lại."];
         }];
     });
 }
@@ -1160,7 +1194,7 @@ static NSString *LCTPRankName(int rank) {
         [LCAutoClicker.shared tapInWindow:self.gameWindow point:point shouldCancel:^BOOL { return ![self canRun:generation]; }
             completion:^(NSError *touchError) {
                 if(![self canRun:generation]) return;
-                if(touchError) { [self stopWithMessage:touchError.localizedDescription]; return; }
+                if(touchError) { [self finishCardAuto:touchError.localizedDescription]; return; }
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
                     [self verifyCardMoveFrom:fresh frame:frame stock:beforeStock draw:draw observation:nil observedFrame:nil generation:generation attempts:20];
                 });
@@ -1205,6 +1239,7 @@ static NSString *LCTPRankName(int rank) {
                 !TPRegionChanged(observedFrame.pixels.bytes,frame.pixels.bytes,(int)frame.width,(int)frame.height,stock);
         }
         if(stable && changed) {
+            TPAutoRetryConfirmClick(&self->_cardRetry);
             self.cardRecoveryRounds=0;
             self.cardScan=scan; [self nextCardTurn:generation];
         } else if(attempts>0) {
@@ -1212,7 +1247,7 @@ static NSString *LCTPRankName(int rank) {
                 [self verifyCardMoveFrom:before frame:beforeFrame stock:beforeStock draw:draw observation:scan observedFrame:frame generation:generation attempts:attempts-1];
             });
         } else {
-            [self stopWithMessage:error.localizedDescription ?: @"Chưa xác nhận game đã nhận cú bấm hoặc bàn chưa ổn định. Đã dừng để tránh bấm lặp; kiểm tra game rồi Bắt đầu auto lại."];
+            [self finishCardAuto:error.localizedDescription ?: @"Chưa xác nhận game đã nhận cú bấm hoặc bàn chưa ổn định. Đã dừng để tránh bấm lặp; kiểm tra game rồi Bắt đầu auto lại."];
         }
     }];
 }
