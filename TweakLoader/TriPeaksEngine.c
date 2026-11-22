@@ -31,6 +31,24 @@ void TPDialogTapRecord(TPDialogTapState *state,double timestamp) {
     state->taps++;state->lastTapAt=timestamp;state->stableSamples=0;
 }
 
+void TPWindowRecoveryBegin(TPWindowRecoveryState *state) {
+    if(state) *state=(TPWindowRecoveryState){.armed=true};
+}
+void TPWindowRecoveryCancel(TPWindowRecoveryState *state) {
+    if(state) *state=(TPWindowRecoveryState){0};
+}
+TPWindowRecoveryResult TPWindowRecoveryObserve(TPWindowRecoveryState *state,double width,double height,
+    bool visible,bool foreground,bool hostPiP) {
+    if(!state || !state->armed) return TP_WINDOW_STOP;
+    if(!foreground && !hostPiP) { TPWindowRecoveryCancel(state);return TP_WINDOW_STOP; }
+    if(!visible || !(width>0 && height>0)) { state->stableSamples=0;return TP_WINDOW_WAIT; }
+    if(width!=state->width || height!=state->height || !state->stableSamples) {
+        state->width=width;state->height=height;state->stableSamples=1;
+    } else state->stableSamples++;
+    if(state->stableSamples<7) return TP_WINDOW_WAIT;
+    state->armed=false;return TP_WINDOW_READY;
+}
+
 bool TPCanJoin(int target, int rank) {
     if(target==TP_RANK_WILD) return rank>=1 && rank<=13;
     if(target<1 || target>13 || rank<1 || rank>13) return false;

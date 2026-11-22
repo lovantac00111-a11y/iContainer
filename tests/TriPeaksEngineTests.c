@@ -15,6 +15,29 @@ static int oracle(int target,const TPCard *cards,int count,unsigned used) {
     return best;
 }
 int main(void) {
+    TPWindowRecoveryState window;
+    TPWindowRecoveryBegin(&window);
+    // Starting host PiP: no foreground scene yet, but PiP owns the guest.
+    for(int i=0;i<3;i++) assert(TPWindowRecoveryObserve(&window,300,650,true,false,true)==TP_WINDOW_WAIT);
+    // Returning to the app clears PiP before the final guest resize arrives.
+    assert(TPWindowRecoveryObserve(&window,390,844,true,true,false)==TP_WINDOW_WAIT);
+    for(int i=0;i<5;i++) assert(TPWindowRecoveryObserve(&window,390,844,true,true,false)==TP_WINDOW_WAIT);
+    assert(TPWindowRecoveryObserve(&window,390,844,true,true,false)==TP_WINDOW_READY);
+    assert(TPWindowRecoveryObserve(&window,390,844,true,true,false)==TP_WINDOW_STOP); // resume only once
+    TPWindowRecoveryBegin(&window);
+    for(int i=0;i<6;i++) assert(TPWindowRecoveryObserve(&window,390,844,true,true,false)==TP_WINDOW_WAIT);
+    assert(TPWindowRecoveryObserve(&window,390,844,false,true,false)==TP_WINDOW_WAIT); // replaced/hidden window resets stability
+    for(int i=0;i<6;i++) assert(TPWindowRecoveryObserve(&window,390,844,true,true,false)==TP_WINDOW_WAIT);
+    assert(TPWindowRecoveryObserve(&window,390,844,true,true,false)==TP_WINDOW_READY);
+    TPWindowRecoveryBegin(&window);
+    assert(TPWindowRecoveryObserve(&window,0,0,true,true,false)==TP_WINDOW_WAIT);
+    TPWindowRecoveryCancel(&window); // explicit Stop cancels any pending resume
+    assert(TPWindowRecoveryObserve(&window,390,844,true,true,true)==TP_WINDOW_STOP);
+    TPWindowRecoveryBegin(&window);
+    assert(TPWindowRecoveryObserve(&window,390,844,true,false,false)==TP_WINDOW_STOP); // ordinary background
+    assert(TPWindowRecoveryObserve(&window,390,844,true,true,false)==TP_WINDOW_STOP); // no automatic restart later
+    assert(TPWindowRecoveryObserve(NULL,390,844,true,true,true)==TP_WINDOW_STOP);
+    puts("PASS: PiP entry/exit recovery, foreground without PiP flag, hidden-window settling and explicit cancellation");
     TPDialogTapState dialog;
     TPDialogTapReset(&dialog);
     assert(!TPDialogTapReady(&dialog,1,true,false));

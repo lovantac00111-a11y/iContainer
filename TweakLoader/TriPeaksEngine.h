@@ -34,3 +34,15 @@ typedef struct {
 void TPDialogTapReset(TPDialogTapState *state);
 bool TPDialogTapReady(TPDialogTapState *state,double timestamp,bool visible,bool unchanged);
 void TPDialogTapRecord(TPDialogTapState *state,double timestamp);
+
+typedef struct {
+    double width,height;
+    unsigned stableSamples;
+    bool armed;
+} TPWindowRecoveryState;
+typedef enum { TP_WINDOW_WAIT,TP_WINDOW_READY,TP_WINDOW_STOP } TPWindowRecoveryResult;
+void TPWindowRecoveryBegin(TPWindowRecoveryState *state);
+void TPWindowRecoveryCancel(TPWindowRecoveryState *state);
+// Foreground restoration is valid even after the host PiP flag has cleared.
+TPWindowRecoveryResult TPWindowRecoveryObserve(TPWindowRecoveryState *state,double width,double height,
+    bool visible,bool foreground,bool hostPiP);

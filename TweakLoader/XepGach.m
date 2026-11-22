@@ -65,6 +65,7 @@ static NSString *LCTPRankName(int rank) {
     XGPlan _plan;
     TPAutoRetryState _cardRetry;
     TPDialogTapState _cardDialogTap;
+    TPWindowRecoveryState _cardWindowRecovery;
 }
 @property(nonatomic,strong) XGOverlayWindow *overlay;
 @property(nonatomic,weak) UIWindow *gameWindow;
@@ -106,7 +107,7 @@ static NSString *LCTPRankName(int rank) {
 @property(nonatomic) CGSize cardReferenceSize;
 @property(nonatomic) CGRect lastCardAvailableBounds;
 @property(nonatomic,strong) XGSnapshot *cardDialogFrame;
-@property(nonatomic) BOOL cardPiPTransitionPending;
+@property(nonatomic) BOOL cardWindowRecoveryPending;
 @property(nonatomic,copy) NSString *cardStopMessage;
 @end
 
@@ -131,7 +132,7 @@ static NSString *LCTPRankName(int rank) {
             if(note.object==self.gameWindow.windowScene) [self checkAutomationBackgroundState];
         }];
         [[NSNotificationCenter defaultCenter] addObserverForName:LCAutomationHostPiPDidChangeNotificationName() object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-            if(LCAutomationHostPiPIsActive()) [self prepareCardAutoForHostPiP];
+            if(LCAutomationHostPiPIsActive()) [self prepareCardAutoForWindowChange];
             else [self checkAutomationBackgroundState];
         }];
     }
@@ -145,36 +146,48 @@ static NSString *LCTPRankName(int rank) {
             [self stopWithMessage:@"Đã dừng khi game xuống nền ngoài PiP iContainer."];
     });
 }
-- (void)prepareCardAutoForHostPiP {
-    if(!self.cardMode || self.cardPiPTransitionPending || !self.cardControlsCompact ||
-       (!self.running && !self.busy && !self.cardRestartPending) || !LCAutomationHostPiPIsActive()) return;
+- (void)prepareCardAutoForWindowChange {
+    if(!self.cardMode || self.cardWindowRecoveryPending || !self.cardControlsCompact ||
+       (!self.running && !self.busy && !self.cardRestartPending)) return;
     // Reparenting the host can briefly change guest geometry. Cancel old scans
     // and touches, retain the user's running session, then replan from fresh pixels.
     NSUInteger generation=++self.generation;
-    self.running=NO;self.busy=YES;self.cardPiPTransitionPending=YES;
+    self.running=NO;self.busy=YES;self.cardWindowRecoveryPending=YES;
+    TPWindowRecoveryBegin(&_cardWindowRecovery);
     self.cardRestartPending=NO;self.advancingCardLevel=NO;
     self.cardScan=nil;self.cardDialogFrame=nil;[self renderCardFrames];
-    self.status.text=@"Đang chờ cửa sổ PiP ổn định để tiếp tục auto…";
-    [self waitForCardPiPWindow:generation previousSize:CGSizeZero stableSamples:0 attempts:40];
+    self.status.text=@"Đang chờ cửa sổ và ảnh game ổn định để tiếp tục auto…";
+    [self waitForCardWindow:generation attempts:40];
 }
-- (void)waitForCardPiPWindow:(NSUInteger)generation previousSize:(CGSize)previousSize stableSamples:(int)stableSamples attempts:(int)attempts {
+- (void)waitForCardWindow:(NSUInteger)generation attempts:(int)attempts {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
-        if(generation!=self.generation || !self.cardPiPTransitionPending) return;
+        if(generation!=self.generation || !self.cardWindowRecoveryPending) return;
         UIWindow *window=self.gameWindow;
+        // UIKit may replace the normal game window while restoring its scene.
+        // Rebind only within this utility's guest scene, never another container.
+        if(!window || window.hidden) {
+            UIWindow *candidate=[LCAutoClicker.shared automationTargetWindow];
+            if(candidate && candidate!=self.overlay && candidate.windowScene==self.overlay.windowScene &&
+               !candidate.hidden && candidate.windowLevel==UIWindowLevelNormal) self.gameWindow=window=candidate;
+        }
         BOOL pip=LCAutomationHostPiPIsActive();
-        BOOL foreground=window.windowScene && window.windowScene.activationState==UISceneActivationStateForegroundActive;
-        if(!pip && !foreground) { [self stopWithMessage:@"Đã dừng khi đóng PiP iContainer."];return; }
+        UIScene *scene=window.windowScene ?: self.overlay.windowScene;
+        BOOL foreground=scene && (scene.activationState==UISceneActivationStateForegroundActive ||
+            scene.activationState==UISceneActivationStateForegroundInactive);
+        // The active flag is intentionally cleared before the host's restore
+        // resizes finish. A foreground guest may recover in either PiP direction.
         CGSize size=window.bounds.size;
         BOOL visible=window && !window.hidden && !self.overlay.hidden && size.width>0 && size.height>0;
-        int settled=visible && CGSizeEqualToSize(previousSize,size) ? stableSamples+1 : 0;
-        if(settled>=6) {
-            self.cardPiPTransitionPending=NO;self.runBounds=size;self.cardRecoveryRounds=0;
+        TPWindowRecoveryResult result=TPWindowRecoveryObserve(&self->_cardWindowRecovery,size.width,size.height,visible,foreground,pip);
+        if(result==TP_WINDOW_STOP) { [self stopWithMessage:@"Đã dừng khi game xuống nền ngoài PiP iContainer."];return; }
+        if(result==TP_WINDOW_READY) {
+            self.cardWindowRecoveryPending=NO;self.runBounds=size;self.cardRecoveryRounds=0;
             [self prepareCardAuto:generation attempts:10];return;
         }
         if(attempts>0) {
-            [self waitForCardPiPWindow:generation previousSize:size stableSamples:settled attempts:attempts-1];return;
+            [self waitForCardWindow:generation attempts:attempts-1];return;
         }
-        [self stopWithMessage:@"Cửa sổ PiP chưa ổn định. Bấm Bắt đầu auto để thử lại."];
+        [self stopWithMessage:@"Cửa sổ game chưa ổn định. Bấm Bắt đầu auto để thử lại."];
     });
 }
 - (void)toggle { [self toggleCardMode:NO]; }
@@ -326,8 +339,7 @@ static NSString *LCTPRankName(int rank) {
         self.cardFrames.frame=self.overlay.rootViewController.view.bounds;
         [self renderCardFrames];
         if(self.running && !CGSizeEqualToSize(self.runBounds,self.gameWindow.bounds.size)) {
-            if(LCAutomationHostPiPIsActive()) [self prepareCardAutoForHostPiP];
-            else [self stopWithMessage:@"Cửa sổ đã đổi kích thước. Bấm Bắt đầu auto lại."];
+            [self prepareCardAutoForWindowChange];
         }
         return;
     }
@@ -354,7 +366,8 @@ static NSString *LCTPRankName(int rank) {
 - (void)expand { self.panel.hidden=NO; self.bubble.hidden=YES; }
 - (void)stop { [self stopWithMessage:@"Đã dừng."]; }
 - (void)stopWithMessage:(NSString *)message {
-    self.cardStopMessage=message;self.cardPiPTransitionPending=NO;
+    self.cardStopMessage=message;self.cardWindowRecoveryPending=NO;
+    TPWindowRecoveryCancel(&_cardWindowRecovery);
     self.cardDialogFrame=nil;
     self.generation++; self.running=NO; self.busy=NO;
     self.advancingCardLevel=NO;
@@ -440,12 +453,15 @@ static NSString *LCTPRankName(int rank) {
             dispatch_async(dispatch_get_main_queue(),^{
                 if(session!=self.captureGeneration) return;
                 self.captureError=error.localizedDescription;
-                if(LCAutomationHostPiPIsActive()) {
+                BOOL recoverCards=self.cardMode && self.cardControlsCompact &&
+                    (self.running || self.busy || self.cardRestartPending);
+                if(LCAutomationHostPiPIsActive() || recoverCards) {
                     // ReplayKit can end when the host leaves the foreground.
                     // Keep the running solver and use the live guest-window
                     // capture path instead of treating PiP as a user Stop.
                     self.captureGeneration++;
                     self.captureStarting=NO;self.directCapture=YES;self.capturing=YES;self.latest=nil;
+                    if(recoverCards) [self prepareCardAutoForWindowChange];
                     return;
                 }
                 self.capturing=NO; self.latest=nil; [self stopWithMessage:self.captureError];
@@ -795,7 +811,7 @@ static NSString *LCTPRankName(int rank) {
     if(!self.running || generation!=self.generation) return NO;
     if(!self.gameWindow || !self.capturing || self.gameWindow.hidden ||
        !CGSizeEqualToSize(self.runBounds,self.gameWindow.bounds.size)) {
-        if(self.cardMode && LCAutomationHostPiPIsActive()) { [self prepareCardAutoForHostPiP];return NO; }
+        if(self.cardMode) { [self prepareCardAutoForWindowChange];return NO; }
         [self stopWithMessage:@"Game hoặc ảnh game thay đổi. Kiểm tra và Chạy lại."]; return NO;
     }
     return YES;
