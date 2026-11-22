@@ -8,21 +8,21 @@ static int neutral(const uint8_t *p) {
     int lo=p[0]<p[1] ? p[0]:p[1];if(p[2]<lo) lo=p[2];
     int hi=p[0]>p[1] ? p[0]:p[1];if(p[2]>hi) hi=p[2];return lo>80 && hi-lo<40;
 }
-static int ink(const uint8_t *p) {
+static int ink(const uint8_t *p,int threshold) {
     int lo=p[0]<p[1] ? p[0]:p[1];if(p[2]<lo) lo=p[2];
-    int hi=p[0]>p[1] ? p[0]:p[1];if(p[2]>hi) hi=p[2];return lo>190 && hi-lo<75;
+    int hi=p[0]>p[1] ? p[0]:p[1];if(p[2]>hi) hi=p[2];return lo>threshold && hi-lo<75;
 }
 static int rimOrder(const void *av,const void *bv) {
     const Rim *a=av,*b=bv;return a->y!=b->y ? a->y-b->y:a->x-b->x;
 }
 static int xOrder(const void *av,const void *bv) {return ((const Rim *)av)->x-((const Rim *)bv)->x;}
 static int numberOrder(const void *av,const void *bv) {int a=*(const int *)av,b=*(const int *)bv;return (a>b)-(a<b);}
-static bool normalizeGlyph(const uint8_t *rgba,int width,int x0,int y0,int w,int h,SSGlyph *glyph) {
+static bool normalizeGlyph(const uint8_t *rgba,int width,int x0,int y0,int w,int h,SSGlyph *glyph,int threshold) {
     int pw=w+4,ph=h+4;size_t size=(size_t)pw*ph;
     uint8_t *raw=calloc(size,1),*dilated=calloc(size,1),*closed=calloc(size,1),*outside=calloc(size,1);
     int *queue=malloc(size*sizeof(int));
     if(!raw || !dilated || !closed || !outside || !queue) {free(raw);free(dilated);free(closed);free(outside);free(queue);return false;}
-    for(int y=0;y<h;y++) for(int x=0;x<w;x++) raw[(y+2)*pw+x+2]=(uint8_t)ink(rgba+((size_t)(y0+y)*width+x0+x)*4);
+    for(int y=0;y<h;y++) for(int x=0;x<w;x++) raw[(y+2)*pw+x+2]=(uint8_t)ink(rgba+((size_t)(y0+y)*width+x0+x)*4,threshold);
     for(int y=1;y<ph-1;y++) for(int x=1;x<pw-1;x++) {
         for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++) if(raw[(y+dy)*pw+x+dx]) dilated[y*pw+x]=1;
     }
@@ -113,13 +113,13 @@ static int findRims(const uint8_t *rgba,int width,int height,Rim *out) {
     }
     return count;
 }
-static int glyphRead(const uint8_t *rgba,int width,int height,SSRect region,SSGlyph *glyph,SSRect *box) {
+static int glyphRead(const uint8_t *rgba,int width,int height,SSRect region,SSGlyph *glyph,SSRect *box,int threshold) {
     int left=(int)fmax(0,region.x*width),right=(int)fmin(width,(region.x+region.width)*width);
     int top=(int)fmax(0,region.y*height),bottom=(int)fmin(height,(region.y+region.height)*height);
     int rw=right-left,rh=bottom-top;if(rw<1 || rh<1) return -1;
     size_t size=(size_t)rw*rh;uint8_t *mask=calloc(size,1);int *queue=malloc(size*sizeof(int));
     if(!mask || !queue) {free(mask);free(queue);return -1;}
-    for(int y=0;y<rh;y++) for(int x=0;x<rw;x++) mask[y*rw+x]=(uint8_t)ink(rgba+((size_t)(top+y)*width+left+x)*4);
+    for(int y=0;y<rh;y++) for(int x=0;x<rw;x++) mask[y*rw+x]=(uint8_t)ink(rgba+((size_t)(top+y)*width+left+x)*4,threshold);
     typedef struct {int x0,y0,x1,y1,area;} Part;
     Part parts[64];int count=0,anchor=-1;double best=1e100;
     for(int start=0;start<rw*rh;start++) if(mask[start]) {
@@ -157,7 +157,7 @@ static int glyphRead(const uint8_t *rgba,int width,int height,SSRect region,SSGl
     int w=x1-x0+1,h=y1-y0+1;
     if(w<region.width*width*.16 || h<region.height*height*.14) return -1;
     *glyph=(SSGlyph){.aspect=(double)w/h};
-    if(!normalizeGlyph(rgba,width,x0,y0,w,h,glyph)) return -1;
+    if(!normalizeGlyph(rgba,width,x0,y0,w,h,glyph,threshold)) return -1;
     *box=(SSRect){(double)x0/width,(double)y0/height,(double)w/width,(double)h/height};return 1;
 }
 static double distance(const SSGlyph *a,const SSGlyph *b) {
@@ -174,19 +174,28 @@ static double distance(const SSGlyph *a,const SSGlyph *b) {
     }
     return best;
 }
-bool SSRecognize(const uint8_t *rgba,int width,int height,SSCatalogue *catalogue,SSScan *scan) {
-    if(!rgba || !catalogue || !scan || width<150 || height<300 || width>4096 || height>4096 || catalogue->count<0 || catalogue->count>SS_MAX_SYMBOLS) return false;
-    Rim rims[SS_MAX_TUBES];int count=findRims(rgba,width,height,rims);if(count<3 || count>SS_MAX_TUBES) return false;
+static bool failed(SSImageDiagnostics *diagnostics,SSImageIssue issue) {
+    if(diagnostics) diagnostics->issue=issue;return false;
+}
+static bool recognizeAtThreshold(const uint8_t *rgba,int width,int height,SSCatalogue *catalogue,SSScan *scan,
+    int threshold,SSImageDiagnostics *diagnostics) {
+    *diagnostics=(SSImageDiagnostics){.tube=-1,.level=-1,.inkThreshold=threshold};
+    if(!rgba || !catalogue || !scan || width<150 || height<300 || width>4096 || height>4096 || catalogue->count<0 || catalogue->count>SS_MAX_SYMBOLS)
+        return failed(diagnostics,SS_IMAGE_INPUT);
+    Rim rims[SS_MAX_TUBES];int count=findRims(rgba,width,height,rims);diagnostics->rims=count;
+    if(count<3 || count>SS_MAX_TUBES) return failed(diagnostics,SS_IMAGE_RIMS);
     SSCatalogue next=*catalogue;SSScan result={0};result.board.count=count;
     for(int i=0;i<count;i++) {
         Rim rim=rims[i];double cx=rim.x+rim.w/2.0,cell=rim.w*.875,start=rim.y+rim.w*.16;
         result.tubes[i]=(SSRect){(double)rim.x/width,(double)rim.y/height,(double)rim.w/width,rim.w*3.55/height};
-        if(result.tubes[i].y+result.tubes[i].height>.96) return false;
+        diagnostics->tube=i;
+        if(result.tubes[i].y+result.tubes[i].height>.96) return failed(diagnostics,SS_IMAGE_GEOMETRY);
         int seen=0;
         for(int level=0;level<SS_CAPACITY;level++) {
             SSRect area={(cx-rim.w*.34)/width,(start+cell*(level+.5)-cell*.43)/height,rim.w*.68/width,cell*.86/height};
-            SSGlyph glyph;SSRect box;int found=glyphRead(rgba,width,height,area,&glyph,&box);
-            if(found<0 || (found==0 && seen)) return false; // only empty space above packed contents
+            diagnostics->level=level;
+            SSGlyph glyph;SSRect box;int found=glyphRead(rgba,width,height,area,&glyph,&box,threshold);
+            if(found<0 || (found==0 && seen)) return failed(diagnostics,SS_IMAGE_GLYPH); // only empty space above packed contents
             if(!found) continue;
             int id=SS_UNKNOWN;seen++;
             double questionDistance=1;
@@ -203,26 +212,28 @@ bool SSRecognize(const uint8_t *rgba,int width,int height,SSCatalogue *catalogue
                     if(score<shapeBest) {shapeSecond=shapeBest;shapeBest=score;shapeType=type;}
                     else if(score<shapeSecond) shapeSecond=score;
                 }
+                diagnostics->best=shapeBest;diagnostics->second=shapeSecond;
                 if(shapeBest<.3) {
-                    if(shapeSecond-shapeBest<.05) return false;
+                    if(shapeSecond-shapeBest<.05) return failed(diagnostics,SS_IMAGE_SHAPE);
                     int match=-1;for(int j=0;j<next.count;j++) if(next.types[j]==shapeType) {match=j;break;}
                     if(match<0) {
-                        if(next.count>=SS_MAX_SYMBOLS) return false;
+                        if(next.count>=SS_MAX_SYMBOLS) return failed(diagnostics,SS_IMAGE_BUDGET);
                         match=next.count++;next.glyphs[match]=glyph;next.types[match]=shapeType;
                     }
                     id=match+1;
                 } else {
-                    if(shapeBest<.4) return false;
+                    if(shapeBest<.4) return failed(diagnostics,SS_IMAGE_SHAPE);
                     double best=1,second=1;int match=-1;
                     for(int j=0;j<next.count;j++) if(next.types[j]==0) {
                         double d=distance(&glyph,&next.glyphs[j]);
                         if(d<best) {second=best;best=d;match=j;} else if(d<second) second=d;
                     }
                     if(best<.25) {
-                        if(second-best<.06) return false;
+                        if(second-best<.06) return failed(diagnostics,SS_IMAGE_SHAPE);
                         id=match+1;
                     } else {
-                        if(best<.36 || next.count>=SS_MAX_SYMBOLS) return false;
+                        if(best<.36) return failed(diagnostics,SS_IMAGE_SHAPE);
+                        if(next.count>=SS_MAX_SYMBOLS) return failed(diagnostics,SS_IMAGE_BUDGET);
                         next.glyphs[next.count++]=glyph;id=next.count;
                     }
                 }
@@ -231,8 +242,41 @@ bool SSRecognize(const uint8_t *rgba,int width,int height,SSCatalogue *catalogue
             result.glyphs[i][slot]=box;result.board.tubes[i].size++;
         }
     }
-    if(!SSValidate(&result.board)) return false;
+    if(!SSValidate(&result.board)) return failed(diagnostics,SS_IMAGE_BUDGET);
     int total=0;for(int i=0;i<count;i++) total+=result.board.tubes[i].size;
-    if(next.count>total/SS_CAPACITY) return false;
+    if(next.count>total/SS_CAPACITY) return failed(diagnostics,SS_IMAGE_BUDGET);
     *catalogue=next;*scan=result;return true;
+}
+
+bool SSRecognizeWithDiagnostics(const uint8_t *rgba,int width,int height,SSCatalogue *catalogue,SSScan *scan,
+    SSImageDiagnostics *diagnostics) {
+    SSImageDiagnostics report={.issue=SS_IMAGE_INPUT,.tube=-1,.level=-1};
+    if(!rgba || !catalogue || !scan) {if(diagnostics) *diagnostics=report;return false;}
+    SSCatalogue base=*catalogue,next=base;SSScan result;
+    if(recognizeAtThreshold(rgba,width,height,&next,&result,190,&report)) {
+        *catalogue=next;*scan=result;if(diagnostics) *diagnostics=report;return true;
+    }
+    if(report.issue==SS_IMAGE_INPUT || report.issue==SS_IMAGE_RIMS || report.issue==SS_IMAGE_GEOMETRY) {
+        if(diagnostics) *diagnostics=report;return false;
+    }
+    // Resampling can attenuate thin white outlines below 190. Keep the same
+    // shape confidence and four-per-symbol checks at each nearby threshold.
+    // Two successful fallback readings must agree; guesses never reach taps.
+    bool found=false;SSCatalogue accepted={0};SSScan acceptedScan={0};SSImageDiagnostics acceptedReport={0};
+    const int thresholds[2]={185,180};
+    for(int i=0;i<2;i++) {
+        next=base;SSImageDiagnostics attempt;
+        if(!recognizeAtThreshold(rgba,width,height,&next,&result,thresholds[i],&attempt)) continue;
+        if(found && (SSHash(&acceptedScan.board)!=SSHash(&result.board) || accepted.count!=next.count ||
+            memcmp(accepted.types,next.types,(size_t)next.count*sizeof(int)))) {
+            report=attempt;report.issue=SS_IMAGE_AMBIGUOUS;if(diagnostics) *diagnostics=report;return false;
+        }
+        if(!found) {accepted=next;acceptedScan=result;acceptedReport=attempt;found=true;}
+    }
+    if(found) {*catalogue=accepted;*scan=acceptedScan;report=acceptedReport;}
+    if(diagnostics) *diagnostics=report;
+    return found;
+}
+bool SSRecognize(const uint8_t *rgba,int width,int height,SSCatalogue *catalogue,SSScan *scan) {
+    return SSRecognizeWithDiagnostics(rgba,width,height,catalogue,scan,NULL);
 }

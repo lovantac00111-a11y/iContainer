@@ -31,3 +31,10 @@ gán ID riêng khi lộ ra. Khi chưa phân biệt chắc chắn, auto không ch
 Kiểm tra: `SymbolSortEngineTests.c`, `SymbolSortImageTests.m`. Sinh lại mặt
 nạ hình bằng `python tests/generate_symbol_templates.py` (Pillow). Kiểm tra
 ảnh không phụ thuộc Vision OCR.
+
+Bộ đọc thử ngưỡng nét trắng 190, rồi 185/180 nếu ảnh đã bị làm mềm khi thu
+phóng. Mỗi lần đọc vẫn phải qua kiểm tra độ rõ hình và số lượng biểu tượng;
+hai kết quả dự phòng mâu thuẫn sẽ bị từ chối. CI giữ kiểm tra CoreGraphics
+chất lượng cao, bổ sung nội suy thấp và ảnh hồi quy bilinear không dùng để
+sinh mẫu. Khi lỗi, log ghi ảnh/tỷ lệ/ô/ngưỡng; bitmap được lưu vào artifact
+`symbol-sort-failure-image`.
