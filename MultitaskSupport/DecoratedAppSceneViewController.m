@@ -43,6 +43,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 - (UIButton *)windowButtonWithSymbol:(NSString *)symbol color:(UIColor *)color action:(SEL)action;
 - (void)updateWindowControls;
 - (CGRect)availableWindowFrame;
+- (CGRect)fullscreenWindowFrame;
 @end
 
 @implementation DecoratedAppSceneViewController
@@ -339,6 +340,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
         [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
             self.view.frame = newFrame;
             self.view.layer.borderWidth = 1;
+            self.view.layer.cornerRadius = 10;
             self.resizeHandle.alpha = 1;
             
             [self.appSceneVC updateSettingsWithBlock:updateSettingsBlock];
@@ -358,6 +360,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
             [self updateVerticalConstraints];
             
             self.view.layer.borderWidth = 0;
+            self.view.layer.cornerRadius = 0;
             self.resizeHandle.alpha = 0;
             
             [self.appSceneVC updateSettingsWithBlock:updateSettingsBlock];
@@ -578,21 +581,23 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 }
 
 - (void)updateMaximizedFrameWithSettings:(UIMutableApplicationSceneSettings *)settings {
-    CGRect maxFrame = [self availableWindowFrame];
+    CGRect maxFrame = [self fullscreenWindowFrame];
     if (CGRectIsEmpty(maxFrame)) return;
-    // The host already excludes unsafe areas. Do not apply those insets twice
-    // inside the game, regardless of title bar position or visibility.
+    // Maximizing always fills the display. Aspect locking is for floating
+    // windows; it must not leave side margins in fullscreen mode.
     settings.peripheryInsets = UIEdgeInsetsZero;
     settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
-    if (!LCWindowLocks9x20()) {
-        self.view.frame = maxFrame;
-        return;
-    }
-    CGFloat barHeight = self.navigationBar.hidden ? 0 : LCWindowBarHeight;
-    CGSize size = LCWindowSizeForWidth(maxFrame.size.width, maxFrame.size, barHeight);
-    self.view.frame = CGRectMake(CGRectGetMidX(maxFrame) - size.width / 2,
-                                 CGRectGetMidY(maxFrame) - size.height / 2,
-                                 size.width, size.height);
+    self.view.frame = maxFrame;
+    self.view.layer.cornerRadius = 0;
+}
+
+- (CGRect)fullscreenWindowFrame {
+    UIView *host = self.view.superview;
+    if (!host) return CGRectZero;
+    UIWindow *window = host.window;
+    // The hosting view can be offset by SwiftUI's safe area. Convert the full
+    // window bounds rather than intersecting with its safe area or host bounds.
+    return window ? [host convertRect:window.bounds fromView:window] : host.bounds;
 }
 
 - (void)updateWindowedFrameWithSettings:(UIMutableApplicationSceneSettings *)settings {

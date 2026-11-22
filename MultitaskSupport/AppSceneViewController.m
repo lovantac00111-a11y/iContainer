@@ -66,7 +66,19 @@ static BOOL LCHostPiPBackgroundEnabled;
         settings.foreground = enabled ? YES : self.hostPiPRestoreForeground;
         settings.deactivationReasons = enabled ? 0 : self.hostPiPRestoreDeactivationReasons;
     }];
-    if (!enabled) [self.view setNeedsLayout];
+    if (!enabled) {
+        [self.view setNeedsLayout];
+        // Geometry updates were suppressed during host PiP. Reapply the real
+        // host window's geometry only after the hierarchy and safe area return.
+        UIWindowScene *hostScene = self.view.window.windowScene;
+        if (hostScene && self.presenter && hostScene.activationState == UISceneActivationStateForegroundActive &&
+            [self.delegate respondsToSelector:@selector(appSceneVC:didUpdateFromSettings:transitionContext:lifecycleActionType:)]) {
+            UIMutableApplicationSceneSettings *restored = self.presenter.scene.settings.mutableCopy;
+            restored.interfaceOrientation = hostScene.interfaceOrientation;
+            restored.deviceOrientation = UIDevice.currentDevice.orientation;
+            [self.delegate appSceneVC:self didUpdateFromSettings:restored transitionContext:nil lifecycleActionType:0];
+        }
+    }
 }
 
 

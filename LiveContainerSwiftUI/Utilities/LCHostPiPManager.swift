@@ -68,6 +68,7 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     private weak var restoringHostController: UIViewController?
     private var originalAdditionalSafeAreaInsets = UIEdgeInsets.zero
     private var needsHostLayoutRestoration = false
+    private var needsHostControllerReattachment = false
 
     private var guestPiPBusy: Bool {
         if #available(iOS 16.0, *) { return PiPManager.shared?.isPiPBusy == true }
@@ -283,6 +284,7 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         // An automatic controller may have waited through resizing/rotation.
         rememberHostGeometry(root, parent: parent)
         needsHostLayoutRestoration = true
+        needsHostControllerReattachment = true
         contentController?.preferredContentSize = originalBounds.size
         NSLayoutConstraint.deactivate(originalConstraints)
         root.removeFromSuperview()
@@ -361,19 +363,17 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
               let host = restoringHostController, window.rootViewController === host,
               let root = host.viewIfLoaded, root.window === window else { return }
         UIView.performWithoutAnimation {
+            if needsHostControllerReattachment {
+                // Moving a root hosting view to AVKit leaves its controller tied
+                // to the original window with cached PiP safe-area information.
+                // Reinstall the SAME controller through UIWindow so UIKit restores
+                // its window relationship and propagates insets to SwiftUI/nav bars.
+                // Keep guest scenes held throughout this temporary view detach.
+                needsHostControllerReattachment = false
+                window.rootViewController = nil
+                window.rootViewController = host
+            }
             host.setNeedsStatusBarAppearanceUpdate()
-            // Reparenting into AVKit may leave the hosting/navigation controllers
-            // with PiP's zero top inset. A same-value assignment doesn't invalidate
-            // that cache; pulse by one physical pixel, then restore the saved value.
-            // UIKit derives the final insets from the real host window, including
-            // its current status bar and orientation, without fixed top padding.
-            var invalidatingInsets = originalAdditionalSafeAreaInsets
-            invalidatingInsets.top += 1 / max(window.screen.scale, 1)
-            host.additionalSafeAreaInsets = invalidatingInsets
-            root.setNeedsUpdateConstraints()
-            root.setNeedsLayout()
-            window.setNeedsLayout()
-            window.layoutIfNeeded()
             host.additionalSafeAreaInsets = originalAdditionalSafeAreaInsets
             root.setNeedsUpdateConstraints()
             root.setNeedsLayout()

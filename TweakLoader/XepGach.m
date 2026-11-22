@@ -68,6 +68,8 @@ static NSString *LCTPRankName(int rank) {
 @property(nonatomic,strong) XGSnapshot *calibrationImage;
 @property(nonatomic,strong) CIContext *imageContext;
 @property(nonatomic) BOOL capturing,captureStarting,running,busy,calibrated;
+@property(nonatomic) BOOL directCapture;
+@property(nonatomic,copy) NSString *captureError;
 @property(nonatomic) NSUInteger generation,captureGeneration;
 @property(nonatomic) NSTimeInterval lastCapture;
 @property(nonatomic) double cellWidth,cellHeight,dragOffset;
@@ -218,14 +220,45 @@ static NSString *LCTPRankName(int rank) {
     [self stop]; [self dismissPreview]; self.overlay.hidden=YES;
     [LCAutoClicker.shared setExternalAutomationActive:NO];
     self.captureGeneration++;
-    if(self.capturing) [RPScreenRecorder.sharedRecorder stopCaptureWithHandler:^(NSError *error) {}];
-    self.capturing=NO; self.latest=nil;
+    if(self.capturing && !self.directCapture) [RPScreenRecorder.sharedRecorder stopCaptureWithHandler:^(NSError *error) {}];
+    self.capturing=NO; self.directCapture=NO; self.latest=nil;
 }
 - (void)startCapture {
     if(self.captureStarting || self.running) return;
-    if(self.capturing) { self.status.text=@"Đang lấy ảnh game."; return; }
+    if(self.capturing) {
+        if(self.latest && NSProcessInfo.processInfo.systemUptime-self.latest.timestamp<2) {
+            self.status.text=@"Đang lấy ảnh game. Bấm Căn vùng để chọn vùng."; return;
+        }
+        if(!self.directCapture) {
+            // Allow the user to retry a ReplayKit session that never produced
+            // frames. Await its stop before requesting another recording session.
+            NSUInteger session=++self.captureGeneration;
+            self.capturing=NO; self.captureStarting=YES; self.latest=nil;
+            [RPScreenRecorder.sharedRecorder stopCaptureWithHandler:^(NSError *error) {
+                dispatch_async(dispatch_get_main_queue(),^{
+                    self.captureStarting=NO;
+                    if(session==self.captureGeneration && !self.overlay.hidden) [self startCapture];
+                });
+            }];
+            return;
+        }
+        self.capturing=NO; self.directCapture=NO;
+    }
+    self.captureError=nil;
+    // Capture only the guest window, excluding floating utility windows. This
+    // also works when ReplayKit cannot start for an embedded guest scene.
+    XGSnapshot *direct=[self captureGameWindow];
+    if(direct) {
+        self.latest=direct; self.directCapture=YES; self.capturing=YES;
+        self.status.text=@"Đã có ảnh cửa sổ game. Bấm Căn vùng để chọn vùng.";
+        return;
+    }
+    self.directCapture=NO;
     RPScreenRecorder *recorder=RPScreenRecorder.sharedRecorder;
-    if(!recorder.available || recorder.recording) { self.status.text=@"Không thể lấy ảnh: hãy tắt bản ghi màn hình đang chạy."; return; }
+    if(!recorder.available || recorder.recording) {
+        self.captureError=recorder.recording ? @"Không chụp được cửa sổ game. Hãy tắt bản ghi màn hình khác rồi thử lại." : @"Không chụp được cửa sổ game và ReplayKit chưa khả dụng. Hãy mở game trên màn hình rồi thử lại.";
+        self.status.text=self.captureError; return;
+    }
     self.captureStarting=YES;
     recorder.microphoneEnabled=NO;
     recorder.cameraEnabled=NO;
@@ -236,7 +269,8 @@ static NSString *LCTPRankName(int rank) {
         if(error) {
             dispatch_async(dispatch_get_main_queue(),^{
                 if(session!=self.captureGeneration) return;
-                self.capturing=NO; self.latest=nil; [self stopWithMessage:error.localizedDescription];
+                self.captureError=error.localizedDescription;
+                self.capturing=NO; self.latest=nil; [self stopWithMessage:self.captureError];
             }); return;
         }
         if(type!=RPSampleBufferTypeVideo) return;
@@ -269,7 +303,12 @@ static NSString *LCTPRankName(int rank) {
             CGColorSpaceRelease(rgb); CGImageRelease(cg);
             if(!context) return;
             frame.pixels=data;
-            dispatch_async(dispatch_get_main_queue(),^{ if(session==self.captureGeneration) self.latest=frame; });
+            dispatch_async(dispatch_get_main_queue(),^{
+                if(session!=self.captureGeneration) return;
+                BOOL first=self.latest==nil;
+                self.latest=frame; self.captureError=nil;
+                if(first) self.status.text=@"Đã nhận ảnh game. Bấm Căn vùng để chọn vùng.";
+            });
         }
     } completionHandler:^(NSError *error) {
         dispatch_async(dispatch_get_main_queue(),^{
@@ -279,11 +318,68 @@ static NSString *LCTPRankName(int rank) {
                 if(!error) [recorder stopCaptureWithHandler:^(NSError *stopError) {}];
                 return;
             }
-            self.capturing=error==nil; self.status.text=error ? error.localizedDescription : (self.cardMode ? @"Đã lấy ảnh. Căn vùng bàn bài, mục tiêu và bài rút." : @"Đã lấy ảnh. Căn vùng bàn và ba khay gạch.");
+            self.capturing=error==nil; self.captureError=error.localizedDescription;
+            self.status.text=error ? self.captureError : (self.latest ? @"Đã nhận ảnh game. Bấm Căn vùng." : @"Đã bắt đầu lấy ảnh, đang chờ khung hình game…");
         });
     }];
 }
+- (XGSnapshot *)captureGameWindow {
+    NSAssert(NSThread.isMainThread, @"Capture guest UI on the main thread");
+    UIWindow *window=self.gameWindow;
+    if(!window || window.hidden || window.bounds.size.width<=0 || window.bounds.size.height<=0) return nil;
+    UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat defaultFormat];
+    format.scale=MIN(window.screen.scale,1920/MAX(window.bounds.size.width,window.bounds.size.height));
+    format.opaque=YES;
+    UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc] initWithBounds:window.bounds format:format];
+    __block BOOL drawn=NO;
+    UIImage *shot=[renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        drawn=[window drawViewHierarchyInRect:window.bounds afterScreenUpdates:YES];
+    }];
+    if(!drawn || !shot.CGImage) return nil;
+    CIImage *image=[CIImage imageWithCGImage:shot.CGImage];
+    CGRect extent=image.extent;
+    XGRect viewport=XGGameViewport(extent.size.width,extent.size.height);
+    CGRect crop=CGRectMake(extent.origin.x+viewport.x*extent.size.width,
+        extent.origin.y+viewport.y*extent.size.height,viewport.width*extent.size.width,viewport.height*extent.size.height);
+    CGImageRef cg=[self.imageContext createCGImage:image fromRect:CGRectIntegral(crop)];
+    if(!cg) return nil;
+    XGSnapshot *frame=[XGSnapshot new]; frame.image=[UIImage imageWithCGImage:cg];
+    frame.timestamp=NSProcessInfo.processInfo.systemUptime;
+    frame.width=CGImageGetWidth(cg); frame.height=CGImageGetHeight(cg);
+    NSMutableData *data=[NSMutableData dataWithLength:(NSUInteger)frame.width*frame.height*4];
+    CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
+    CGContextRef context=CGBitmapContextCreate(data.mutableBytes,frame.width,frame.height,8,frame.width*4,rgb,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
+    if(context) { CGContextDrawImage(context,CGRectMake(0,0,frame.width,frame.height),cg); CGContextRelease(context); }
+    CGColorSpaceRelease(rgb); CGImageRelease(cg);
+    if(!context) return nil;
+    // drawViewHierarchy can succeed yet return an empty Metal surface. Do not
+    // treat a flat/black bitmap as a usable game image; let ReplayKit try instead.
+    const uint8_t *pixels=data.bytes;
+    int low[3]={255,255,255},high[3]={0,0,0};
+    for(NSInteger y=frame.height/10;y<frame.height*9/10;y+=MAX(1,frame.height/40))
+        for(NSInteger x=frame.width/10;x<frame.width*9/10;x+=MAX(1,frame.width/30))
+            for(int c=0;c<3;c++) {
+                int value=pixels[(y*frame.width+x)*4+c];
+                low[c]=MIN(low[c],value); high[c]=MAX(high[c],value);
+            }
+    if(MAX(MAX(high[0]-low[0],high[1]-low[1]),high[2]-low[2])<12) return nil;
+    frame.pixels=data;
+    return frame;
+}
 - (void)snapshot:(void (^)(XGSnapshot *frame))completion {
+    if(!self.capturing && !self.captureStarting) [self startCapture];
+    if(self.directCapture) {
+        XGSnapshot *frame=[self captureGameWindow];
+        self.latest=frame;
+        if(!frame) self.captureError=@"Ảnh cửa sổ game trống. Hãy mở lại tiện ích khi game đang hiển thị.";
+        self.panel.hidden=self.running; self.bubble.hidden=!self.running;
+        completion(frame); return;
+    }
+    if(self.captureStarting) {
+        self.panel.hidden=YES; self.bubble.hidden=YES;
+        [self waitForSnapshotAfter:NSProcessInfo.processInfo.systemUptime attempts:30 completion:completion];
+        return;
+    }
     if(!self.capturing || !self.gameWindow) { completion(nil); return; }
     self.panel.hidden=YES; self.bubble.hidden=YES;
     [self waitForSnapshotAfter:NSProcessInfo.processInfo.systemUptime+.15 attempts:15 completion:completion];
@@ -293,10 +389,13 @@ static NSString *LCTPRankName(int rank) {
         if(self.latest.timestamp>=time && self.latest && self.capturing) {
             self.panel.hidden=self.running; self.bubble.hidden=!self.running;
             completion(self.latest);
-        } else if(attempts>0 && self.capturing && !self.overlay.hidden) {
+        } else if(attempts>0 && (self.capturing || self.captureStarting) && !self.overlay.hidden) {
             [self waitForSnapshotAfter:time attempts:attempts-1 completion:completion];
         } else {
-            self.panel.hidden=NO; self.bubble.hidden=YES; completion(nil);
+            // Some guest scenes start ReplayKit but never deliver a video frame.
+            XGSnapshot *fallback=[self captureGameWindow];
+            self.captureError=fallback ? nil : (self.captureError ?: @"Chưa nhận được khung hình game. Mở game trên màn hình, đóng PiP rồi bấm Lấy ảnh game lại.");
+            self.panel.hidden=NO; self.bubble.hidden=YES; completion(fallback);
         }
     });
 }
@@ -331,7 +430,8 @@ static NSString *LCTPRankName(int rank) {
     [self snapshot:^(XGSnapshot *frame) {
         if(generation!=self.generation) return;
         self.busy=NO;
-        if(![self frameMatchesWindow:frame]) { self.status.text=@"Cần ảnh game dọc 9:20. Bấm Lấy ảnh game và thử lại."; return; }
+        if(!frame) { self.status.text=self.captureError ?: @"Chưa có ảnh game. Bấm Lấy ảnh game và thử lại."; return; }
+        if(![self frameMatchesWindow:frame]) { self.status.text=@"Ảnh không đúng vùng game dọc 9:20. Bấm Lấy ảnh game và thử lại."; return; }
         [self showPreview:frame.image instructions:@""];
         self.calibrationImage=frame; self.calibrationPoints=[NSMutableArray new]; [self updateCalibrationInstructions];
         UITapGestureRecognizer *tap=[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(calibrationTap:)];
@@ -394,6 +494,7 @@ static NSString *LCTPRankName(int rank) {
     if(saved) self.status.text=@"Đã lưu vùng. Bấm Quét / Xem để kiểm tra trước khi Chạy.";
 }
 - (BOOL)readFrame:(XGSnapshot *)frame scanPieces:(BOOL)scanPieces {
+    if(!frame) { self.status.text=self.captureError ?: @"Chưa nhận được ảnh game."; return NO; }
     if(!self.calibrated || ![self frameMatchesWindow:frame]) { self.status.text=@"Cần căn vùng và lấy ảnh đúng tỉ lệ game."; return NO; }
     if(fabs((double)frame.width/frame.height-self.calibrationAspect)>.003) {
         self.status.text=@"Tỉ lệ game đã đổi. Hãy Căn vùng lại."; return NO;
@@ -640,6 +741,9 @@ static NSString *LCTPRankName(int rank) {
     self.calibrated=YES;
 }
 - (void)readCardsInFrame:(XGSnapshot *)frame completion:(void (^)(TPScan *scan,NSError *error))completion {
+    if(!frame) {
+        completion(nil,[NSError errorWithDomain:@"TriPeaks" code:1 userInfo:@{NSLocalizedDescriptionKey:self.captureError ?: @"Chưa nhận được ảnh game."}]); return;
+    }
     if(!self.calibrated || ![self frameMatchesWindow:frame]) {
         completion(nil,[NSError errorWithDomain:@"TriPeaks" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Cần lấy ảnh và căn vùng bài trước."}]); return;
     }

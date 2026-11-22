@@ -39,7 +39,7 @@ struct LCMultitaskSettingView: View {
                 
                 if multitaskMode == .virtualWindow {
                     Toggle("Giữ tỉ lệ màn hình 9:20", isOn: $lock9x20)
-                    Text("Bật để giữ nội dung game theo tỉ lệ dọc 9:20. Tắt để kéo đổi chiều rộng và chiều cao riêng; phóng to sẽ dùng hết vùng màn hình an toàn.")
+                    Text("Bật để giữ cửa sổ nhỏ theo tỉ lệ dọc 9:20. Tắt để kéo đổi chiều rộng và chiều cao riêng. Khi phóng to, game luôn dùng toàn màn hình.")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                     Toggle(isOn: $launchMultitaskMaximized) {
