@@ -69,6 +69,10 @@ jobs:
         run: |
           xcrun clang -std=c11 -O2 -Wall -Wextra -Werror TweakLoader/XepGachEngine.c tests/XepGachEngineTests.c -lm -o "$RUNNER_TEMP/xepgach-tests"
           "$RUNNER_TEMP/xepgach-tests"
+      - name: Test automation PiP coordination
+        run: |
+          xcrun --sdk macosx clang -fobjc-arc -fmodules -O2 -Wall -Wextra tests/AutomationPiPTests.m -framework Foundation -o "$RUNNER_TEMP/automation-pip-tests"
+          "$RUNNER_TEMP/automation-pip-tests"
       - name: Test TriPeaks engine
         run: |
           xcrun clang -std=c11 -O2 -Wall -Wextra -Werror TweakLoader/TriPeaksEngine.c tests/TriPeaksEngineTests.c -o "$RUNNER_TEMP/tripeaks-tests"

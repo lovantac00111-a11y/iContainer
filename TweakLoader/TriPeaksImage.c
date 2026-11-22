@@ -270,7 +270,9 @@ int TPDetectLayout(const uint8_t *rgba,int width,int height,TPLayout *layout) {
             target=r; found=1;
         }
     }
-    if(!found) found=TPFindWildTarget(rgba,width,height,(TPRect){.5,.65,.48,.34},&target);
+    // Gold cards to the left belong to the stock; a WILD target is in the
+    // separate far-right slot. Never treat a last stock WILD as the target.
+    if(!found) found=TPFindWildTarget(rgba,width,height,(TPRect){.65,.65,.33,.34},&target);
     if(!found || target.y<.65) return 0;
     *layout=(TPLayout){.board={0,.10,1,target.y-.14},.target=target,
         .cardWidth=target.width,.cardHeight=target.height};
@@ -289,6 +291,13 @@ int TPDetectLayout(const uint8_t *rgba,int width,int height,TPLayout *layout) {
         }
     if(hits>target.width*width*target.height*height*.12 && x1-x0>target.width*width*.6)
         layout->stock=(TPRect){(double)x0/width,(double)y0/height,(double)(x1-x0+1)/width,(double)(y1-y0+1)/height};
+    // A final (or frontmost) WILD has no purple back. Search only the stock
+    // band to the left of the target, never the paid wildcard/+N controls.
+    double stockTop=fmax(.65,target.y-.02),stockBottom=fmin(.99,target.y+target.height+.02);
+    TPRect stockBand={.03,stockTop,target.x-.055,stockBottom-stockTop},wildStock;
+    if(TPFindWildTarget(rgba,width,height,stockBand,&wildStock) &&
+       (layout->stock.width==0 || wildStock.x+wildStock.width>=layout->stock.x+layout->stock.width-target.width*.15))
+        layout->stock=wildStock;
     return 1;
 }
 

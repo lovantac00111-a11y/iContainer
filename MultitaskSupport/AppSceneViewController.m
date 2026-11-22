@@ -13,6 +13,7 @@
 #import "LCSharedUtils.h"
 #import "utils.h"
 #import "UIKitPrivate+MultitaskSupport.h"
+#import "../LiveContainer/AutoClickerNotification.h"
 
 static NSHashTable<AppSceneViewController *> *LCHostPiPScenes;
 static BOOL LCHostPiPBackgroundEnabled;
@@ -33,7 +34,9 @@ static BOOL LCHostPiPBackgroundEnabled;
 @property(nonatomic) BOOL hostPiPBackgroundHeld;
 @property(nonatomic) BOOL hostPiPRestoreForeground;
 @property(nonatomic) NSUInteger hostPiPRestoreDeactivationReasons;
+@property(nonatomic) int automationPiPToken;
 - (void)setHostPiPBackgroundHeld:(BOOL)enabled;
+- (void)publishAutomationPiPState:(BOOL)enabled;
 @end
 
 @implementation AppSceneViewController
@@ -50,6 +53,8 @@ static BOOL LCHostPiPBackgroundEnabled;
     // Native iPad windows retain their system-managed lifecycle.
     if (self.isNativeWindow || self.hostPiPBackgroundHeld == enabled) return;
     if (enabled && (!self.presenter || !self.isAppRunning)) return;
+    // Publish synchronously before scene/window transitions can notify the guest.
+    [self publishAutomationPiPState:enabled];
     if (enabled) {
         UIMutableApplicationSceneSettings *currentSettings = self.presenter.scene.settings.mutableCopy;
         self.hostPiPRestoreForeground = currentSettings.isForeground;
@@ -82,8 +87,20 @@ static BOOL LCHostPiPBackgroundEnabled;
 }
 
 
+- (void)publishAutomationPiPState:(BOOL)enabled {
+    if(self.pid<=0) return;
+    if(self.automationPiPToken<0 && notify_register_check(LCAutomationHostPiPNotificationName(self.pid).UTF8String,&_automationPiPToken)!=NOTIFY_STATUS_OK) {
+        self.automationPiPToken=-1;return;
+    }
+    notify_set_state(self.automationPiPToken,enabled ? 1 : 0);
+    notify_post(LCAutomationHostPiPNotificationName(self.pid).UTF8String);
+}
+- (void)dealloc {
+    if(_automationPiPToken>=0) notify_cancel(_automationPiPToken);
+}
 - (instancetype)initWithBundleId:(NSString*)bundleId dataUUID:(NSString*)dataUUID delegate:(id<AppSceneViewControllerDelegate>)delegate {
     self = [super initWithNibName:nil bundle:nil];
+    _automationPiPToken=-1;
     self.delegate = delegate;
     self.dataUUID = dataUUID;
     self.bundleId = bundleId;
@@ -288,6 +305,7 @@ static BOOL LCHostPiPBackgroundEnabled;
     [self.view.window.windowScene _registerSettingsDiffActionArray:@[self] forKey:self.sceneID];
     if (!LCHostPiPScenes) LCHostPiPScenes = [NSHashTable weakObjectsHashTable];
     [LCHostPiPScenes addObject:self];
+    [self publishAutomationPiPState:NO];
     if (LCHostPiPBackgroundEnabled) [self setHostPiPBackgroundHeld:YES];
 }
 
@@ -412,6 +430,7 @@ static BOOL LCHostPiPBackgroundEnabled;
     _isAppTerminationCleanUpCalled = true;
     dispatch_async(dispatch_get_main_queue(), ^{
         [LCHostPiPScenes removeObject:self];
+        [self publishAutomationPiPState:NO];
         if(self.sceneID) {
             [[PrivClass(FBSceneManager) sharedInstance] destroyScene:self.sceneID withTransitionContext:nil];
         }

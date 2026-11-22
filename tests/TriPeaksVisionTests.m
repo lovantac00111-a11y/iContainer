@@ -228,6 +228,55 @@ static void testWildTarget(NSURL *folder) {
     }
     CGImageRelease(original);
 }
+static void testFinalWildStock(NSURL *folder) {
+    CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)[folder URLByAppendingPathComponent:@"tripeaks-stock-wild.png"],NULL);assert(source);
+    CGImageRef original=CGImageSourceCreateImageAtIndex(source,0,NULL);CFRelease(source);assert(original);
+    for(int variant=0;variant<3;variant++) { @autoreleasepool {
+        double scale=.75+variant*.25;
+        int w=(int)round(CGImageGetWidth(original)*scale),h=(int)round(CGImageGetHeight(original)*scale);
+        NSMutableData *pixels=[NSMutableData dataWithLength:(NSUInteger)w*h*4];
+        CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
+        CGContextRef context=CGBitmapContextCreate(pixels.mutableBytes,(size_t)w,(size_t)h,8,(size_t)w*4,rgb,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(rgb);assert(context);CGContextDrawImage(context,CGRectMake(0,0,w,h),original);
+        CGImageRef image=CGBitmapContextCreateImage(context);CGContextRelease(context);assert(image);
+        TPLayout layout;assert(TPDetectLayout(pixels.bytes,w,h,&layout));
+        TPRect stock=layout.stock,wild;
+        assert(stock.width>0 && stock.x+stock.width<layout.target.x);
+        assert(TPFindWildTarget(pixels.bytes,w,h,(TPRect){stock.x-.01,stock.y-.008,stock.width+.02,stock.height+.016},&wild));
+        NSError *error=nil;
+        TPScan *scan=[LCTriPeaksRecognizer scanImage:image pixels:pixels width:w height:h
+            boardArea:CGRectMake(layout.board.x,layout.board.y,layout.board.width,layout.board.height)
+            targetArea:CGRectInset(CGRectMake(layout.target.x,layout.target.y,layout.target.width,layout.target.height),-.01,-.008)
+            cardSize:CGSizeMake(layout.cardWidth,layout.cardHeight) error:&error];
+        CGImageRelease(image);assert(scan && scan.targetRank==7 && scan.cards.count==5);
+        TPCard cards[5];for(int i=0;i<5;i++) cards[i]=(TPCard){scan.cards[i].rank,true,0};
+        assert(TPChooseMove(7,cards,5,10000).firstIndex==-1);
+        assert(TPChooseMove(TP_RANK_WILD,cards,5,10000).chainLength==3);
+        // Simulate drawing the last gold card into the target slot.
+        int tw=(int)(layout.target.width*w),th=(int)(layout.target.height*h);
+        int tx=(int)(layout.target.x*w),ty=(int)(layout.target.y*h);
+        TPFace face={.corners={{stock.x,stock.y},{stock.x+stock.width,stock.y},
+            {stock.x+stock.width,stock.y+stock.height},{stock.x,stock.y+stock.height}}};
+        NSMutableData *drawn=[NSMutableData dataWithLength:(NSUInteger)tw*th*4];
+        assert(TPWarpFace(pixels.bytes,w,h,&face,0,drawn.mutableBytes,tw,th));
+        NSMutableData *after=[pixels mutableCopy];uint8_t *bytes=after.mutableBytes;
+        for(int y=(int)(stock.y*h)-2;y<(int)((stock.y+stock.height)*h)+2;y++)
+            for(int x=(int)(stock.x*w)-2;x<(int)((stock.x+stock.width)*w)+2;x++) {
+                uint8_t *p=bytes+((size_t)y*w+x)*4;p[0]=10;p[1]=70;p[2]=40;
+            }
+        for(int y=0;y<th;y++) memcpy(bytes+((size_t)(ty+y)*w+tx)*4,(const uint8_t *)drawn.bytes+(size_t)y*tw*4,(size_t)tw*4);
+        TPLayout updated;assert(TPDetectLayout(after.bytes,w,h,&updated));
+        assert(updated.stock.width==0);
+        TPRect targetRegion={updated.target.x-.01,updated.target.y-.008,updated.target.width+.02,updated.target.height+.016};
+        assert(TPFindWildTarget(after.bytes,w,h,targetRegion,&wild));
+        NSMutableData *missingTarget=[pixels mutableCopy];bytes=missingTarget.mutableBytes;
+        for(int y=ty-2;y<ty+th+2;y++) for(int x=tx-2;x<tx+tw+2;x++) {
+            uint8_t *p=bytes+((size_t)y*w+x)*4;p[0]=10;p[1]=70;p[2]=40;
+        }
+        assert(!TPDetectLayout(missingTarget.bytes,w,h,&updated)); // stock WILD cannot masquerade as target
+    }}
+    CGImageRelease(original);
+}
 static void testRotatedCards(NSURL *folder) {
     CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)[folder URLByAppendingPathComponent:@"tripeaks-rotated.png"],NULL);assert(source);
     CGImageRef original=CGImageSourceCreateImageAtIndex(source,0,NULL);CFRelease(source);assert(original);
@@ -338,6 +387,7 @@ int main(int argc,const char *argv[]) {
         testGameFontFixtures(url.URLByDeletingLastPathComponent);
         testEdgeCards(url.URLByDeletingLastPathComponent);
         testWildTarget(url.URLByDeletingLastPathComponent);
+        testFinalWildStock(url.URLByDeletingLastPathComponent);
         testRotatedCards(url.URLByDeletingLastPathComponent);
         testRankRotationMatrix(url.URLByDeletingLastPathComponent);
         testVictoryDialog(url.URLByDeletingLastPathComponent);

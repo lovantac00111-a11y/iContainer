@@ -58,6 +58,11 @@ static void UIKitGuestHooksInit() {
                              &xepGachNotificationToken, dispatch_get_main_queue(), ^(int token) {
         [LCXepGach.shared toggle];
     });
+    static int automationPiPNotificationToken;
+    notify_register_dispatch(LCAutomationHostPiPNotificationName(getpid()).UTF8String,
+                             &automationPiPNotificationToken, dispatch_get_main_queue(), ^(int token) {
+        [[NSNotificationCenter defaultCenter] postNotificationName:LCAutomationHostPiPDidChangeNotificationName() object:nil];
+    });
     static int triPeaksNotificationToken;
     notify_register_dispatch(LCTriPeaksToggleNotificationName(getpid()).UTF8String,
                              &triPeaksNotificationToken, dispatch_get_main_queue(), ^(int token) {

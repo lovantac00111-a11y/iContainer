@@ -4,6 +4,7 @@
 #import "TriPeaksEngine.h"
 #import "TriPeaksRecognizer.h"
 #import "TriPeaksImage.h"
+#import "../LiveContainer/AutoClickerNotification.h"
 #import <ReplayKit/ReplayKit.h>
 #import <CoreImage/CoreImage.h>
 #import <math.h>
@@ -118,12 +119,24 @@ static NSString *LCTPRankName(int rank) {
         NSString *folder=[home stringByAppendingPathComponent:@"Library/Application Support/iContainer"];
         self.configurationURL=[NSURL fileURLWithPath:[folder stringByAppendingPathComponent:@"XepGach.plist"]];
         [self loadConfiguration];
-        // Suspension must never leave queued moves armed for a later foreground session.
+        // Host PiP keeps this guest's live scene and automation active. Ordinary
+        // backgrounding still stops queued moves; exiting PiP rechecks that state.
         [[NSNotificationCenter defaultCenter] addObserverForName:UISceneDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-            if(note.object==self.gameWindow.windowScene) [self stopWithMessage:@"Đã dừng khi game xuống nền."];
+            if(note.object==self.gameWindow.windowScene) [self checkAutomationBackgroundState];
+        }];
+        [[NSNotificationCenter defaultCenter] addObserverForName:LCAutomationHostPiPDidChangeNotificationName() object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            if(!LCAutomationHostPiPIsActive()) [self checkAutomationBackgroundState];
         }];
     }
     return self;
+}
+- (void)checkAutomationBackgroundState {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        UIWindowScene *scene=self.gameWindow.windowScene;
+        BOOL background=scene && (scene.activationState==UISceneActivationStateBackground || scene.activationState==UISceneActivationStateUnattached);
+        if(background && !LCAutomationHostPiPIsActive())
+            [self stopWithMessage:@"Đã dừng khi game xuống nền ngoài PiP iContainer."];
+    });
 }
 - (void)toggle { [self toggleCardMode:NO]; }
 - (void)toggleTriPeaks { [self toggleCardMode:YES]; }
@@ -358,6 +371,14 @@ static NSString *LCTPRankName(int rank) {
             dispatch_async(dispatch_get_main_queue(),^{
                 if(session!=self.captureGeneration) return;
                 self.captureError=error.localizedDescription;
+                if(LCAutomationHostPiPIsActive()) {
+                    // ReplayKit can end when the host leaves the foreground.
+                    // Keep the running solver and use the live guest-window
+                    // capture path instead of treating PiP as a user Stop.
+                    self.captureGeneration++;
+                    self.captureStarting=NO;self.directCapture=YES;self.capturing=YES;self.latest=nil;
+                    return;
+                }
                 self.capturing=NO; self.latest=nil; [self stopWithMessage:self.captureError];
             }); return;
         }
@@ -1216,6 +1237,12 @@ static NSString *LCTPRankName(int rank) {
 - (BOOL)stockTapPointInFrame:(XGSnapshot *)frame point:(CGPoint *)point {
     CGRect stock=self.stockArea;
     if(!frame || CGRectIsEmpty(stock) || !CGRectContainsRect(CGRectMake(0,0,1,1),stock)) return NO;
+    CGRect search=CGRectIntersection(CGRectMake(0,0,1,1),CGRectInset(stock,-.01,-.008));
+    TPRect wild;
+    if(TPFindWildTarget(frame.pixels.bytes,(int)frame.width,(int)frame.height,
+        (TPRect){search.origin.x,search.origin.y,search.size.width,search.size.height},&wild)) {
+        *point=CGPointMake(wild.x+wild.width/2,wild.y+wild.height/2); return YES;
+    }
     if(CGRectContainsPoint(stock,self.stockPoint) &&
        [LCTriPeaksRecognizer stockBackVisibleInPixels:frame.pixels width:frame.width height:frame.height point:self.stockPoint]) {
         *point=self.stockPoint; return YES;
