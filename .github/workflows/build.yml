@@ -97,7 +97,7 @@ jobs:
         run: |
           xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror -c TweakLoader/TripleMatch.c -o "$RUNNER_TEMP/triple-match.o"
           xcrun --sdk macosx clang -fobjc-arc -fmodules -O2 -Wall -Wextra tests/TripleMatchTests.m "$RUNNER_TEMP/triple-match.o" -framework Foundation -framework CoreGraphics -framework ImageIO -o "$RUNNER_TEMP/triple-match-tests"
-          "$RUNNER_TEMP/triple-match-tests" tests/fixtures/triple-match-board.png
+          "$RUNNER_TEMP/triple-match-tests" tests/fixtures/triple-match-board.png tests/fixtures/triple-match-windowed-apple.png
       - name: Test TriPeaks screenshot recognition
         run: |
           xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror TweakLoader/TriPeaksImage.c tests/TriPeaksImageTests.c -o "$RUNNER_TEMP/tripeaks-image-tests"

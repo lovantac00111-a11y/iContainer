@@ -15,6 +15,42 @@ static int pale(const uint8_t *p) {
     return low>=165 && high-low<48;
 }
 
+typedef struct { int left,top,right,bottom,pixels; } TMFaceFragment;
+
+static int paleCorners(const uint8_t *rgba,int width,int height,TPRect face) {
+    int corners=0;
+    for(int y=0;y<2;y++) for(int x=0;x<2;x++)
+        corners+=pale(pixel(rgba,width,height,face.x+face.width*(.10+.8*x),face.y+face.height*(.10+.8*y)));
+    return corners;
+}
+
+static int joinFaceFragments(const uint8_t *rgba,int width,int height,TMFaceFragment *fragments,int fragmentCount,TPRect *faces,int count) {
+    // Artwork reaching both sides can cut the pale background into two
+    // components. Join aligned top and bottom edges of a square face.
+    for(int i=0;i<fragmentCount;i++) {
+        TMFaceFragment *upper=&fragments[i];
+        if(!upper->pixels) continue;
+        int w=upper->right-upper->left+1;
+        for(int j=i+1;j<fragmentCount;j++) {
+            TMFaceFragment *lower=&fragments[j];
+            if(!lower->pixels || lower->top<=upper->top || abs(upper->left-lower->left)>w*.07 ||
+               abs(upper->right-lower->right)>w*.07 || lower->top-upper->bottom>w*.14 ||
+               lower->top-upper->bottom < -w*.14) continue;
+            int h=lower->bottom-upper->top+1;
+            if(h<w*.83 || h>w*1.14 || upper->pixels+lower->pixels<w*h*.31) continue;
+            int x0=upper->left<lower->left ? upper->left:lower->left;
+            int x1=upper->right>lower->right ? upper->right:lower->right;
+            TPRect face={(double)x0/width,(double)upper->top/height,(double)(x1-x0+1)/width,(double)h/height};
+            if(paleCorners(rgba,width,height,face)!=4) continue;
+            if(count==TM_MAX_TILES) return -1;
+            faces[count++]=face;
+            lower->pixels=0;
+            break;
+        }
+    }
+    return count;
+}
+
 static int findTiles(const uint8_t *rgba,int width,int height,TPRect area,double minWidth,double maxWidth,TPRect *faces) {
     int left=(int)(area.x*width),top=(int)(area.y*height);
     int stride=(int)(area.width*width),rows=(int)(area.height*height);
@@ -25,7 +61,8 @@ static int findTiles(const uint8_t *rgba,int width,int height,TPRect area,double
     for(int y=0;y<rows;y++) for(int x=0;x<stride;x++)
         mask[y*stride+x]=(uint8_t)pale(rgba+((size_t)(top+y)*width+left+x)*4);
 
-    int count=0;
+    int count=0,fragmentCount=0;
+    TMFaceFragment fragments[TM_MAX_TILES*2];
     for(int start=0;start<stride*rows;start++) {
         if(!mask[start]) continue;
         int head=0,tail=1,minX=stride,maxX=0,minY=rows,maxY=0;
@@ -45,19 +82,21 @@ static int findTiles(const uint8_t *rgba,int width,int height,TPRect area,double
             }
         }
         int w=maxX-minX+1,h=maxY-minY+1;
-        if(w<minWidth*width || w>maxWidth*width || h<w*.83 || h>w*1.14 || tail<w*h*.31) continue;
+        if(w<minWidth*width || w>maxWidth*width || tail<w*h*.31) continue;
         if(minX==0 || minY==0 || maxX==stride-1 || maxY==rows-1) continue;
+        if(h<w*.83 || h>w*1.14) {
+            if(h>=w*.19 && h<=w*.76 && fragmentCount<TM_MAX_TILES*2)
+                fragments[fragmentCount++]=(TMFaceFragment){left+minX,top+minY,left+maxX,top+maxY,tail};
+            continue;
+        }
         TPRect face={(double)(left+minX)/width,(double)(top+minY)/height,(double)w/width,(double)h/height};
-        int corners=0;
-        for(int y=0;y<2;y++) for(int x=0;x<2;x++)
-            corners+=pale(pixel(rgba,width,height,face.x+face.width*(.10+.8*x),face.y+face.height*(.10+.8*y)));
-        if(corners<3) continue;
+        if(paleCorners(rgba,width,height,face)<3) continue;
         if(count==TM_MAX_TILES) { count=-1; break; }
         faces[count++]=face;
     }
     free(mask);
     free(queue);
-    return count;
+    return count<0 ? count:joinFaceFragments(rgba,width,height,fragments,fragmentCount,faces,count);
 }
 
 static int findTray(const uint8_t *rgba,int width,int height,TPRect *tray) {
@@ -82,14 +121,19 @@ static int findTray(const uint8_t *rgba,int width,int height,TPRect *tray) {
     if(!best) return 0;
     double border=0;
     int borderScore=0;
-    for(int row=0;row<=25;row++) {
-        double y=buttonCenter-.135+row*.002;
+    int firstRow=(int)ceil((buttonCenter-.135)*height);
+    int lastRow=(int)floor((buttonCenter-.085)*height);
+    for(int row=firstRow;row<=lastRow;row++) {
+        double y=(row+.5)/height;
         int score=0;
         for(int j=0;j<20;j++) {
             double x=.075+j*.045;
             const uint8_t *rim=pixel(rgba,width,height,x,y);
-            const uint8_t *inside=pixel(rgba,width,height,x,y+.006);
-            if(rim[0]>75 && rim[0]>rim[2]*1.3 && rim[0]>inside[0]+28 && inside[1]<90) score++;
+            if(rim[0]<=75 || rim[0]<=rim[2]*1.3) continue;
+            for(int step=0;step<3;step++) {
+                const uint8_t *inside=pixel(rgba,width,height,x,y+.004+step*.002);
+                if(rim[0]>inside[0]+28 && inside[1]<90) { score++; break; }
+            }
         }
         if(score>borderScore) { borderScore=score; border=y; }
     }
@@ -115,36 +159,82 @@ static void readIcon(const uint8_t *rgba,int width,int height,TPRect rect,TMIcon
     }
 }
 
-static double iconDistance(const TMIcon *a,const TMIcon *b) {
+static const uint8_t *iconCell(const TMIcon *icon,int x,int y) {
+    static const uint8_t empty[3]={0};
+    if(x<0 || x>=TM_ICON_GRID || y<0 || y>=TM_ICON_GRID) return empty;
+    return &icon->rgb[(y*TM_ICON_GRID+x)*3];
+}
+
+static int cellMinimum(const uint8_t *rgb) {
+    int low=rgb[0]<rgb[1] ? rgb[0]:rgb[1];
+    return low<rgb[2] ? low:rgb[2];
+}
+
+static double iconDistance(const TMIcon *a,const TMIcon *b,const uint8_t *visible) {
     double best=1;
+    int referenceSignal=0;
+    if(visible) for(size_t i=0;i<sizeof(b->rgb);i++) referenceSignal+=b->rgb[i];
     for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++) {
-        int difference=0,signal=0;
+        int difference=0,signal=0,visibleReference=0;
+        int chromaDifference=0,chromaSignal=0,edgeDifference=0,edgeSignal=0;
         for(int y=0;y<TM_ICON_GRID;y++) for(int x=0;x<TM_ICON_GRID;x++) {
+            if(visible && !visible[y*TM_ICON_GRID+x]) continue;
             int bx=x+dx,by=y+dy;
+            const uint8_t *u=iconCell(a,x,y),*v=iconCell(b,bx,by);
             for(int channel=0;channel<3;channel++) {
-                int u=a->rgb[(y*TM_ICON_GRID+x)*3+channel];
-                int v=bx>=0 && bx<TM_ICON_GRID && by>=0 && by<TM_ICON_GRID ? b->rgb[(by*TM_ICON_GRID+bx)*3+channel]:0;
-                difference+=abs(u-v);
-                signal+=u+v;
+                difference+=abs(u[channel]-v[channel]);
+                signal+=u[channel]+v[channel];
+                visibleReference+=v[channel];
+            }
+            if(!visible) {
+                int lowU=cellMinimum(u),lowV=cellMinimum(v);
+                const uint8_t *aboveU=iconCell(a,x,y-1),*aboveV=iconCell(b,bx,by-1);
+                for(int channel=0;channel<3;channel++) {
+                    int chromaU=u[channel]-lowU,chromaV=v[channel]-lowV;
+                    chromaDifference+=abs(chromaU-chromaV);
+                    chromaSignal+=chromaU+chromaV;
+                    if(y==0) continue;
+                    int edgeU=abs(u[channel]-aboveU[channel]),edgeV=abs(v[channel]-aboveV[channel]);
+                    edgeDifference+=abs(edgeU-edgeV);
+                    edgeSignal+=edgeU+edgeV;
+                }
             }
         }
-        if(signal && (double)difference/signal<best) best=(double)difference/signal;
+        if(visible && (visibleReference<1500 || visibleReference<referenceSignal*.30)) continue;
+        if(!signal) continue;
+        double score=(double)difference/signal;
+        // Compare color and texture separately on whole icons so similar
+        // silhouettes (for example, apple and raspberry) stay distinct.
+        if(!visible) {
+            double chroma=chromaSignal ? (double)chromaDifference/chromaSignal:0;
+            double edges=edgeSignal ? (double)edgeDifference/edgeSignal:0;
+            score+=.25*(fmax(score,fmax(chroma,edges))-score);
+        }
+        if(score<best) best=score;
     }
     return best;
+}
+
+static unsigned matchIcon(const TMIcon *icon,const TMCatalogue *catalogue,const uint8_t *visible,double *distance,double *margin) {
+    double best=1,second=1;
+    unsigned type=0;
+    for(unsigned i=0;i<catalogue->count;i++) {
+        double score=iconDistance(icon,&catalogue->icons[i],visible);
+        if(score<best) { second=best; best=score; type=i+1; }
+        else if(score<second) second=score;
+    }
+    *distance=best;
+    *margin=second-best;
+    return type;
 }
 
 static unsigned classify(const TMIcon *icon,TMCatalogue *catalogue) {
     int signal=0;
     for(size_t i=0;i<sizeof(icon->rgb);i++) signal+=icon->rgb[i];
     if(signal<1600) return 0;
-    double best=1,second=1;
-    unsigned type=0;
-    for(unsigned i=0;i<catalogue->count;i++) {
-        double distance=iconDistance(icon,&catalogue->icons[i]);
-        if(distance<best) { second=best; best=distance; type=i+1; }
-        else if(distance<second) second=distance;
-    }
-    if(best<.19 && second-best>.055) return type;
+    double best,margin;
+    unsigned type=matchIcon(icon,catalogue,NULL,&best,&margin);
+    if(best<.19 && margin>.055) return type;
     if(best<.25 || catalogue->count>=TM_MAX_TYPES) return 0;
     catalogue->icons[catalogue->count++]=*icon;
     return catalogue->count;
@@ -159,6 +249,89 @@ static int compareTiles(const void *left,const void *right) {
 
 static int samePosition(TPRect a,TPRect b) {
     return fabs(a.x+a.width*.5-b.x-b.width*.5)<.025 && fabs(a.y+a.height*.5-b.y-b.height*.5)<.015;
+}
+
+static int underFace(TPRect face,double x,double y) {
+    return x>=face.x-face.width*.045 && x<=face.x+face.width*1.045 &&
+           y>=face.y-face.height*.045 && y<=face.y+face.height*1.045;
+}
+
+static int soleBlocker(const TMScan *scan,TPRect face) {
+    int blocker=-1;
+    for(unsigned i=0;i<scan->tileCount;i++) {
+        TPRect open=scan->tiles[i].rect;
+        double w=fmin(face.x+face.width,open.x+open.width)-fmax(face.x,open.x);
+        double h=fmin(face.y+face.height,open.y+open.height)-fmax(face.y,open.y);
+        if(w<=face.width*.10 || h<=face.height*.10) continue;
+        if(blocker>=0 || w*h>face.width*face.height*.75) return -1;
+        blocker=(int)i;
+    }
+    return blocker;
+}
+
+static int dimBackground(const uint8_t *rgba,int width,int height,TPRect face,TPRect blocker,double rgb[3]) {
+    int count=0,low[3]={255,255,255},high[3]={0};
+    for(int y=0;y<2;y++) for(int x=0;x<2;x++) {
+        double px=face.x+face.width*(.08+.84*x),py=face.y+face.height*(.08+.84*y);
+        if(underFace(blocker,px,py)) continue;
+        const uint8_t *p=pixel(rgba,width,height,px,py);
+        if(p[1]<62 || p[1]>133 || abs((int)p[0]-p[1])>20 || abs((int)p[2]-p[1])>20) continue;
+        count++;
+        for(int c=0;c<3;c++) {
+            rgb[c]+=p[c];
+            if(p[c]<low[c]) low[c]=p[c];
+            if(p[c]>high[c]) high[c]=p[c];
+        }
+    }
+    if(count<2) return 0;
+    for(int c=0;c<3;c++) {
+        if(high[c]-low[c]>22) return 0;
+        rgb[c]/=count;
+    }
+    return 1;
+}
+
+static unsigned readCoveredType(const uint8_t *rgba,int width,int height,TPRect face,TPRect blocker,const TMCatalogue *catalogue) {
+    double rgb[3]={0};
+    if(!dimBackground(rgba,width,height,face,blocker,rgb)) return 0;
+    TMIcon icon={0};
+    uint8_t visible[TM_ICON_GRID*TM_ICON_GRID]={0};
+    int samples=0;
+    for(int y=0;y<TM_ICON_GRID;y++) for(int x=0;x<TM_ICON_GRID;x++) {
+        double px=face.x+face.width*(.10+.80*(x+.5)/TM_ICON_GRID);
+        double py=face.y+face.height*(.10+.80*(y+.5)/TM_ICON_GRID);
+        if(underFace(blocker,px,py)) continue;
+        const uint8_t *p=pixel(rgba,width,height,px,py);
+        // Reject a candidate with a bright face across any unmasked portion.
+        if(p[0]>rgb[0]+48 && p[1]>rgb[1]+48 && p[2]>rgb[2]+48) return 0;
+        int cell=y*TM_ICON_GRID+x;
+        visible[cell]=1;
+        samples++;
+        for(int c=0;c<3;c++) icon.rgb[cell*3+c]=(uint8_t)fmax(0,230*(1-p[c]/rgb[c]));
+    }
+    if(samples<TM_ICON_GRID*TM_ICON_GRID*.40) return 0;
+    double best,margin;
+    unsigned type=matchIcon(&icon,catalogue,visible,&best,&margin);
+    return best<.215 && margin>.085 ? type:0;
+}
+
+static void findCovered(const uint8_t *rgba,int width,int height,TPRect board,const TMCatalogue *catalogue,TMScan *scan) {
+    // Test only immediate half-tile offsets around open faces. The dark
+    // artwork is matched on the visible pixels, without learning new types.
+    for(unsigned i=0;i<scan->tileCount;i++) {
+        TPRect open=scan->tiles[i].rect;
+        for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++) {
+            if(!dx && !dy) continue;
+            TPRect face={open.x+open.width*.55*dx,open.y+open.height*.59*dy,open.width,open.height};
+            if(face.x<board.x || face.x+face.width>board.x+board.width ||
+               face.y<board.y || face.y+face.height>board.y+board.height) continue;
+            if(soleBlocker(scan,face)!=(int)i) continue;
+            unsigned type=readCoveredType(rgba,width,height,face,open,catalogue);
+            if(!type) continue;
+            scan->covered[scan->coveredCount++]=(TMCoveredTile){face,type,i};
+            if(scan->coveredCount==TM_MAX_TILES) return;
+        }
+    }
 }
 
 static unsigned revealHint(const uint8_t *rgba,int width,int height,TPRect tile) {
@@ -222,13 +395,14 @@ int TMRecognize(const uint8_t *rgba,int width,int height,TMCatalogue *catalogue,
         if(!covered) unexplained++;
     }
     if(unexplained>12) return 0;
+    findCovered(rgba,width,height,board,&next,&scan);
     *catalogue=next;
     *result=scan;
     return 1;
 }
 
 static int trayCounts(const TMScan *scan,unsigned counts[TM_MAX_TYPES+1]) {
-    if(!scan || scan->trayCount>TM_TRAY_CAPACITY || scan->tileCount>TM_MAX_TILES) return 0;
+    if(!scan || scan->trayCount>TM_TRAY_CAPACITY || scan->tileCount>TM_MAX_TILES || scan->coveredCount>TM_MAX_TILES) return 0;
     for(unsigned i=0;i<scan->trayCount;i++) {
         unsigned type=scan->held[i].type;
         if(!type || type>TM_MAX_TYPES || ++counts[type]>2) return 0;
@@ -236,9 +410,26 @@ static int trayCounts(const TMScan *scan,unsigned counts[TM_MAX_TYPES+1]) {
     return 1;
 }
 
-int TMChooseTile(const TMScan *scan) {
+static int forecastMatches(const TMScan *scan,const TMCoveredTile *tile,const TMScan *previous) {
+    if(!previous || previous->coveredCount>TM_MAX_TILES || previous->tileCount>TM_MAX_TILES) return 0;
+    TPRect blocker=scan->tiles[tile->blocker].rect;
+    for(unsigned i=0;i<previous->coveredCount;i++) {
+        const TMCoveredTile *old=&previous->covered[i];
+        if(old->type==tile->type && old->blocker<previous->tileCount && samePosition(old->rect,tile->rect) &&
+           samePosition(previous->tiles[old->blocker].rect,blocker)) return 1;
+    }
+    return 0;
+}
+
+int TMChooseTile(const TMScan *scan,const TMScan *previous) {
     unsigned held[TM_MAX_TYPES+1]={0},open[TM_MAX_TYPES+1]={0};
     if(!trayCounts(scan,held) || scan->trayCount>=TM_TRAY_CAPACITY) return -1;
+    unsigned reveals[TM_MAX_TILES][TM_MAX_TYPES+1]={0};
+    for(unsigned i=0;i<scan->coveredCount;i++) {
+        const TMCoveredTile *tile=&scan->covered[i];
+        if(tile->type && tile->type<=TM_MAX_TYPES && tile->blocker<scan->tileCount &&
+           forecastMatches(scan,tile,previous)) reveals[tile->blocker][tile->type]++;
+    }
     for(unsigned i=0;i<scan->tileCount;i++) {
         unsigned type=scan->tiles[i].type;
         if(type>TM_MAX_TYPES) return -1;
@@ -257,6 +448,17 @@ int TMChooseTile(const TMScan *scan) {
         if(!finishable && freeSlots<=1) continue;
         int score=(finishable ? 1000-(int)needed*100:0)+(int)held[type]*20+(int)tile->revealHint*12;
         if(open[type]>1) score+=15;
+        int forecast=0;
+        for(unsigned revealed=1;revealed<=TM_MAX_TYPES;revealed++) {
+            if(!reveals[i][revealed]) continue;
+            score+=(int)reveals[i][revealed]*8;
+            unsigned remaining=3-held[revealed]-(revealed==type);
+            unsigned visible=open[revealed]-(revealed==type);
+            unsigned available=freeSlots-1+(needed==1 ? 3:0);
+            if(remaining && visible<remaining && remaining<=available && visible+reveals[i][revealed]>=remaining)
+                forecast=180;
+        }
+        score+=finishable ? forecast/5:forecast;
         if(score>bestScore) { bestScore=score; best=(int)i; }
     }
     return best;

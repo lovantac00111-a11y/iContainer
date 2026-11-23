@@ -1125,7 +1125,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
             });
             return;
         }
-        int index=TMChooseTile(&self->_tripleScan);
+        int index=TMChooseTile(&self->_tripleScan,previous.bytes);
         if(index<0) {
             [self stopWithMessage:@"Chưa thấy nước gom bộ mà vẫn còn chỗ trong khay."];
             return;
@@ -1209,7 +1209,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         if(self.tripleMatchMode) {
             [self readTripleFrame:frame generation:generation completion:^(BOOL valid) {
                 self.busy=NO;
-                self.status.text=self.cardStopMessage ?: (valid ? [NSString stringWithFormat:@"Gom 3 · %u ô sáng · Khay %u/%d",self->_tripleScan.tileCount,self->_tripleScan.trayCount,TM_TRAY_CAPACITY] : @"Gom 3 · Chưa đọc rõ bàn và khay.");
+                self.status.text=self.cardStopMessage ?: (valid ? [NSString stringWithFormat:@"Gom 3 · %u ô sáng · %u ô lớp dưới · Khay %u/%d",self->_tripleScan.tileCount,self->_tripleScan.coveredCount,self->_tripleScan.trayCount,TM_TRAY_CAPACITY] : @"Gom 3 · Chưa đọc rõ bàn và khay.");
             }];
             return;
         }
@@ -1274,6 +1274,10 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         for(unsigned i=0;i<_tripleScan.trayCount;i++) {
             TPRect r=_tripleScan.held[i].rect;
             outline(CGRectMake(r.x,r.y,r.width,r.height),UIColor.systemBlueColor);
+        }
+        for(unsigned i=0;i<_tripleScan.coveredCount;i++) {
+            TPRect r=_tripleScan.covered[i].rect;
+            outline(CGRectMake(r.x,r.y,r.width,r.height),[UIColor.systemOrangeColor colorWithAlphaComponent:.68]);
         }
         for(unsigned i=0;i<_tripleScan.tileCount;i++) {
             TMTile tile=_tripleScan.tiles[i];

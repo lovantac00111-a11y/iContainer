@@ -12,13 +12,13 @@ static void testMoveChoice(void) {
     board.tiles[1]=(TMTile){.type=2};
     board.tiles[2]=(TMTile){.type=1};
     for(unsigned i=0;i<board.trayCount;i++) board.held[i].type=i/2+1;
-    assert(TMChooseTile(&board)==0); // finish a triple even with one slot left
+    assert(TMChooseTile(&board,NULL)==0); // finish a triple even with one slot left
     board.tiles[0].type=4;
     board.tiles[1].type=5;
     board.tiles[2].type=6;
-    assert(TMChooseTile(&board)==-1);
+    assert(TMChooseTile(&board,NULL)==-1);
     board.tiles[1].type=1;
-    assert(TMChooseTile(&board)==1);
+    assert(TMChooseTile(&board,NULL)==1);
 
     TMScan after=board;
     after.trayCount-=2;
@@ -31,18 +31,41 @@ static void testMoveChoice(void) {
     for(unsigned i=0;i<board.tileCount;i++) board.tiles[i].type=2;
     board.tiles[2].revealHint=3;
     board.tiles[0].revealHint=0;
-    assert(TMChooseTile(&board)==2); // same match, prefer the tile above more material
+    assert(TMChooseTile(&board,NULL)==2); // same match, prefer the tile above more material
+}
+
+static void testCoveredChoice(void) {
+    TMScan scan={
+        .tileCount=3,.trayCount=5,.coveredCount=1,
+        .tiles={{{.1,.2,.13,.06},1,2},{{.4,.2,.13,.06},2,0},{{.7,.2,.13,.06},3,0}},
+        .held={{.type=1},{.type=4},{.type=5},{.type=5},{.type=6}},
+        .covered={{{.47,.23,.13,.06},5,1}},
+    };
+    TMScan previous=scan;
+    assert(TMChooseTile(&scan,&previous)==1); // open the third tile of a set held in the tray
+    previous.covered[0].type=6;
+    assert(TMChooseTile(&scan,&previous)==0); // unconfirmed forecast
+    scan.held[scan.trayCount++].type=6;
+    previous=scan;
+    assert(TMChooseTile(&scan,&previous)==-1); // covered tiles never justify using the last slot
+    scan.tiles[2].type=5;
+    assert(TMChooseTile(&scan,&previous)==2);
+}
+
+static CGContextRef drawScreenshot(CGImageRef image,NSMutableData *pixels,int width,int height) {
+    CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
+    CGContextRef context=CGBitmapContextCreate(pixels.mutableBytes,width,height,8,width*4,rgb,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(rgb);
+    assert(context);
+    CGContextDrawImage(context,CGRectMake(0,0,width,height),image);
+    return context;
 }
 
 static void testScreenshot(CGImageRef image,double scale) {
     int width=(int)round(CGImageGetWidth(image)*scale);
     int height=(int)round(CGImageGetHeight(image)*scale);
     NSMutableData *pixels=[NSMutableData dataWithLength:(NSUInteger)width*height*4];
-    CGColorSpaceRef rgb=CGColorSpaceCreateDeviceRGB();
-    CGContextRef context=CGBitmapContextCreate(pixels.mutableBytes,width,height,8,width*4,rgb,kCGImageAlphaPremultipliedLast|kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(rgb);
-    assert(context);
-    CGContextDrawImage(context,CGRectMake(0,0,width,height),image);
+    CGContextRef context=drawScreenshot(image,pixels,width,height);
 
     TMCatalogue catalogue={0};
     TMScan before;
@@ -51,7 +74,19 @@ static void testScreenshot(CGImageRef image,double scale) {
     assert(before.tray.y>.84 && before.tray.y+before.tray.height<.94);
     unsigned cheese=before.tiles[4].type;
     assert(cheese && cheese==before.tiles[7].type && cheese!=before.tiles[8].type);
-    assert(TMChooseTile(&before)>=0);
+    assert(TMChooseTile(&before,NULL)>=0);
+    // The dim watermelon sits up and left of the exposed peanut, and the
+    // dim honey jar sits down and left of the exposed honey jar.
+    BOOL foundWatermelon=NO,foundHoney=NO;
+    for(unsigned i=0;i<before.coveredCount;i++) {
+        TMCoveredTile tile=before.covered[i];
+        assert(tile.blocker<before.tileCount);
+        if(tile.type==before.tiles[2].type && tile.blocker==1 &&
+           fabs(tile.rect.x-.628)<.020 && fabs(tile.rect.y-.118)<.012) foundWatermelon=YES;
+        if(tile.type==before.tiles[8].type && tile.blocker==8 &&
+           fabs(tile.rect.x-.628)<.020 && fabs(tile.rect.y-.435)<.012) foundHoney=YES;
+    }
+    assert(foundWatermelon || foundHoney);
 
     // Simulate the image of a board tile reduced to tray size. This checks both
     // the tray geometry and the same icon ID across board and tray artwork.
@@ -72,19 +107,59 @@ static void testScreenshot(CGImageRef image,double scale) {
     assert(!TMScanMatches(&before,&after));
 }
 
+static void testWindowedApples(CGImageRef image,double scale,TMCatalogue *catalogue) {
+    int width=(int)round(CGImageGetWidth(image)*scale);
+    int height=(int)round(CGImageGetHeight(image)*scale);
+    NSMutableData *pixels=[NSMutableData dataWithLength:(NSUInteger)width*height*4];
+    CGContextRelease(drawScreenshot(image,pixels,width,height));
+
+    TMScan scan;
+    assert(TMRecognize(pixels.bytes,width,height,catalogue,&scan));
+    assert(scan.tileCount==6 && scan.trayCount==6);
+    unsigned apple=scan.tiles[4].type,berry=scan.tiles[1].type;
+    assert(apple && berry && apple!=berry);
+    assert(fabs(scan.tiles[4].rect.x-.37)<.02 && fabs(scan.tiles[4].rect.y-.34)<.02);
+    unsigned limes[2]={0};
+    for(unsigned i=0;i<scan.trayCount;i++) {
+        TMTile tile=scan.held[i];
+        if(tile.rect.x>.42 && tile.rect.x<.47) limes[0]=tile.type;
+        if(tile.rect.x>.55 && tile.rect.x<.60) limes[1]=tile.type;
+        if(tile.rect.x>.67) assert(tile.type==berry);
+    }
+    assert(limes[0] && limes[0]==limes[1]);
+    BOOL foundApple=NO;
+    for(unsigned i=0;i<scan.coveredCount;i++) {
+        TMCoveredTile tile=scan.covered[i];
+        if(tile.type==apple && tile.blocker==5 && fabs(tile.rect.x-.505)<.018 && fabs(tile.rect.y-.407)<.014)
+            foundApple=YES;
+    }
+    assert(foundApple);
+    assert(TMChooseTile(&scan,&scan)==-1); // full except for one slot, no open match
+}
+
+static CGImageRef loadScreenshot(const char *path) {
+    NSURL *url=[NSURL fileURLWithPath:@(path)];
+    CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)url,NULL);
+    assert(source);
+    CGImageRef image=CGImageSourceCreateImageAtIndex(source,0,NULL);
+    CFRelease(source);
+    assert(image);
+    return image;
+}
+
 int main(int argc,const char *argv[]) {
     @autoreleasepool {
-        assert(argc==2);
+        assert(argc==3);
         testMoveChoice();
-        NSURL *url=[NSURL fileURLWithPath:@(argv[1])];
-        CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)url,NULL);
-        assert(source);
-        CGImageRef image=CGImageSourceCreateImageAtIndex(source,0,NULL);
-        CFRelease(source);
-        assert(image);
+        testCoveredChoice();
+        CGImageRef image=loadScreenshot(argv[1]);
         for(int i=0;i<3;i++) testScreenshot(image,.75+i*.25);
         CGImageRelease(image);
-        puts("PASS: exposed tiles, matching artwork in the tray, triple removal and tray capacity");
+        CGImageRef windowed=loadScreenshot(argv[2]);
+        TMCatalogue catalogue={0};
+        for(int i=0;i<3;i++) testWindowedApples(windowed,.75+i*.25,&catalogue);
+        CGImageRelease(windowed);
+        puts("PASS: exposed and covered tiles, windowed apples, tray recognition and triple removal");
     }
     return 0;
 }
