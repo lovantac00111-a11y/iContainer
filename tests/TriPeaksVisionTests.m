@@ -95,8 +95,8 @@ static BOOL testReportedRankConflict(NSURL *folder,BOOL runOCR) {
     }
     return YES;
 }
-static void testVictoryDialog(NSURL *folder) {
-    NSURL *url=[folder URLByAppendingPathComponent:@"tripeaks-victory.png"];
+static void testVictoryDialog(NSURL *folder,NSString *fixture,double expectedButtonCenter) {
+    NSURL *url=[folder URLByAppendingPathComponent:fixture];
     CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)url,NULL); assert(source);
     CGImageRef original=CGImageSourceCreateImageAtIndex(source,0,NULL); CFRelease(source); assert(original);
     for(int variant=0;variant<3;variant++) {
@@ -108,16 +108,18 @@ static void testVictoryDialog(NSURL *folder) {
         CGColorSpaceRelease(rgb); assert(context);
         CGContextDrawImage(context,CGRectMake(0,0,w,h),original);
         CGContextRelease(context);
-        TPRect next; assert(TPDetectVictory(pixels.bytes,w,h,&next));
-        assert(next.x>.5 && next.y>.7 && next.y+next.height<.76);
+        TPRect next; assert(TPDetectDialog(pixels.bytes,w,h,&next)==TP_DIALOG_WIN);
+        double centerX=next.x+next.width/2,centerY=next.y+next.height/2;
+        assert(centerX>.6 && centerX<.85 && fabs(centerY-expectedButtonCenter)<.015);
         NSMutableData *disabled=[pixels mutableCopy];
         uint8_t *bytes=disabled.mutableBytes;
-        for(int y=(int)(.70*h);y<(int)(.77*h);y++) for(int x=(int)(.53*w);x<(int)(.91*w);x++) {
+        for(int y=(int)((expectedButtonCenter-.042)*h);y<(int)((expectedButtonCenter+.042)*h);y++)
+            for(int x=(int)(.53*w);x<(int)(.91*w);x++) {
             uint8_t *p=bytes+((size_t)y*w+x)*4; p[0]=p[1]=p[2]=80;
         }
         assert(!TPDetectVictory(disabled.bytes,w,h,&next));
         NSMutableData *noTitle=[pixels mutableCopy]; bytes=noTitle.mutableBytes;
-        for(int y=(int)(.30*h);y<(int)(.40*h);y++) for(int x=0;x<w;x++) {
+        for(int y=(int)(.29*h);y<(int)(.40*h);y++) for(int x=0;x<w;x++) {
             uint8_t *p=bytes+((size_t)y*w+x)*4; p[0]=p[1]=p[2]=0;
         }
         assert(!TPDetectVictory(noTitle.bytes,w,h,&next)); // buttons alone are insufficient
@@ -406,7 +408,8 @@ int main(int argc,const char *argv[]) {
         testFinalWildStock(url.URLByDeletingLastPathComponent);
         testRotatedCards(url.URLByDeletingLastPathComponent);
         testRankRotationMatrix(url.URLByDeletingLastPathComponent);
-        testVictoryDialog(url.URLByDeletingLastPathComponent);
+        testVictoryDialog(url.URLByDeletingLastPathComponent,@"tripeaks-victory.png",.730);
+        testVictoryDialog(url.URLByDeletingLastPathComponent,@"tripeaks-window-victory.png",.711);
         testLossDialogs(url.URLByDeletingLastPathComponent);
         if(!testReportedRankConflict(url.URLByDeletingLastPathComponent,NO)) return 1;
         CGImageSourceRef source=CGImageSourceCreateWithURL((__bridge CFURLRef)url,NULL);

@@ -70,16 +70,12 @@ static double TPButtonColorFraction(const uint8_t *rgba,int width,int height,TPR
     }
     return hits/360.0;
 }
-int TPDetectVictory(const uint8_t *rgba,int width,int height,TPRect *nextButton) {
-    if(!rgba || !nextButton || width<100 || height<200 || width>8192 || height>8192) return 0;
-    TPRect next={.56,.712,.31,.036},exit={.125,.712,.31,.036};
-    if(TPButtonColorFraction(rgba,width,height,next,1)<.45 || TPButtonColorFraction(rgba,width,height,exit,0)<.45) return 0;
+static int TPWinnerDifference(const uint8_t *rgba,int width,int height,double top,double span) {
     int best=80*24;
-    // Tolerate a small horizontal shift from the centered 9:20 capture crop.
     for(int shift=-1;shift<=1;shift++) {
         int differences=0,hits=0;
         for(int y=0;y<24;y++) for(int x=0;x<80;x++) {
-            int px=(int)((.1+(x+.5+shift)/80*.8)*width),py=(int)((.315+(y+.5)/24*.07)*height);
+            int px=(int)((.1+(x+.5+shift)/80*.8)*width),py=(int)((top+(y+.5)/24*span)*height);
             int gold=TPGold(rgba+((size_t)py*width+px)*4);
             int expected=(int)((TPWinnerRows[y][x/32]>>(x%32))&1u);
             if(gold!=expected) differences++;
@@ -87,8 +83,41 @@ int TPDetectVictory(const uint8_t *rgba,int width,int height,TPRect *nextButton)
         }
         if(hits>350 && differences<best) best=differences;
     }
-    if(best>80*24*.18) return 0;
-    *nextButton=next; return 1;
+    return best;
+}
+
+int TPDetectVictory(const uint8_t *rgba,int width,int height,TPRect *nextButton) {
+    if(!rgba || !nextButton || width<100 || height<200 || width>8192 || height>8192) return 0;
+
+    const double referenceCenter=.730;
+    int bestDifference=80*24;
+    double bestButtons=0;
+    TPRect bestButton={0};
+    // The windowed viewport can move and scale the entire panel vertically.
+    // Require both buttons on the same row before looking for the title above.
+    for(int row=-12;row<=12;row++) {
+        double center=referenceCenter+row*.004;
+        TPRect next={.56,center-.018,.31,.036};
+        TPRect exit={.125,next.y,.31,next.height};
+        double gold=TPButtonColorFraction(rgba,width,height,next,1);
+        if(gold<.45) continue;
+        double red=TPButtonColorFraction(rgba,width,height,exit,0);
+        if(red<.45) continue;
+
+        for(int zoom=-3;zoom<=3;zoom++) {
+            double scale=1+zoom*.025;
+            double titleTop=center+(.315-referenceCenter)*scale;
+            int difference=TPWinnerDifference(rgba,width,height,titleTop,.07*scale);
+            if(difference<bestDifference || (difference==bestDifference && gold+red>bestButtons)) {
+                bestDifference=difference;
+                bestButtons=gold+red;
+                bestButton=next;
+            }
+        }
+    }
+    if(bestDifference>80*24*.18) return 0;
+    *nextButton=bestButton;
+    return 1;
 }
 
 static int TPDialogTextMatches(const uint8_t *rgba,int width,int height,TPRect area,const uint32_t rows[24][3]) {
