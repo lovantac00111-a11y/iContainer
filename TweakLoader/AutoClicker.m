@@ -172,7 +172,7 @@
 
 #pragma mark - LCAutoClicker Implementation
 
-@interface LCAutoClicker () <UIAdaptivePresentationControllerDelegate>
+@interface LCAutoClicker ()
 
 @property (nonatomic, strong) LCPassthroughWindow *overlayWindow;
 @property (nonatomic, strong) UIView *toolbarView;
@@ -594,7 +594,10 @@
 
 - (void)startClicking {
     if (self.externalAutomationActive) return;
-    if (self.inputAlert) return;
+    if (self.inputAlert) {
+        if (self.overlayWindow.rootViewController.presentedViewController == self.inputAlert) return;
+        [self endInputForAlert:self.inputAlert];
+    }
     if (self.targets.count == 0) return;
 
     self.playbackGeneration++;
@@ -1208,7 +1211,8 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         overlay.allowsTextInput = YES;
         [overlay makeKeyWindow];
     }
-    alert.presentationController.delegate = self;
+    // UIKit owns the presentation delegate for alerts. Restore focus from
+    // the alert actions and from our explicit dismissal paths.
     [presenter presentViewController:alert animated:YES completion:^{
         if (self.inputAlert == alert && !overlay.hidden && input.window == overlay) {
             if (!overlay.isKeyWindow) [overlay makeKeyWindow];
@@ -1236,11 +1240,6 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
     [self endInputForAlert:self.inputAlert];
     UIViewController *presenter = self.overlayWindow.rootViewController;
     if (presenter.presentedViewController) [presenter dismissViewControllerAnimated:NO completion:nil];
-}
-
-- (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
-    UIAlertController *alert = self.inputAlert;
-    if (presentationController.presentedViewController == alert) [self endInputForAlert:alert];
 }
 
 - (UIAlertAction *)inputActionForAlert:(UIAlertController *)alert title:(NSString *)title
