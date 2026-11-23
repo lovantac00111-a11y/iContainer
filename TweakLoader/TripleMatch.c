@@ -298,16 +298,22 @@ static unsigned readCoveredType(const uint8_t *rgba,int width,int height,TPRect 
     uint8_t visible[TM_ICON_GRID*TM_ICON_GRID]={0};
     int samples=0;
     for(int y=0;y<TM_ICON_GRID;y++) for(int x=0;x<TM_ICON_GRID;x++) {
-        double px=face.x+face.width*(.10+.80*(x+.5)/TM_ICON_GRID);
-        double py=face.y+face.height*(.10+.80*(y+.5)/TM_ICON_GRID);
-        if(underFace(blocker,px,py)) continue;
-        const uint8_t *p=pixel(rgba,width,height,px,py);
-        // Reject a candidate with a bright face across any unmasked portion.
-        if(p[0]>rgb[0]+48 && p[1]>rgb[1]+48 && p[2]>rgb[2]+48) return 0;
+        int totals[3]={0},count=0;
+        for(int dy=0;dy<2;dy++) for(int dx=0;dx<2;dx++) {
+            double px=face.x+face.width*(.10+.80*(x+(.25+.5*dx))/TM_ICON_GRID);
+            double py=face.y+face.height*(.10+.80*(y+(.25+.5*dy))/TM_ICON_GRID);
+            if(underFace(blocker,px,py)) continue;
+            const uint8_t *p=pixel(rgba,width,height,px,py);
+            // A bright face in the visible section indicates bad geometry.
+            if(p[0]>rgb[0]+48 && p[1]>rgb[1]+48 && p[2]>rgb[2]+48) return 0;
+            count++;
+            for(int c=0;c<3;c++) totals[c]+=p[c];
+        }
+        if(count<3) continue;
         int cell=y*TM_ICON_GRID+x;
         visible[cell]=1;
         samples++;
-        for(int c=0;c<3;c++) icon.rgb[cell*3+c]=(uint8_t)fmax(0,230*(1-p[c]/rgb[c]));
+        for(int c=0;c<3;c++) icon.rgb[cell*3+c]=(uint8_t)fmax(0,230*(1-totals[c]/(count*rgb[c])));
     }
     if(samples<TM_ICON_GRID*TM_ICON_GRID*.40) return 0;
     double best,margin;
@@ -315,14 +321,35 @@ static unsigned readCoveredType(const uint8_t *rgba,int width,int height,TPRect 
     return best<.215 && margin>.085 ? type:0;
 }
 
+static double coveredStep(const TMScan *scan,int horizontal) {
+    double size=0;
+    for(unsigned i=0;i<scan->tileCount;i++)
+        size+=horizontal ? scan->tiles[i].rect.width : scan->tiles[i].rect.height;
+    double estimate=size/scan->tileCount*(horizontal ? .55:.59);
+    double distance=0,steps=0;
+    for(unsigned i=0;i<scan->tileCount;i++) {
+        TPRect a=scan->tiles[i].rect;
+        for(unsigned j=i+1;j<scan->tileCount;j++) {
+            TPRect b=scan->tiles[j].rect;
+            double gap=horizontal ? a.x+a.width/2-b.x-b.width/2 : a.y+a.height/2-b.y-b.height/2;
+            double cells=round(fabs(gap)/estimate);
+            if(cells<1 || cells>6 || fabs(fabs(gap)-cells*estimate)>.20*estimate) continue;
+            distance+=fabs(gap);
+            steps+=cells;
+        }
+    }
+    return steps ? distance/steps : estimate;
+}
+
 static void findCovered(const uint8_t *rgba,int width,int height,TPRect board,const TMCatalogue *catalogue,TMScan *scan) {
-    // Test only immediate half-tile offsets around open faces. The dark
-    // artwork is matched on the visible pixels, without learning new types.
+    // Fit the board's spacing from the exposed tiles. Their detected face
+    // edges can vary by a pixel, especially when the game window is scaled.
+    double stepX=coveredStep(scan,1),stepY=coveredStep(scan,0);
     for(unsigned i=0;i<scan->tileCount;i++) {
         TPRect open=scan->tiles[i].rect;
         for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++) {
             if(!dx && !dy) continue;
-            TPRect face={open.x+open.width*.55*dx,open.y+open.height*.59*dy,open.width,open.height};
+            TPRect face={open.x+stepX*dx,open.y+stepY*dy,open.width,open.height};
             if(face.x<board.x || face.x+face.width>board.x+board.width ||
                face.y<board.y || face.y+face.height>board.y+board.height) continue;
             if(soleBlocker(scan,face)!=(int)i) continue;

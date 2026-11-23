@@ -75,9 +75,8 @@ static void testScreenshot(CGImageRef image,double scale) {
     unsigned cheese=before.tiles[4].type;
     assert(cheese && cheese==before.tiles[7].type && cheese!=before.tiles[8].type);
     assert(TMChooseTile(&before,NULL)>=0);
-    // The dim watermelon sits up and left of the exposed peanut, and the
-    // dim honey jar sits down and left of the exposed honey jar.
-    BOOL foundWatermelon=NO,foundHoney=NO;
+    // The same covered tiles should be found when this board is resized.
+    BOOL foundWatermelon=NO,foundHoney=NO,foundFly=NO,foundOnion=NO;
     for(unsigned i=0;i<before.coveredCount;i++) {
         TMCoveredTile tile=before.covered[i];
         assert(tile.blocker<before.tileCount);
@@ -85,8 +84,12 @@ static void testScreenshot(CGImageRef image,double scale) {
            fabs(tile.rect.x-.628)<.020 && fabs(tile.rect.y-.118)<.012) foundWatermelon=YES;
         if(tile.type==before.tiles[8].type && tile.blocker==8 &&
            fabs(tile.rect.x-.628)<.020 && fabs(tile.rect.y-.435)<.012) foundHoney=YES;
+        if(tile.type==before.tiles[6].type && tile.blocker==7 &&
+           fabs(tile.rect.x-.108)<.020 && fabs(tile.rect.y-.371)<.012) foundFly=YES;
+        if(tile.type==before.tiles[5].type && tile.blocker==8 &&
+           fabs(tile.rect.x-.763)<.020 && fabs(tile.rect.y-.371)<.012) foundOnion=YES;
     }
-    assert(foundWatermelon || foundHoney);
+    assert(foundWatermelon && foundHoney && foundFly && foundOnion);
 
     // Simulate the image of a board tile reduced to tray size. This checks both
     // the tray geometry and the same icon ID across board and tray artwork.

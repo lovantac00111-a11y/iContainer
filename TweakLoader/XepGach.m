@@ -1247,7 +1247,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
     CGSize size=self.gameWindow.bounds.size;
     XGRect viewport=LCAutomationViewport(size,self.cardMode);
     __block NSUInteger index=0;
-    void (^paintPath)(UIBezierPath *,UIColor *)=^(UIBezierPath *path,UIColor *color) {
+    void (^paintPath)(UIBezierPath *,UIColor *,CGRect)=^(UIBezierPath *path,UIColor *color,CGRect excluded) {
         CAShapeLayer *shape;
         if(index<self.cardFrameLayers.count) shape=self.cardFrameLayers[index];
         else {
@@ -1258,15 +1258,33 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         if(!CGRectEqualToRect(shape.frame,self.cardFrames.bounds)) shape.frame=self.cardFrames.bounds;
         if(!shape.path || !CGPathEqualToPath(shape.path,path.CGPath)) shape.path=path.CGPath;
         if(!shape.strokeColor || !CGColorEqualToColor(shape.strokeColor,color.CGColor)) shape.strokeColor=color.CGColor;
+        CGRect hole=CGRectIntersection(shape.bounds,excluded);
+        if(CGRectIsEmpty(hole)) {
+            if(shape.mask) shape.mask=nil;
+        } else {
+            CAShapeLayer *mask=(CAShapeLayer *)shape.mask;
+            if(!mask) {
+                mask=[CAShapeLayer layer];
+                mask.fillRule=kCAFillRuleEvenOdd;
+                mask.fillColor=UIColor.blackColor.CGColor;
+                shape.mask=mask;
+            }
+            mask.frame=shape.bounds;
+            UIBezierPath *visible=[UIBezierPath bezierPathWithRect:mask.bounds];
+            [visible appendPath:[UIBezierPath bezierPathWithRect:hole]];
+            if(!mask.path || !CGPathEqualToPath(mask.path,visible.CGPath)) mask.path=visible.CGPath;
+        }
         shape.hidden=NO;
     };
-    void (^outline)(CGRect,UIColor *)=^(CGRect r,UIColor *color) {
-        if(CGRectIsEmpty(r)) return;
+    CGRect (^overlayRect)(CGRect)=^CGRect(CGRect r) {
         CGRect logical=CGRectMake(self.gameWindow.bounds.origin.x+(viewport.x+r.origin.x*viewport.width)*size.width,
             self.gameWindow.bounds.origin.y+(viewport.y+r.origin.y*viewport.height)*size.height,
             r.size.width*viewport.width*size.width,r.size.height*viewport.height*size.height);
-        CGRect rect=[self.gameWindow convertRect:logical toWindow:self.overlay];
-        paintPath([UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:3],color);
+        return [self.gameWindow convertRect:logical toWindow:self.overlay];
+    };
+    void (^outline)(CGRect,UIColor *)=^(CGRect r,UIColor *color) {
+        if(CGRectIsEmpty(r)) return;
+        paintPath([UIBezierPath bezierPathWithRoundedRect:overlayRect(r) cornerRadius:3],color,CGRectNull);
     };
     if(self.tripleMatchMode) {
         TPRect tray=_tripleScan.tray;
@@ -1276,8 +1294,13 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
             outline(CGRectMake(r.x,r.y,r.width,r.height),UIColor.systemBlueColor);
         }
         for(unsigned i=0;i<_tripleScan.coveredCount;i++) {
-            TPRect r=_tripleScan.covered[i].rect;
-            outline(CGRectMake(r.x,r.y,r.width,r.height),[UIColor.systemOrangeColor colorWithAlphaComponent:.68]);
+            TMCoveredTile tile=_tripleScan.covered[i];
+            TPRect r=tile.rect,blocker=_tripleScan.tiles[tile.blocker].rect;
+            CGRect face=overlayRect(CGRectMake(r.x,r.y,r.width,r.height));
+            CGRect top=overlayRect(CGRectMake(blocker.x,blocker.y,blocker.width,blocker.height));
+            // Leave the bright artwork intact in the overlay and in screen capture.
+            paintPath([UIBezierPath bezierPathWithRoundedRect:face cornerRadius:3],
+                [UIColor.systemOrangeColor colorWithAlphaComponent:.68],CGRectInset(top,-1.5,-1.5));
         }
         for(unsigned i=0;i<_tripleScan.tileCount;i++) {
             TMTile tile=_tripleScan.tiles[i];
@@ -1313,7 +1336,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
             CGPoint overlay=[self.gameWindow convertPoint:logical toWindow:self.overlay];
             if(i==0) [path moveToPoint:overlay];else [path addLineToPoint:overlay];
         }
-        [path closePath];paintPath(path,color);
+        [path closePath];paintPath(path,color,CGRectNull);
     }
     for(NSUInteger i=index;i<self.cardFrameLayers.count;i++) self.cardFrameLayers[i].hidden=YES;
     [CATransaction commit];
