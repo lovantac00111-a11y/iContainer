@@ -61,6 +61,18 @@
 
 @end
 
+static UIWindow *LCContentWindow(NSArray<UIWindow *> *windows, UIWindow *overlay) {
+    UIWindow *fallback = nil;
+    for (UIWindow *window in windows) {
+        if (window == overlay || window.hidden || window.alpha <= 0.01 ||
+            window.windowLevel != UIWindowLevelNormal || !window.rootViewController ||
+            CGRectIsEmpty(window.bounds)) continue;
+        if (window.isKeyWindow) return window;
+        if (!fallback) fallback = window;
+    }
+    return fallback;
+}
+
 #pragma mark - Target Marker
 
 @interface LCTargetMarker : UIView
@@ -217,6 +229,9 @@
 - (void)presentOverlayAlert:(UIAlertController *)alert;
 - (void)endInputForAlert:(UIAlertController *)alert;
 - (void)dismissOverlayAlert;
+- (UIWindow *)findAppKeyWindow;
+- (void)performTapAtPoint:(CGPoint)point generation:(NSUInteger)generation completion:(void (^)(BOOL tapped))completion;
+- (void)reportTouchFailure:(NSString *)reason;
 - (UIAlertAction *)inputActionForAlert:(UIAlertController *)alert title:(NSString *)title
     style:(UIAlertActionStyle)style handler:(void (^)(NSString *text))handler;
 
@@ -255,9 +270,10 @@
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.externalAutomationActive || self.overlayWindow) return;
         UIScreen *screen = [UIScreen mainScreen];
-        UIWindowScene *activeScene = nil;
-        if (@available(iOS 13.0, *)) {
+        UIWindowScene *activeScene = [self findAppKeyWindow].windowScene;
+        if (!activeScene) {
             for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
                 if ([scene isKindOfClass:[UIWindowScene class]] && scene.activationState == UISceneActivationStateForegroundActive) {
                     activeScene = (UIWindowScene *)scene;
@@ -605,12 +621,17 @@
     self.currentTargetIndex = 0;
     self.completedCycles = 0;
     self.startTime = [NSDate timeIntervalSinceReferenceDate];
+    for (LCTargetMarker *marker in self.targets) marker.userInteractionEnabled = NO;
 
     [self.playBtn setTitle:@"⏸" forState:UIControlStateNormal];
     [self.playBtn setTitleColor:[UIColor colorWithRed:1.0 green:0.25 blue:0.25 alpha:1.0] forState:UIControlStateNormal];
     [self updateToolbarControls];
 
-    [self runClickLoop];
+    // Let UIKit finish delivering the physical Start touch before synthesizing a tap.
+    NSUInteger generation = self.playbackGeneration;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.isPlaying && generation == self.playbackGeneration) [self runClickLoop];
+    });
 }
 
 - (void)pauseClicking {
@@ -622,6 +643,7 @@
     [self updateToolbarControls];
 
     for (LCTargetMarker *m in self.targets) {
+        m.userInteractionEnabled = YES;
         [m setActive:NO];
     }
 }
@@ -655,13 +677,13 @@
     [target setActive:YES];
 
     NSUInteger generation = self.playbackGeneration;
-    [self performTapAtPoint:tapPoint completion:^{
-        [target setActive:NO];
+    [self performTapAtPoint:tapPoint generation:generation completion:^(BOOL tapped) {
         if (!self.isPlaying || generation != self.playbackGeneration) return;
+        [target setActive:NO];
 
-        self.currentTargetIndex++;
-        if (self.currentTargetIndex % self.targets.count == 0) {
-            self.completedCycles++;
+        if (tapped) {
+            self.currentTargetIndex++;
+            if (self.currentTargetIndex % self.targets.count == 0) self.completedCycles++;
         }
 
         NSInteger delayMs = MAX(20, target.intervalMs);
@@ -805,176 +827,43 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
 }
 
 - (UIWindow *)findAppKeyWindow {
-    // The overlay belongs to the guest scene. Never send its targets to another scene.
     UIWindowScene *overlayScene = self.overlayWindow.windowScene;
-    if (overlayScene) {
-        for (UIWindow *window in overlayScene.windows) {
-            if (window != self.overlayWindow && !window.hidden && window.alpha > 0.01 && window.isKeyWindow) {
-                return window;
-            }
-        }
-        for (UIWindow *window in overlayScene.windows) {
-            if (window != self.overlayWindow && !window.hidden && window.alpha > 0.01 && window.windowLevel == UIWindowLevelNormal) {
-                return window;
-            }
-        }
-        return nil;
-    }
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-            if ([scene isKindOfClass:[UIWindowScene class]] && scene.activationState == UISceneActivationStateForegroundActive) {
-                UIWindowScene *winScene = (UIWindowScene *)scene;
-                for (UIWindow *w in winScene.windows) {
-                    if (w != self.overlayWindow && !w.hidden && w.alpha > 0.01 && w.isKeyWindow) {
-                        return w;
-                    }
-                }
-                for (UIWindow *w in winScene.windows) {
-                    if (w != self.overlayWindow && !w.hidden && w.alpha > 0.01 && w.windowLevel == UIWindowLevelNormal) {
-                        return w;
-                    }
-                }
-            }
-        }
-    }
+    if (overlayScene) return LCContentWindow(overlayScene.windows, self.overlayWindow);
 
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w != self.overlayWindow && !w.hidden && w.alpha > 0.01 && w.isKeyWindow) {
-            return w;
-        }
+    UIWindow *fallback = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
+        UIWindow *window = LCContentWindow(((UIWindowScene *)scene).windows, self.overlayWindow);
+        if (window.isKeyWindow) return window;
+        if (!fallback) fallback = window;
     }
-    for (UIWindow *w in UIApplication.sharedApplication.windows) {
-        if (w != self.overlayWindow && !w.hidden && w.alpha > 0.01 && w.windowLevel == UIWindowLevelNormal) {
-            return w;
-        }
-    }
-    return nil;
+    return fallback ?: LCContentWindow(UIApplication.sharedApplication.windows, self.overlayWindow);
 }
 
-- (void)performTapAtPoint:(CGPoint)point completion:(void(^)(void))completion {
-    UIWindow *targetWindow = [self findAppKeyWindow];
-    if (!targetWindow) {
-        [self reportTouchFailure:[NSException exceptionWithName:@"LCAutoClickerWindowError"
-            reason:@"Không tìm thấy cửa sổ ứng dụng để chạm." userInfo:nil]];
-        if (completion) completion();
+- (void)performTapAtPoint:(CGPoint)point generation:(NSUInteger)generation completion:(void (^)(BOOL tapped))completion {
+    UIWindow *window = [self findAppKeyWindow];
+    if (!window) {
+        [self reportTouchFailure:@"Không tìm thấy cửa sổ game để gửi thao tác chạm."];
         return;
     }
 
-    // Chuyển toạ độ từ overlayWindow sang window đích của game/app
-    CGPoint windowPoint = point;
-    if (self.overlayWindow && targetWindow != self.overlayWindow) {
-        windowPoint = [targetWindow convertPoint:point fromWindow:self.overlayWindow];
-    }
-
-    UIView *targetView = [targetWindow hitTest:windowPoint withEvent:nil];
-    if (!targetView) {
-        targetView = targetWindow;
-    }
-
-    // Tìm UIControl tổ tiên (nếu có) như UIButton
-    UIControl *control = nil;
-    UIView *curr = targetView;
-    while (curr && curr != targetWindow) {
-        if ([curr isKindOfClass:[UIControl class]]) {
-            control = (UIControl *)curr;
-            break;
+    CGRect bounds = window.bounds;
+    CGPoint windowPoint = [window convertPoint:point fromWindow:self.overlayWindow];
+    [self tapInWindow:window point:windowPoint shouldCancel:^BOOL {
+        return !self.isPlaying || self.playbackGeneration != generation || self.overlayWindow.hidden;
+    } completion:^(NSError *error) {
+        if (!self.isPlaying || self.playbackGeneration != generation) return;
+        if (error && (window.hidden || !CGRectEqualToRect(window.bounds, bounds))) {
+            // Keep this target pending while the game window resizes or is replaced.
+            completion(NO);
+            return;
         }
-        curr = curr.superview;
-    }
-
-    // Thu thập tất cả Gesture Recognizers đang active dọc cây view
-    NSMutableArray<UIGestureRecognizer *> *gestureRecognizers = [NSMutableArray array];
-    curr = targetView;
-    while (curr) {
-        for (UIGestureRecognizer *gr in curr.gestureRecognizers) {
-            if (gr.enabled) {
-                [gestureRecognizers addObject:gr];
-            }
+        if (error) {
+            [self reportTouchFailure:error.localizedDescription];
+            return;
         }
-        curr = curr.superview;
-    }
-
-    UITouch *touch = [[UITouch alloc] init];
-    @try {
-        LCSetTouchLocation(touch, windowPoint, targetWindow, targetView);
-
-        SEL addGestureSel = NSSelectorFromString(@"_addGestureRecognizer:");
-        for (UIGestureRecognizer *gr in gestureRecognizers) {
-            if ([touch respondsToSelector:addGestureSel]) {
-                #pragma clang diagnostic push
-                #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-                [touch performSelector:addGestureSel withObject:gr];
-                #pragma clang diagnostic pop
-            }
-        }
-
-        LCSetTouchPhase(touch, UITouchPhaseBegan);
-        UIEvent *event = LCCreateTouchesEventWithTouch(touch);
-
-        // 1. Gửi qua UIApplication sendEvent (cho Unity, Unreal, Metal, WebKit, v.v.)
-        [UIApplication.sharedApplication sendEvent:event];
-
-        // 2. Gửi qua targetWindow sendEvent
-        if (targetWindow && [targetWindow respondsToSelector:@selector(sendEvent:)]) {
-            @try { [targetWindow sendEvent:event]; } @catch (NSException *e) {}
-        }
-
-        // 3. Gửi cho Gesture Recognizers
-        for (UIGestureRecognizer *gr in gestureRecognizers) {
-            if ([gr respondsToSelector:@selector(touchesBegan:withEvent:)]) {
-                @try { [gr touchesBegan:[NSSet setWithObject:touch] withEvent:event]; } @catch (NSException *e) {}
-            }
-        }
-
-        // 4. Gửi cho targetView
-        if ([targetView respondsToSelector:@selector(touchesBegan:withEvent:)]) {
-            @try { [targetView touchesBegan:[NSSet setWithObject:touch] withEvent:event]; } @catch (NSException *e) {}
-        }
-
-        // 5. Nếu là UIControl
-        if (control) {
-            @try { [control sendActionsForControlEvents:UIControlEventTouchDown]; } @catch (NSException *e) {}
-        }
-    } @catch (NSException *exception) {
-        [self reportTouchFailure:exception];
-        if (completion) completion();
-        return;
-    }
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        @try {
-            LCSetTouchPhase(touch, UITouchPhaseEnded);
-            UIEvent *event = LCCreateTouchesEventWithTouch(touch);
-
-            // 1. Gửi qua UIApplication sendEvent
-            [UIApplication.sharedApplication sendEvent:event];
-
-            // 2. Gửi qua targetWindow sendEvent
-            if (targetWindow && [targetWindow respondsToSelector:@selector(sendEvent:)]) {
-                @try { [targetWindow sendEvent:event]; } @catch (NSException *e) {}
-            }
-
-            // 3. Gửi cho Gesture Recognizers
-            for (UIGestureRecognizer *gr in gestureRecognizers) {
-                if ([gr respondsToSelector:@selector(touchesEnded:withEvent:)]) {
-                    @try { [gr touchesEnded:[NSSet setWithObject:touch] withEvent:event]; } @catch (NSException *e) {}
-                }
-            }
-
-            // 4. Gửi cho targetView
-            if ([targetView respondsToSelector:@selector(touchesEnded:withEvent:)]) {
-                @try { [targetView touchesEnded:[NSSet setWithObject:touch] withEvent:event]; } @catch (NSException *e) {}
-            }
-
-            // 5. Kích hoạt TouchUpInside cho UIControl
-            if (control) {
-                @try { [control sendActionsForControlEvents:UIControlEventTouchUpInside]; } @catch (NSException *e) {}
-            }
-        } @catch (NSException *exception) {
-            [self reportTouchFailure:exception];
-        }
-        if (completion) completion();
-    });
+        completion(YES);
+    }];
 }
 
 - (UIWindow *)automationTargetWindow { return [self findAppKeyWindow]; }
@@ -996,7 +885,7 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
 - (void)tapInWindow:(UIWindow *)window point:(CGPoint)point shouldCancel:(BOOL (^)(void))shouldCancel
          completion:(void (^)(NSError *error))completion {
     NSAssert(NSThread.isMainThread, @"Synthetic input must run on the main thread");
-    if(!window || shouldCancel() || !CGRectContainsPoint(window.bounds,point)) {
+    if(!window || window.hidden || shouldCancel() || !CGRectContainsPoint(window.bounds,point)) {
         completion([NSError errorWithDomain:@"TriPeaks" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Đã dừng hoặc điểm bấm nằm ngoài game."}]); return;
     }
     UIView *view=[window hitTest:point withEvent:nil] ?: window;
@@ -1011,14 +900,16 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
         BOOL cancelled=shouldCancel() || window.hidden || !CGRectEqualToRect(window.bounds,bounds);
+        NSError *error=nil;
         @try {
             LCSetTouchPhase(touch,cancelled ? UITouchPhaseCancelled : UITouchPhaseEnded);
             [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)];
-            completion(cancelled ? [NSError errorWithDomain:@"TriPeaks" code:3 userInfo:@{NSLocalizedDescriptionKey:@"Đã hủy thao tác bấm."}] : nil);
+            if(cancelled) error=[NSError errorWithDomain:@"TriPeaks" code:3 userInfo:@{NSLocalizedDescriptionKey:@"Đã hủy thao tác bấm."}];
         } @catch(NSException *exception) {
             @try { LCSetTouchPhase(touch,UITouchPhaseCancelled); [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)]; } @catch(NSException *ignored) {}
-            completion([NSError errorWithDomain:@"TriPeaks" code:4 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"Không kết thúc được thao tác bấm."}]);
+            error=[NSError errorWithDomain:@"TriPeaks" code:4 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"Không kết thúc được thao tác bấm."}];
         }
+        completion(error);
     });
 }
 
@@ -1072,16 +963,13 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
     }];
 }
 
-- (void)reportTouchFailure:(NSException *)exception {
+- (void)reportTouchFailure:(NSString *)reason {
     [self pauseClicking];
-    NSLog(@"[AutoClicker] %@: %@", exception.name, exception.reason);
+    NSLog(@"[AutoClicker] %@", reason);
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Auto Click không gửi được thao tác chạm"
-        message:exception.reason preferredStyle:UIAlertControllerStyleAlert];
+        message:reason preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
-    UIViewController *presenter = self.overlayWindow.rootViewController;
-    if (!presenter.presentedViewController) {
-        [presenter presentViewController:alert animated:YES completion:nil];
-    }
+    [self presentOverlayAlert:alert];
 }
 
 #pragma mark - Saved Configuration
@@ -1223,16 +1111,20 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
 
 - (void)endInputForAlert:(UIAlertController *)alert {
     if (!alert || alert != self.inputAlert) return;
+    LCPassthroughWindow *overlay = self.overlayWindow;
+    BOOL restoreKeyWindow = overlay.isKeyWindow;
     [alert.viewIfLoaded endEditing:YES];
     UIWindow *window = self.windowBeforeInput;
     self.inputAlert = nil;
     self.windowBeforeInput = nil;
-    LCPassthroughWindow *overlay = self.overlayWindow;
     overlay.allowsTextInput = NO;
-    if (!overlay.isKeyWindow) return;
+    if (!restoreKeyWindow) return;
     if (!window || window.hidden || window.windowScene != overlay.windowScene) window = [self findAppKeyWindow];
-    if (window && window.canBecomeKeyWindow) [window makeKeyWindow];
-    else [overlay resignKeyWindow];
+    if (window && window.canBecomeKeyWindow) {
+        if (!window.isKeyWindow) [window makeKeyWindow];
+    } else if (overlay.isKeyWindow) {
+        [overlay resignKeyWindow];
+    }
 }
 
 - (void)dismissOverlayAlert {
