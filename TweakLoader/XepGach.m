@@ -5,6 +5,7 @@
 #import "TriPeaksRecognizer.h"
 #import "TriPeaksImage.h"
 #import "SymbolSortImage.h"
+#import "TripleMatch.h"
 #import "../LiveContainer/AutoClickerNotification.h"
 #import <ReplayKit/ReplayKit.h>
 #import <CoreImage/CoreImage.h>
@@ -57,6 +58,10 @@ static NSString *LCTPRankName(int rank) {
 @implementation XGSnapshot
 @end
 
+typedef NS_ENUM(NSUInteger, XGToolMode) {
+    XGToolBlocks, XGToolTriPeaks, XGToolSymbolSort, XGToolTripleMatch
+};
+
 @interface LCXepGach () <UIGestureRecognizerDelegate> {
     XGRect _boardArea;
     XGRect _slotAreas[3];
@@ -71,6 +76,9 @@ static NSString *LCTPRankName(int rank) {
     SSScan _symbolScan;
     SSMemory _symbolMemory;
     BOOL _symbolHasScan;
+    TMCatalogue _tripleCatalogue;
+    TMScan _tripleScan;
+    BOOL _tripleHasScan;
 }
 @property(nonatomic,strong) XGOverlayWindow *overlay;
 @property(nonatomic,weak) UIWindow *gameWindow;
@@ -93,7 +101,8 @@ static NSString *LCTPRankName(int rank) {
 @property(nonatomic) double calibrationAspect;
 @property(nonatomic) CGSize runBounds;
 @property(nonatomic,strong) NSURL *configurationURL;
-@property(nonatomic) BOOL cardMode,automaticDraw;
+@property(nonatomic,readonly) BOOL cardMode;
+@property(nonatomic) BOOL automaticDraw;
 @property(nonatomic) CGRect cardBoardArea,targetCardArea;
 @property(nonatomic) CGSize cardSize;
 @property(nonatomic) CGPoint stockPoint;
@@ -114,7 +123,8 @@ static NSString *LCTPRankName(int rank) {
 @property(nonatomic,strong) XGSnapshot *cardDialogFrame;
 @property(nonatomic) BOOL cardWindowRecoveryPending;
 @property(nonatomic,copy) NSString *cardStopMessage;
-@property(nonatomic) BOOL symbolSortMode;
+@property(nonatomic,readonly) BOOL symbolSortMode,tripleMatchMode;
+@property(nonatomic) XGToolMode toolMode;
 @end
 
 @implementation LCXepGach
@@ -196,24 +206,31 @@ static NSString *LCTPRankName(int rank) {
         [self stopWithMessage:@"Cửa sổ game chưa ổn định. Bấm Bắt đầu auto để thử lại."];
     });
 }
-- (void)toggle { [self toggleCardMode:NO symbols:NO]; }
-- (void)toggleTriPeaks { [self toggleCardMode:YES symbols:NO]; }
-- (void)toggleSymbolSort { [self toggleCardMode:YES symbols:YES]; }
-- (void)toggleCardMode:(BOOL)cardMode symbols:(BOOL)symbols {
-    if(self.overlay && !self.overlay.hidden && self.cardMode==cardMode && self.symbolSortMode==symbols) { [self close]; return; }
-    BOOL changed=self.cardMode!=cardMode || self.symbolSortMode!=symbols;
+- (BOOL)cardMode { return self.toolMode!=XGToolBlocks; }
+- (BOOL)symbolSortMode { return self.toolMode==XGToolSymbolSort; }
+- (BOOL)tripleMatchMode { return self.toolMode==XGToolTripleMatch; }
+- (void)toggle { [self toggleTool:XGToolBlocks]; }
+- (void)toggleTriPeaks { [self toggleTool:XGToolTriPeaks]; }
+- (void)toggleSymbolSort { [self toggleTool:XGToolSymbolSort]; }
+- (void)toggleTripleMatch { [self toggleTool:XGToolTripleMatch]; }
+- (void)toggleTool:(XGToolMode)mode {
+    if(self.overlay && !self.overlay.hidden && self.toolMode==mode) { [self close]; return; }
+    BOOL changed=self.toolMode!=mode;
     if(changed) {
         [self close];
         [self.panel removeFromSuperview]; [self.bubble removeFromSuperview];
         self.panel=nil; self.bubble=nil;
     }
-    self.cardMode=cardMode;
-    self.symbolSortMode=symbols;
-    if(symbols) {_symbolCatalogue=(SSCatalogue){0};_symbolScan=(SSScan){0};_symbolHasScan=NO;SSMemoryReset(&_symbolMemory);}
+    self.toolMode=mode;
+    if(self.symbolSortMode) {_symbolCatalogue=(SSCatalogue){0};_symbolScan=(SSScan){0};_symbolHasScan=NO;SSMemoryReset(&_symbolMemory);}
+    if(self.tripleMatchMode) { _tripleCatalogue=(TMCatalogue){0}; _tripleHasScan=NO; }
     self.cardStopMessage=nil;
     self.calibrated=NO;
-    self.configurationURL=[self.configurationURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:symbols ? @"SymbolSort.plist" : cardMode ? @"TriPeaks.plist" : @"XepGach.plist"];
-    if(!symbols) [self loadConfiguration];
+    if(mode==XGToolTriPeaks || mode==XGToolBlocks) {
+        NSString *filename=mode==XGToolTriPeaks ? @"TriPeaks.plist":@"XepGach.plist";
+        self.configurationURL=[self.configurationURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:filename];
+        [self loadConfiguration];
+    }
     UIWindow *game=[LCAutoClicker.shared automationTargetWindow];
     if(!game.windowScene) return;
     self.gameWindow=game;
@@ -267,9 +284,11 @@ static NSString *LCTPRankName(int rank) {
         self.cardStopButton=[self button:@"■ Dừng" action:@selector(stop)];
         self.cardStopButton.frame=CGRectMake(140,3,75,38); [self.panel addSubview:self.cardStopButton];
         self.cardStopButton.accessibilityLabel=self.symbolSortMode ? @"Dừng xếp ống tự động" : @"Dừng giải bài tự động";
+        if(self.tripleMatchMode) self.cardStopButton.accessibilityLabel=@"Dừng Gom 3";
         self.status=[UILabel new]; self.status.font=[UIFont systemFontOfSize:10]; self.status.numberOfLines=2;
         self.status.frame=CGRectMake(8,42,204,32); [self.panel addSubview:self.status];
         self.status.text=self.symbolSortMode ? @"Đang tự tìm ống và nhận diện hình…" : @"Đang tự lấy ảnh và nhận diện vùng bài…";
+        if(self.tripleMatchMode) self.status.text=@"Gom 3 · Đang quét bàn và khay…";
         UIPanGestureRecognizer *pan=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(movePanel:)];
         [self.panel addGestureRecognizer:pan];
         return;
@@ -1060,13 +1079,102 @@ static NSString *LCTPRankName(int rank) {
     }];
 }
 
-#pragma mark - TriPeaks
+#pragma mark - Gom 3
+
+- (void)readTripleFrame:(XGSnapshot *)frame generation:(NSUInteger)generation completion:(void (^)(BOOL valid))completion {
+    if(!frame || ![self frameMatchesWindow:frame]) { completion(NO); return; }
+    TMCatalogue catalogue=_tripleCatalogue;
+    dispatch_async(self.imageProcessingQueue,^{
+        TMCatalogue next=catalogue;
+        TMScan scan;
+        BOOL valid=TMRecognize(frame.pixels.bytes,(int)frame.width,(int)frame.height,&next,&scan);
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(generation!=self.generation || !self.tripleMatchMode || self.overlay.hidden) return;
+            self->_tripleHasScan=valid;
+            if(valid) {
+                self->_tripleCatalogue=next;
+                self->_tripleScan=scan;
+            }
+            [self renderCardFrames];
+            completion(valid);
+        });
+    });
+}
+
+- (void)readCurrentTripleScan:(NSUInteger)generation completion:(void (^)(BOOL valid))completion {
+    [self snapshot:^(XGSnapshot *frame) {
+        if(![self canRun:generation]) return;
+        [self readTripleFrame:frame generation:generation completion:^(BOOL valid) {
+            if([self canRun:generation]) completion(valid);
+        }];
+    }];
+}
+
+- (void)nextTripleTurn:(NSUInteger)generation previous:(NSData *)previous attempts:(int)attempts {
+    if(![self canRun:generation]) return;
+    [self readCurrentTripleScan:generation completion:^(BOOL valid) {
+        BOOL stable=valid && previous.length==sizeof(TMScan) && TMScanMatches(previous.bytes,&self->_tripleScan);
+        if(!stable) {
+            if(attempts<=0) {
+                [self stopWithMessage:@"Chưa đọc ổn định các ô và khay Gom 3."];
+                return;
+            }
+            NSData *current=valid ? [NSData dataWithBytes:&self->_tripleScan length:sizeof(TMScan)]:nil;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,350*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                [self nextTripleTurn:generation previous:current attempts:attempts-1];
+            });
+            return;
+        }
+        int index=TMChooseTile(&self->_tripleScan);
+        if(index<0) {
+            [self stopWithMessage:@"Chưa thấy nước gom bộ mà vẫn còn chỗ trong khay."];
+            return;
+        }
+        [self tapTripleTile:self->_tripleScan.tiles[index] generation:generation];
+    }];
+}
+
+- (void)tapTripleTile:(TMTile)tile generation:(NSUInteger)generation {
+    if(![self canRun:generation]) return;
+    NSData *before=[NSData dataWithBytes:&_tripleScan length:sizeof(TMScan)];
+    CGRect bounds=self.gameWindow.bounds;
+    CGPoint point=CGPointMake(bounds.origin.x+(tile.rect.x+tile.rect.width/2)*bounds.size.width,
+                              bounds.origin.y+(tile.rect.y+tile.rect.height/2)*bounds.size.height);
+    [LCAutoClicker.shared tapInWindow:self.gameWindow point:point shouldCancel:^BOOL { return ![self canRun:generation]; }
+        completion:^(NSError *error) {
+            if(![self canRun:generation]) return;
+            if(error) { [self stopWithMessage:error.localizedDescription]; return; }
+            [self verifyTripleTap:tile.type before:before previous:nil generation:generation attempts:15];
+        }];
+}
+
+- (void)verifyTripleTap:(unsigned)type before:(NSData *)before previous:(NSData *)previous generation:(NSUInteger)generation attempts:(int)attempts {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,400*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        if(![self canRun:generation]) return;
+        [self readCurrentTripleScan:generation completion:^(BOOL valid) {
+            BOOL moved=valid && TMTapConfirmed(before.bytes,&self->_tripleScan,type);
+            if(moved && previous.length==sizeof(TMScan) && TMScanMatches(previous.bytes,&self->_tripleScan)) {
+                [self nextTripleTurn:generation previous:nil attempts:12];
+                return;
+            }
+            if(attempts<=0) {
+                [self stopWithMessage:@"Chưa xác nhận khay đã đổi. Auto đã dừng để tránh bấm lặp."];
+                return;
+            }
+            NSData *current=moved ? [NSData dataWithBytes:&self->_tripleScan length:sizeof(TMScan)]:nil;
+            [self verifyTripleTap:type before:before previous:current generation:generation attempts:attempts-1];
+        }];
+    });
+}
+
+#pragma mark - TriPeaks and shared scan controls
 
 - (void)startCardAuto {
     if(self.running || self.cardRestartPending) return;
     [self stopWithMessage:self.symbolSortMode ? @"Đang tự quét các ống và hình…" : @"Đang tự quét và căn vùng bài…"];
     self.cardStopMessage=nil;
     if(self.symbolSortMode) {_symbolCatalogue=(SSCatalogue){0};_symbolHasScan=NO;SSMemoryReset(&_symbolMemory);}
+    if(self.tripleMatchMode) { _tripleCatalogue=(TMCatalogue){0}; _tripleHasScan=NO; }
     self.cardRecoveryRounds=0;
     self.cardControlsCompact=YES; self.runBounds=self.gameWindow.bounds.size;
     [self layout];
@@ -1089,6 +1197,7 @@ static NSString *LCTPRankName(int rank) {
         self.running=YES; self.runBounds=self.gameWindow.bounds.size; self.automaticDraw=YES;
         [self.startButton setTitle:@"Đang chạy…" forState:UIControlStateNormal];
         if(self.symbolSortMode) [self nextSymbolTurn:generation previous:nil attempts:12];
+        else if(self.tripleMatchMode) [self nextTripleTurn:generation previous:nil attempts:12];
         else [self nextCardTurn:generation];
     }];
 }
@@ -1097,6 +1206,13 @@ static NSString *LCTPRankName(int rank) {
     self.busy=YES; NSUInteger generation=self.generation;
     [self snapshot:^(XGSnapshot *frame) {
         if(generation!=self.generation) return;
+        if(self.tripleMatchMode) {
+            [self readTripleFrame:frame generation:generation completion:^(BOOL valid) {
+                self.busy=NO;
+                self.status.text=self.cardStopMessage ?: (valid ? [NSString stringWithFormat:@"Gom 3 · %u ô sáng · Khay %u/%d",self->_tripleScan.tileCount,self->_tripleScan.trayCount,TM_TRAY_CAPACITY] : @"Gom 3 · Chưa đọc rõ bàn và khay.");
+            }];
+            return;
+        }
         if(self.symbolSortMode) {
             [self readSymbolFrame:frame generation:generation completion:^(BOOL valid) {
                 self.busy=NO;
@@ -1123,7 +1239,8 @@ static NSString *LCTPRankName(int rank) {
     if(!self.cardFrameLayers) self.cardFrameLayers=[NSMutableArray new];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    if((!self.symbolSortMode && !self.cardScan) || (self.symbolSortMode && !_symbolHasScan)) {
+    BOOL hasFrames=self.tripleMatchMode ? _tripleHasScan : self.symbolSortMode ? _symbolHasScan : self.cardScan!=nil;
+    if(!hasFrames) {
         for(CAShapeLayer *layer in self.cardFrameLayers) layer.hidden=YES;
         [CATransaction commit]; return;
     }
@@ -1151,6 +1268,23 @@ static NSString *LCTPRankName(int rank) {
         CGRect rect=[self.gameWindow convertRect:logical toWindow:self.overlay];
         paintPath([UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:3],color);
     };
+    if(self.tripleMatchMode) {
+        TPRect tray=_tripleScan.tray;
+        outline(CGRectMake(tray.x,tray.y,tray.width,tray.height),UIColor.systemBlueColor);
+        for(unsigned i=0;i<_tripleScan.trayCount;i++) {
+            TPRect r=_tripleScan.held[i].rect;
+            outline(CGRectMake(r.x,r.y,r.width,r.height),UIColor.systemBlueColor);
+        }
+        for(unsigned i=0;i<_tripleScan.tileCount;i++) {
+            TMTile tile=_tripleScan.tiles[i];
+            TPRect r=tile.rect;
+            UIColor *color=tile.type ? UIColor.systemTealColor:UIColor.systemGrayColor;
+            outline(CGRectMake(r.x,r.y,r.width,r.height),color);
+        }
+        for(NSUInteger i=index;i<self.cardFrameLayers.count;i++) self.cardFrameLayers[i].hidden=YES;
+        [CATransaction commit];
+        return;
+    }
     if(self.symbolSortMode) {
         for(int i=0;i<_symbolScan.board.count;i++) {
             SSRect tube=_symbolScan.tubes[i];outline(CGRectMake(tube.x,tube.y,tube.width,tube.height),UIColor.systemBlueColor);

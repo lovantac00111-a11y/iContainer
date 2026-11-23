@@ -5,4 +5,5 @@
 - (void)toggle;
 - (void)toggleTriPeaks;
 - (void)toggleSymbolSort;
+- (void)toggleTripleMatch;
 @end

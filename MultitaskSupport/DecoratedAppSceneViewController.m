@@ -103,7 +103,9 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     triPeaksButton.accessibilityLabel = @"Giải bài TriPeaks";
     UIButton *symbolSortButton = [self windowButtonWithSymbol:@"testtube.2" color:UIColor.systemTealColor action:@selector(toggleSymbolSort)];
     symbolSortButton.accessibilityLabel = @"Xếp ống theo hình";
-    self.windowButtons = @[closeButton, self.maximizeButton, minimizeButton, autoClickerButton, xepGachButton, triPeaksButton, symbolSortButton];
+    UIButton *tripleMatchButton = [self windowButtonWithSymbol:@"square.stack.3d.up" color:UIColor.systemPinkColor action:@selector(toggleTripleMatch)];
+    tripleMatchButton.accessibilityLabel = @"Gom 3";
+    self.windowButtons = @[closeButton, self.maximizeButton, minimizeButton, autoClickerButton, xepGachButton, triPeaksButton, symbolSortButton, tripleMatchButton];
 
     [self updateWindowControls];
 
@@ -131,6 +133,9 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 - (void)toggleSymbolSort {
     if(self.appSceneVC.isAppRunning) notify_post(LCSymbolSortToggleNotificationName(self.appSceneVC.pid).UTF8String);
 }
+- (void)toggleTripleMatch {
+    if(self.appSceneVC.isAppRunning) notify_post(LCTripleMatchToggleNotificationName(self.appSceneVC.pid).UTF8String);
+}
 
 - (UIButton *)windowButtonWithSymbol:(NSString *)symbol color:(UIColor *)color action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -154,14 +159,14 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     if (self.windowButtons.count == 0 || self.view.bounds.size.width <= 0) return;
     self.windowControlsView.frame = self.navigationBar.bounds;
     [self.navigationBar bringSubviewToFront:self.windowControlsView];
-    CGFloat scale = MIN(1.0, self.view.bounds.size.width / 320.0);
+    CGFloat scale = MIN(1.0, self.view.bounds.size.width / 352.0);
     if (fabs(scale - self.windowControlScale) >= 0.0001 || self.controlsShowMaximized != self.isMaximized) {
         self.windowControlScale = scale;
         self.controlsShowMaximized = self.isMaximized;
         UIImageConfiguration *configuration = [UIImageSymbolConfiguration configurationWithPointSize:LCWindowButtonPointSize * scale weight:UIImageSymbolWeightMedium];
         NSArray<NSString *> *symbols = @[@"xmark.circle",
             self.isMaximized ? @"arrow.down.right.and.arrow.up.left.circle" : @"arrow.up.left.and.arrow.down.right.circle",
-            @"minus.circle", @"hand.tap", @"square.grid.3x3", @"suit.spade", @"testtube.2"];
+            @"minus.circle", @"hand.tap", @"square.grid.3x3", @"suit.spade", @"testtube.2", @"square.stack.3d.up"];
         for (NSUInteger index = 0; index < self.windowButtons.count; index++) {
             UIButton *button = self.windowButtons[index];
             button.layer.cornerRadius = LCWindowBarHeight * scale / 2.0;

@@ -221,6 +221,7 @@
 				TriPeaksRecognizer.m,
 				SymbolSortEngine.c,
 				SymbolSortImage.c,
+				TripleMatch.c,
 				BackgroundTasks.m,
 				DocumentPicker.m,
 				Notification.m,
