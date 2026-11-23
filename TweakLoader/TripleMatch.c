@@ -448,45 +448,111 @@ static int forecastMatches(const TMScan *scan,const TMCoveredTile *tile,const TM
     return 0;
 }
 
+#define TM_PLAN_DEPTH 5
+#define TM_BEAM_WIDTH 32
+
+typedef struct {
+    uint64_t usedOpen,usedCovered;
+    uint8_t held[TM_MAX_TYPES+1];
+    int slots,triples,pressure,predictedMoves,first,score;
+} TMPlan;
+
+static void keepPlan(TMPlan beam[TM_BEAM_WIDTH],int *count,TMPlan candidate) {
+    if(*count==TM_BEAM_WIDTH && candidate.score<=beam[*count-1].score) return;
+    for(int i=0;i<*count;i++) {
+        if(beam[i].usedOpen!=candidate.usedOpen || beam[i].usedCovered!=candidate.usedCovered) continue;
+        // The same tiles taken in a better order produce the same future moves.
+        if(candidate.score<=beam[i].score) return;
+        (*count)--;
+        memmove(&beam[i],&beam[i+1],(size_t)(*count-i)*sizeof(*beam));
+        break;
+    }
+    if(*count<TM_BEAM_WIDTH) (*count)++;
+    int position=*count-1;
+    while(position>0 && candidate.score>beam[position-1].score) {
+        beam[position]=beam[position-1];
+        position--;
+    }
+    beam[position]=candidate;
+}
+
+static int canClearNext(const TMPlan *plan,const TMScan *scan,const TMCoveredTile *covered,unsigned coveredCount) {
+    for(unsigned i=0;i<scan->tileCount;i++)
+        if(!(plan->usedOpen&(UINT64_C(1)<<i)) && plan->held[scan->tiles[i].type]==2) return 1;
+    for(unsigned i=0;i<coveredCount;i++)
+        if((plan->usedOpen&(UINT64_C(1)<<covered[i].blocker)) && !(plan->usedCovered&(UINT64_C(1)<<i)) &&
+           plan->held[covered[i].type]==2) return 1;
+    return 0;
+}
+
 int TMChooseTile(const TMScan *scan,const TMScan *previous) {
-    unsigned held[TM_MAX_TYPES+1]={0},open[TM_MAX_TYPES+1]={0};
+    unsigned held[TM_MAX_TYPES+1]={0};
     if(!trayCounts(scan,held) || scan->trayCount>=TM_TRAY_CAPACITY) return -1;
-    unsigned reveals[TM_MAX_TILES][TM_MAX_TYPES+1]={0};
-    for(unsigned i=0;i<scan->coveredCount;i++) {
-        const TMCoveredTile *tile=&scan->covered[i];
-        if(tile->type && tile->type<=TM_MAX_TYPES && tile->blocker<scan->tileCount &&
-           forecastMatches(scan,tile,previous)) reveals[tile->blocker][tile->type]++;
-    }
-    for(unsigned i=0;i<scan->tileCount;i++) {
-        unsigned type=scan->tiles[i].type;
-        if(type>TM_MAX_TYPES) return -1;
-        if(!type) continue;
-        open[type]++;
-    }
-    int best=-1,bestScore=-1;
+    unsigned firstPreference[TM_MAX_TILES]={0};
     for(unsigned i=0;i<scan->tileCount;i++) {
         const TMTile *tile=&scan->tiles[i];
-        unsigned type=tile->type;
-        if(!type) continue;
-        unsigned needed=3-held[type];
-        unsigned freeSlots=TM_TRAY_CAPACITY-scan->trayCount;
-        int finishable=open[type]>=needed && freeSlots>=needed;
-        // Reserve a slot for a finishing match when no complete set is known.
-        if(!finishable && freeSlots<=1) continue;
-        int score=(finishable ? 1000-(int)needed*100:0)+(int)held[type]*20+(int)tile->revealHint*12;
-        if(open[type]>1) score+=15;
-        int forecast=0;
-        for(unsigned revealed=1;revealed<=TM_MAX_TYPES;revealed++) {
-            if(!reveals[i][revealed]) continue;
-            score+=(int)reveals[i][revealed]*8;
-            unsigned remaining=3-held[revealed]-(revealed==type);
-            unsigned visible=open[revealed]-(revealed==type);
-            unsigned available=freeSlots-1+(needed==1 ? 3:0);
-            if(remaining && visible<remaining && remaining<=available && visible+reveals[i][revealed]>=remaining)
-                forecast=180;
+        if(tile->type>TM_MAX_TYPES) return -1;
+        firstPreference[i]=held[tile->type]*7+(tile->revealHint>4 ? 4:tile->revealHint)*3;
+    }
+    TMCoveredTile covered[TM_MAX_TILES];
+    unsigned coveredCount=0;
+    for(unsigned i=0;i<scan->coveredCount;i++) {
+        TMCoveredTile tile=scan->covered[i];
+        if(!tile.type || tile.type>TM_MAX_TYPES || tile.blocker>=scan->tileCount ||
+           !forecastMatches(scan,&tile,previous)) continue;
+        covered[coveredCount++]=tile;
+        firstPreference[tile.blocker]+=4;
+    }
+
+    TMPlan beam[TM_BEAM_WIDTH]={{.slots=(int)scan->trayCount,.first=-1}};
+    for(unsigned i=1;i<=TM_MAX_TYPES;i++) beam[0].held[i]=(uint8_t)held[i];
+    int count=1,best=-1,bestScore=-10000;
+    for(int depth=0;depth<TM_PLAN_DEPTH && count;depth++) {
+        TMPlan next[TM_BEAM_WIDTH];
+        int nextCount=0;
+        for(int i=0;i<count;i++) {
+            const TMPlan *plan=&beam[i];
+            for(unsigned j=0;j<scan->tileCount+coveredCount;j++) {
+                int predicted=j>=scan->tileCount;
+                unsigned index=predicted ? j-scan->tileCount:j;
+                uint64_t bit=UINT64_C(1)<<index;
+                unsigned type;
+                if(predicted) {
+                    if((plan->usedCovered&bit) || !(plan->usedOpen&(UINT64_C(1)<<covered[index].blocker))) continue;
+                    type=covered[index].type;
+                } else {
+                    if(plan->usedOpen&bit) continue;
+                    type=scan->tiles[index].type;
+                }
+                if(!type) continue;
+                int closesTriple=plan->held[type]==2;
+                if(!closesTriple && plan->slots>=TM_TRAY_CAPACITY-1) continue;
+
+                TMPlan state=*plan;
+                if(predicted) {
+                    state.usedCovered|=bit;
+                    state.predictedMoves++;
+                } else state.usedOpen|=bit;
+                if(depth==0) state.first=(int)index;
+                state.held[type]=closesTriple ? 0:state.held[type]+1;
+                state.triples+=closesTriple;
+                state.slots+=closesTriple ? -2:1;
+                state.pressure+=state.slots;
+                state.score=state.triples*150-state.slots*16-state.pressure*2-state.predictedMoves*24
+                    +(int)firstPreference[state.first];
+
+                // Once only one place is left, discard dead ends and count a
+                // path only after simulating the move that clears the tray.
+                if(state.slots==TM_TRAY_CAPACITY-1 && !canClearNext(&state,scan,covered,coveredCount)) continue;
+                if(state.slots<TM_TRAY_CAPACITY-1 && state.score>bestScore) {
+                    bestScore=state.score;
+                    best=state.first;
+                }
+                keepPlan(next,&nextCount,state);
+            }
         }
-        score+=finishable ? forecast/5:forecast;
-        if(score>bestScore) { bestScore=score; best=(int)i; }
+        count=nextCount;
+        memcpy(beam,next,(size_t)count*sizeof(*beam));
     }
     return best;
 }
@@ -506,9 +572,26 @@ int TMScanMatches(const TMScan *a,const TMScan *b) {
     return samePosition(a->tray,b->tray);
 }
 
-int TMTapConfirmed(const TMScan *before,const TMScan *after,unsigned type) {
+int TMTapConfirmed(const TMScan *before,const TMScan *after,unsigned index) {
     unsigned expected[TM_MAX_TYPES+1]={0},actual[TM_MAX_TYPES+1]={0};
-    if(!type || type>TM_MAX_TYPES || !trayCounts(before,expected) || !trayCounts(after,actual)) return 0;
+    if(!trayCounts(before,expected) || !trayCounts(after,actual) || index>=before->tileCount) return 0;
+    TMTile target=before->tiles[index];
+    unsigned type=target.type;
+    if(!type || type>TM_MAX_TYPES) return 0;
     expected[type]=(expected[type]+1)%3;
-    return memcmp(expected,actual,sizeof(expected))==0;
+    if(memcmp(expected,actual,sizeof(expected))) return 0;
+    for(unsigned i=0;i<after->tileCount;i++)
+        if((!after->tiles[i].type || after->tiles[i].type==type) && samePosition(target.rect,after->tiles[i].rect)) return 0;
+
+    // Confirm the other exposed tiles stayed put. A tap landing on another
+    // tile of the same type can otherwise produce exactly the same tray.
+    for(unsigned i=0;i<before->tileCount;i++) {
+        if(i==index) continue;
+        TMTile open=before->tiles[i];
+        unsigned j=0;
+        for(;j<after->tileCount;j++)
+            if((!open.type || open.type==after->tiles[j].type) && samePosition(open.rect,after->tiles[j].rect)) break;
+        if(j==after->tileCount) return 0;
+    }
+    return 1;
 }

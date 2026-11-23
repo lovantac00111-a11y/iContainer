@@ -1130,12 +1130,13 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
             [self stopWithMessage:@"Chưa thấy nước gom bộ mà vẫn còn chỗ trong khay."];
             return;
         }
-        [self tapTripleTile:self->_tripleScan.tiles[index] generation:generation];
+        [self tapTripleTile:(unsigned)index generation:generation];
     }];
 }
 
-- (void)tapTripleTile:(TMTile)tile generation:(NSUInteger)generation {
+- (void)tapTripleTile:(unsigned)index generation:(NSUInteger)generation {
     if(![self canRun:generation]) return;
+    TMTile tile=_tripleScan.tiles[index];
     NSData *before=[NSData dataWithBytes:&_tripleScan length:sizeof(TMScan)];
     CGRect bounds=self.gameWindow.bounds;
     CGPoint point=CGPointMake(bounds.origin.x+(tile.rect.x+tile.rect.width/2)*bounds.size.width,
@@ -1144,25 +1145,26 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         completion:^(NSError *error) {
             if(![self canRun:generation]) return;
             if(error) { [self stopWithMessage:error.localizedDescription]; return; }
-            [self verifyTripleTap:tile.type before:before previous:nil generation:generation attempts:15];
+            [self verifyTripleTap:index before:before previous:nil generation:generation attempts:15];
         }];
 }
 
-- (void)verifyTripleTap:(unsigned)type before:(NSData *)before previous:(NSData *)previous generation:(NSUInteger)generation attempts:(int)attempts {
+- (void)verifyTripleTap:(unsigned)index before:(NSData *)before previous:(NSData *)previous generation:(NSUInteger)generation attempts:(int)attempts {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,400*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
         if(![self canRun:generation]) return;
         [self readCurrentTripleScan:generation completion:^(BOOL valid) {
-            BOOL moved=valid && TMTapConfirmed(before.bytes,&self->_tripleScan,type);
+            BOOL moved=valid && TMTapConfirmed(before.bytes,&self->_tripleScan,index);
             if(moved && previous.length==sizeof(TMScan) && TMScanMatches(previous.bytes,&self->_tripleScan)) {
-                [self nextTripleTurn:generation previous:nil attempts:12];
+                NSData *current=[NSData dataWithBytes:&self->_tripleScan length:sizeof(TMScan)];
+                [self nextTripleTurn:generation previous:current attempts:12];
                 return;
             }
             if(attempts<=0) {
-                [self stopWithMessage:@"Chưa xác nhận khay đã đổi. Auto đã dừng để tránh bấm lặp."];
+                [self stopWithMessage:@"Chưa xác nhận ô đã rời bàn và khay đổi đúng. Auto đã dừng để tránh bấm lặp."];
                 return;
             }
             NSData *current=moved ? [NSData dataWithBytes:&self->_tripleScan length:sizeof(TMScan)]:nil;
-            [self verifyTripleTap:type before:before previous:current generation:generation attempts:attempts-1];
+            [self verifyTripleTap:index before:before previous:current generation:generation attempts:attempts-1];
         }];
     });
 }

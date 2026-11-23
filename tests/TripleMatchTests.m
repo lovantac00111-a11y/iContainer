@@ -8,9 +8,9 @@
 
 static void testMoveChoice(void) {
     TMScan board={.tileCount=3,.trayCount=TM_TRAY_CAPACITY-1};
-    board.tiles[0]=(TMTile){.type=3,.revealHint=4};
-    board.tiles[1]=(TMTile){.type=2};
-    board.tiles[2]=(TMTile){.type=1};
+    board.tiles[0]=(TMTile){.rect={.1,.2,.13,.06},.type=3,.revealHint=4};
+    board.tiles[1]=(TMTile){.rect={.4,.2,.13,.06},.type=2};
+    board.tiles[2]=(TMTile){.rect={.7,.2,.13,.06},.type=1};
     for(unsigned i=0;i<board.trayCount;i++) board.held[i].type=i/2+1;
     assert(TMChooseTile(&board,NULL)==0); // finish a triple even with one slot left
     board.tiles[0].type=4;
@@ -23,6 +23,8 @@ static void testMoveChoice(void) {
     TMScan after=board;
     after.trayCount-=2;
     for(unsigned i=0;i<after.trayCount;i++) after.held[i]=board.held[i+2];
+    after.tileCount--;
+    after.tiles[1]=after.tiles[2];
     assert(TMTapConfirmed(&board,&after,1));
     assert(!TMTapConfirmed(&board,&after,2));
     assert(!TMTapConfirmed(&board,&board,1));
@@ -44,12 +46,34 @@ static void testCoveredChoice(void) {
     TMScan previous=scan;
     assert(TMChooseTile(&scan,&previous)==1); // open the third tile of a set held in the tray
     previous.covered[0].type=6;
-    assert(TMChooseTile(&scan,&previous)==0); // unconfirmed forecast
+    assert(TMChooseTile(&scan,&previous)==-1); // protect the penultimate slot without a confirmed route
     scan.held[scan.trayCount++].type=6;
     previous=scan;
     assert(TMChooseTile(&scan,&previous)==-1); // covered tiles never justify using the last slot
     scan.tiles[2].type=5;
     assert(TMChooseTile(&scan,&previous)==2);
+}
+
+static void testLookaheadAndTapVerification(void) {
+    TMScan board={
+        .tileCount=3,.trayCount=3,.coveredCount=2,
+        .tiles={{{.1,.2,.13,.06},2,4},{{.4,.2,.13,.06},4,0},{{.7,.2,.13,.06},5,0}},
+        .held={{.type=1},{.type=2},{.type=3}},
+        .covered={{{.46,.23,.13,.06},1,1},{{.76,.23,.13,.06},1,2}},
+    };
+    int best=TMChooseTile(&board,&board);
+    assert(best==1 || best==2); // both blockers must go before the two covered tiles complete a triple
+    assert(TMChooseTile(&board,NULL)==0);
+
+    board.tiles[2].type=board.tiles[1].type;
+    TMScan after=board;
+    after.held[after.trayCount++].type=board.tiles[1].type;
+    assert(!TMTapConfirmed(&board,&after,1)); // tray changed, but both tiles are still on the board
+    after.tileCount--;
+    assert(!TMTapConfirmed(&board,&after,1)); // the other tile of the same type disappeared
+    assert(TMTapConfirmed(&board,&after,2));
+    after.tiles[1]=board.tiles[2];
+    assert(TMTapConfirmed(&board,&after,1));
 }
 
 static CGContextRef drawScreenshot(CGImageRef image,NSMutableData *pixels,int width,int height) {
@@ -101,12 +125,17 @@ static void testScreenshot(CGImageRef image,double scale) {
     int top=(int)round(.856*height);
     CGContextDrawImage(context,CGRectMake(.12*width,height-top-size,size,size),tile);
     CGImageRelease(tile);
+    TPRect removed=before.tiles[4].rect;
+    CGRect removedPixels=CGRectMake(removed.x*width,(1-removed.y-removed.height)*height,
+        removed.width*width,removed.height*height);
+    CGContextSetRGBFillColor(context,.08,.12,.08,1);
+    CGContextFillRect(context,CGRectInset(removedPixels,-2,-2));
     CGContextRelease(context);
 
     TMScan after;
     assert(TMRecognize(pixels.bytes,width,height,&catalogue,&after));
     assert(after.trayCount==1 && after.held[0].type==cheese);
-    assert(TMTapConfirmed(&before,&after,cheese));
+    assert(TMTapConfirmed(&before,&after,4));
     assert(!TMScanMatches(&before,&after));
 }
 
@@ -155,6 +184,7 @@ int main(int argc,const char *argv[]) {
         assert(argc==3);
         testMoveChoice();
         testCoveredChoice();
+        testLookaheadAndTapVerification();
         CGImageRef image=loadScreenshot(argv[1]);
         for(int i=0;i<3;i++) testScreenshot(image,.75+i*.25);
         CGImageRelease(image);

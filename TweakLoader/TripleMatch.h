@@ -22,4 +22,5 @@ int TMRecognize(const uint8_t *rgba,int width,int height,TMCatalogue *catalogue,
 // Return an exposed tile index. Only use forecasts that agree with the previous scan.
 int TMChooseTile(const TMScan *scan,const TMScan *previous);
 int TMScanMatches(const TMScan *a,const TMScan *b);
-int TMTapConfirmed(const TMScan *before,const TMScan *after,unsigned type);
+// Verify the expected tray change and the removal of the selected exposed tile.
+int TMTapConfirmed(const TMScan *before,const TMScan *after,unsigned index);
