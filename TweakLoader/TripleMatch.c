@@ -234,7 +234,7 @@ static unsigned classify(const TMIcon *icon,TMCatalogue *catalogue) {
     if(signal<1600) return 0;
     double best,margin;
     unsigned type=matchIcon(icon,catalogue,NULL,&best,&margin);
-    if(best<.19 && margin>.055) return type;
+    if((best<.19 && margin>.055) || (best<.225 && margin>.125)) return type;
     if(best<.25 || catalogue->count>=TM_MAX_TYPES) return 0;
     catalogue->icons[catalogue->count++]=*icon;
     return catalogue->count;
@@ -256,24 +256,37 @@ static int underFace(TPRect face,double x,double y) {
            y>=face.y-face.height*.045 && y<=face.y+face.height*1.045;
 }
 
-static int soleBlocker(const TMScan *scan,TPRect face) {
-    int blocker=-1;
-    for(unsigned i=0;i<scan->tileCount;i++) {
-        TPRect open=scan->tiles[i].rect;
-        double w=fmin(face.x+face.width,open.x+open.width)-fmax(face.x,open.x);
-        double h=fmin(face.y+face.height,open.y+open.height)-fmax(face.y,open.y);
-        if(w<=face.width*.10 || h<=face.height*.10) continue;
-        if(blocker>=0 || w*h>face.width*face.height*.75) return -1;
-        blocker=(int)i;
-    }
-    return blocker;
+typedef struct { TPRect faces[3]; unsigned count; uint64_t mask; } TMBlockers;
+
+static double faceOverlap(TPRect a,TPRect b) {
+    double w=fmin(a.x+a.width,b.x+b.width)-fmax(a.x,b.x);
+    double h=fmin(a.y+a.height,b.y+b.height)-fmax(a.y,b.y);
+    return w>a.width*.10 && h>a.height*.10 ? w*h/(a.width*a.height):0;
 }
 
-static int dimBackground(const uint8_t *rgba,int width,int height,TPRect face,TPRect blocker,double rgb[3]) {
+static int collectBlockers(const TMScan *scan,TPRect face,TMBlockers *blockers) {
+    for(unsigned i=0;i<scan->tileCount;i++) {
+        TPRect open=scan->tiles[i].rect;
+        double overlap=faceOverlap(face,open);
+        if(!overlap) continue;
+        if(blockers->count==3 || overlap>.75) return 0;
+        blockers->faces[blockers->count++]=open;
+        blockers->mask|=UINT64_C(1)<<i;
+    }
+    return 1;
+}
+
+static int coveredPoint(const TMBlockers *blockers,double x,double y) {
+    for(unsigned i=0;i<blockers->count;i++)
+        if(underFace(blockers->faces[i],x,y)) return 1;
+    return 0;
+}
+
+static int dimBackground(const uint8_t *rgba,int width,int height,TPRect face,const TMBlockers *blockers,double rgb[3]) {
     int count=0,low[3]={255,255,255},high[3]={0};
     for(int y=0;y<2;y++) for(int x=0;x<2;x++) {
         double px=face.x+face.width*(.08+.84*x),py=face.y+face.height*(.08+.84*y);
-        if(underFace(blocker,px,py)) continue;
+        if(coveredPoint(blockers,px,py)) continue;
         const uint8_t *p=pixel(rgba,width,height,px,py);
         if(p[1]<62 || p[1]>133 || abs((int)p[0]-p[1])>20 || abs((int)p[2]-p[1])>20) continue;
         count++;
@@ -283,7 +296,7 @@ static int dimBackground(const uint8_t *rgba,int width,int height,TPRect face,TP
             if(p[c]>high[c]) high[c]=p[c];
         }
     }
-    if(count<2) return 0;
+    if(count<(blockers->count ? 2:3)) return 0;
     for(int c=0;c<3;c++) {
         if(high[c]-low[c]>22) return 0;
         rgb[c]/=count;
@@ -291,9 +304,9 @@ static int dimBackground(const uint8_t *rgba,int width,int height,TPRect face,TP
     return 1;
 }
 
-static unsigned readCoveredType(const uint8_t *rgba,int width,int height,TPRect face,TPRect blocker,const TMCatalogue *catalogue) {
+static unsigned readCoveredType(const uint8_t *rgba,int width,int height,TPRect face,const TMBlockers *blockers,const TMCatalogue *catalogue) {
     double rgb[3]={0};
-    if(!dimBackground(rgba,width,height,face,blocker,rgb)) return 0;
+    if(!dimBackground(rgba,width,height,face,blockers,rgb)) return 0;
     TMIcon icon={0};
     uint8_t visible[TM_ICON_GRID*TM_ICON_GRID]={0};
     int samples=0;
@@ -302,7 +315,7 @@ static unsigned readCoveredType(const uint8_t *rgba,int width,int height,TPRect 
         for(int dy=0;dy<2;dy++) for(int dx=0;dx<2;dx++) {
             double px=face.x+face.width*(.10+.80*(x+(.25+.5*dx))/TM_ICON_GRID);
             double py=face.y+face.height*(.10+.80*(y+(.25+.5*dy))/TM_ICON_GRID);
-            if(underFace(blocker,px,py)) continue;
+            if(coveredPoint(blockers,px,py)) continue;
             const uint8_t *p=pixel(rgba,width,height,px,py);
             // A bright face in the visible section indicates bad geometry.
             if(p[0]>rgb[0]+48 && p[1]>rgb[1]+48 && p[2]>rgb[2]+48) return 0;
@@ -318,7 +331,7 @@ static unsigned readCoveredType(const uint8_t *rgba,int width,int height,TPRect 
     if(samples<TM_ICON_GRID*TM_ICON_GRID*.40) return 0;
     double best,margin;
     unsigned type=matchIcon(&icon,catalogue,visible,&best,&margin);
-    return best<.215 && margin>.085 ? type:0;
+    return best<(blockers->count ? .215:.18) && margin>.085 ? type:0;
 }
 
 static double coveredStep(const TMScan *scan,int horizontal) {
@@ -341,24 +354,51 @@ static double coveredStep(const TMScan *scan,int horizontal) {
     return steps ? distance/steps : estimate;
 }
 
-static void findCovered(const uint8_t *rgba,int width,int height,TPRect board,const TMCatalogue *catalogue,TMScan *scan) {
-    // Fit the board's spacing from the exposed tiles. Their detected face
-    // edges can vary by a pixel, especially when the game window is scaled.
-    double stepX=coveredStep(scan,1),stepY=coveredStep(scan,0);
+static void findCoveredPass(const uint8_t *rgba,int width,int height,TPRect board,double stepX,double stepY,
+    const TMCatalogue *catalogue,TMScan *scan,unsigned dimBlockers) {
     for(unsigned i=0;i<scan->tileCount;i++) {
         TPRect open=scan->tiles[i].rect;
-        for(int dy=-1;dy<=1;dy++) for(int dx=-1;dx<=1;dx++) {
+        for(int dy=-2;dy<=2;dy++) for(int dx=-2;dx<=2;dx++) {
             if(!dx && !dy) continue;
+            if(abs(dx)==2 && abs(dy)==2) continue;
             TPRect face={open.x+stepX*dx,open.y+stepY*dy,open.width,open.height};
             if(face.x<board.x || face.x+face.width>board.x+board.width ||
                face.y<board.y || face.y+face.height>board.y+board.height) continue;
-            if(soleBlocker(scan,face)!=(int)i) continue;
-            unsigned type=readCoveredType(rgba,width,height,face,open,catalogue);
+            TMBlockers blockers={0};
+            if(!collectBlockers(scan,face,&blockers)) continue;
+            unsigned j=0;
+            for(;j<scan->coveredCount;j++) if(samePosition(scan->covered[j].rect,face)) break;
+            if(j<scan->coveredCount) continue;
+            if(dimBlockers) {
+                // More can be visible behind an already identified dark tile.
+                // Treat that recognition as preview only; its reveal time is unknown.
+                if(blockers.count==3) continue;
+                unsigned initial=blockers.count;
+                for(j=0;j<dimBlockers;j++) {
+                    TPRect dark=scan->covered[j].rect;
+                    double overlap=faceOverlap(face,dark);
+                    if(overlap<.17 || overlap>.60) continue;
+                    if(blockers.count>initial) break;
+                    blockers.faces[blockers.count++]=dark;
+                }
+                if(blockers.count==initial || j<dimBlockers) continue;
+                blockers.mask=0;
+            }
+            unsigned type=readCoveredType(rgba,width,height,face,&blockers,catalogue);
             if(!type) continue;
-            scan->covered[scan->coveredCount++]=(TMCoveredTile){face,type,i};
+            scan->covered[scan->coveredCount++]=(TMCoveredTile){face,type,blockers.mask};
             if(scan->coveredCount==TM_MAX_TILES) return;
         }
     }
+}
+
+static void findCovered(const uint8_t *rgba,int width,int height,TPRect board,const TMCatalogue *catalogue,TMScan *scan) {
+    // Fit the board's spacing from the exposed tiles rather than their
+    // individual edges, which can shift by a pixel when the window is scaled.
+    double stepX=coveredStep(scan,1),stepY=coveredStep(scan,0);
+    findCoveredPass(rgba,width,height,board,stepX,stepY,catalogue,scan,0);
+    if(scan->coveredCount && scan->coveredCount<TM_MAX_TILES)
+        findCoveredPass(rgba,width,height,board,stepX,stepY,catalogue,scan,scan->coveredCount);
 }
 
 static unsigned revealHint(const uint8_t *rgba,int width,int height,TPRect tile) {
@@ -437,13 +477,24 @@ static int trayCounts(const TMScan *scan,unsigned counts[TM_MAX_TYPES+1]) {
     return 1;
 }
 
+static int sameBlockers(const TMScan *scan,uint64_t mask,const TMScan *previous,uint64_t oldMask) {
+    for(unsigned i=0;i<scan->tileCount;i++) {
+        if(!(mask&(UINT64_C(1)<<i))) continue;
+        unsigned j=0;
+        for(;j<previous->tileCount;j++)
+            if((oldMask&(UINT64_C(1)<<j)) && samePosition(scan->tiles[i].rect,previous->tiles[j].rect)) break;
+        if(j==previous->tileCount) return 0;
+        oldMask&=~(UINT64_C(1)<<j);
+    }
+    return !oldMask;
+}
+
 static int forecastMatches(const TMScan *scan,const TMCoveredTile *tile,const TMScan *previous) {
     if(!previous || previous->coveredCount>TM_MAX_TILES || previous->tileCount>TM_MAX_TILES) return 0;
-    TPRect blocker=scan->tiles[tile->blocker].rect;
     for(unsigned i=0;i<previous->coveredCount;i++) {
         const TMCoveredTile *old=&previous->covered[i];
-        if(old->type==tile->type && old->blocker<previous->tileCount && samePosition(old->rect,tile->rect) &&
-           samePosition(previous->tiles[old->blocker].rect,blocker)) return 1;
+        if(old->type==tile->type && samePosition(old->rect,tile->rect) &&
+           sameBlockers(scan,tile->blockers,previous,old->blockers)) return 1;
     }
     return 0;
 }
@@ -480,7 +531,7 @@ static int canClearNext(const TMPlan *plan,const TMScan *scan,const TMCoveredTil
     for(unsigned i=0;i<scan->tileCount;i++)
         if(!(plan->usedOpen&(UINT64_C(1)<<i)) && plan->held[scan->tiles[i].type]==2) return 1;
     for(unsigned i=0;i<coveredCount;i++)
-        if((plan->usedOpen&(UINT64_C(1)<<covered[i].blocker)) && !(plan->usedCovered&(UINT64_C(1)<<i)) &&
+        if((plan->usedOpen&covered[i].blockers)==covered[i].blockers && !(plan->usedCovered&(UINT64_C(1)<<i)) &&
            plan->held[covered[i].type]==2) return 1;
     return 0;
 }
@@ -498,10 +549,12 @@ int TMChooseTile(const TMScan *scan,const TMScan *previous) {
     unsigned coveredCount=0;
     for(unsigned i=0;i<scan->coveredCount;i++) {
         TMCoveredTile tile=scan->covered[i];
-        if(!tile.type || tile.type>TM_MAX_TYPES || tile.blocker>=scan->tileCount ||
+        if(!tile.type || tile.type>TM_MAX_TYPES || !tile.blockers ||
+           (scan->tileCount<64 && tile.blockers>>scan->tileCount) ||
            !forecastMatches(scan,&tile,previous)) continue;
         covered[coveredCount++]=tile;
-        firstPreference[tile.blocker]+=4;
+        for(unsigned j=0;j<scan->tileCount;j++)
+            if(tile.blockers&(UINT64_C(1)<<j)) firstPreference[j]+=4;
     }
 
     TMPlan beam[TM_BEAM_WIDTH]={{.slots=(int)scan->trayCount,.first=-1}};
@@ -518,7 +571,7 @@ int TMChooseTile(const TMScan *scan,const TMScan *previous) {
                 uint64_t bit=UINT64_C(1)<<index;
                 unsigned type;
                 if(predicted) {
-                    if((plan->usedCovered&bit) || !(plan->usedOpen&(UINT64_C(1)<<covered[index].blocker))) continue;
+                    if((plan->usedCovered&bit) || (plan->usedOpen&covered[index].blockers)!=covered[index].blockers) continue;
                     type=covered[index].type;
                 } else {
                     if(plan->usedOpen&bit) continue;

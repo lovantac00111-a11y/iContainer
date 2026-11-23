@@ -9,7 +9,7 @@
 typedef struct { uint8_t rgb[TM_ICON_GRID*TM_ICON_GRID*3]; } TMIcon;
 typedef struct { unsigned count; TMIcon icons[TM_MAX_TYPES]; } TMCatalogue;
 typedef struct { TPRect rect; unsigned type, revealHint; } TMTile;
-typedef struct { TPRect rect; unsigned type, blocker; } TMCoveredTile;
+typedef struct { TPRect rect; unsigned type; uint64_t blockers; } TMCoveredTile;
 typedef struct {
     TPRect tray;
     unsigned tileCount, trayCount, coveredCount;

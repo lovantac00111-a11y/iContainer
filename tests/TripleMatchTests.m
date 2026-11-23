@@ -41,12 +41,25 @@ static void testCoveredChoice(void) {
         .tileCount=3,.trayCount=5,.coveredCount=1,
         .tiles={{{.1,.2,.13,.06},1,2},{{.4,.2,.13,.06},2,0},{{.7,.2,.13,.06},3,0}},
         .held={{.type=1},{.type=4},{.type=5},{.type=5},{.type=6}},
-        .covered={{{.47,.23,.13,.06},5,1}},
+        .covered={{{.47,.23,.13,.06},5,UINT64_C(1)<<1}},
     };
     TMScan previous=scan;
     assert(TMChooseTile(&scan,&previous)==1); // open the third tile of a set held in the tray
     previous.covered[0].type=6;
     assert(TMChooseTile(&scan,&previous)==-1); // protect the penultimate slot without a confirmed route
+    scan.covered[0].blockers=0;
+    assert(TMChooseTile(&scan,&scan)==-1); // visually known, with unknown blockers
+    scan.covered[0].blockers=(UINT64_C(1)<<1)|(UINT64_C(1)<<2);
+    assert(TMChooseTile(&scan,&scan)==-1); // there is room for only one blocker
+    scan.trayCount--;
+    previous=scan;
+    TMTile swap=previous.tiles[0];
+    previous.tiles[0]=previous.tiles[2];
+    previous.tiles[2]=swap;
+    previous.covered[0].blockers=(UINT64_C(1)<<0)|(UINT64_C(1)<<1);
+    int first=TMChooseTile(&scan,&previous);
+    assert(first==1 || first==2); // enough room to remove both blockers before clearing the set
+    scan.trayCount++;
     scan.held[scan.trayCount++].type=6;
     previous=scan;
     assert(TMChooseTile(&scan,&previous)==-1); // covered tiles never justify using the last slot
@@ -59,7 +72,7 @@ static void testLookaheadAndTapVerification(void) {
         .tileCount=3,.trayCount=3,.coveredCount=2,
         .tiles={{{.1,.2,.13,.06},2,4},{{.4,.2,.13,.06},4,0},{{.7,.2,.13,.06},5,0}},
         .held={{.type=1},{.type=2},{.type=3}},
-        .covered={{{.46,.23,.13,.06},1,1},{{.76,.23,.13,.06},1,2}},
+        .covered={{{.46,.23,.13,.06},1,UINT64_C(1)<<1},{{.76,.23,.13,.06},1,UINT64_C(1)<<2}},
     };
     int best=TMChooseTile(&board,&board);
     assert(best==1 || best==2); // both blockers must go before the two covered tiles complete a triple
@@ -103,14 +116,14 @@ static void testScreenshot(CGImageRef image,double scale) {
     BOOL foundWatermelon=NO,foundHoney=NO,foundFly=NO,foundOnion=NO;
     for(unsigned i=0;i<before.coveredCount;i++) {
         TMCoveredTile tile=before.covered[i];
-        assert(tile.blocker<before.tileCount);
-        if(tile.type==before.tiles[2].type && tile.blocker==1 &&
+        assert(!(tile.blockers>>before.tileCount));
+        if(tile.type==before.tiles[2].type && (tile.blockers&(UINT64_C(1)<<1)) &&
            fabs(tile.rect.x-.628)<.020 && fabs(tile.rect.y-.118)<.012) foundWatermelon=YES;
-        if(tile.type==before.tiles[8].type && tile.blocker==8 &&
+        if(tile.type==before.tiles[8].type && (tile.blockers&(UINT64_C(1)<<8)) &&
            fabs(tile.rect.x-.628)<.020 && fabs(tile.rect.y-.435)<.012) foundHoney=YES;
-        if(tile.type==before.tiles[6].type && tile.blocker==7 &&
+        if(tile.type==before.tiles[6].type && (tile.blockers&(UINT64_C(1)<<7)) &&
            fabs(tile.rect.x-.108)<.020 && fabs(tile.rect.y-.371)<.012) foundFly=YES;
-        if(tile.type==before.tiles[5].type && tile.blocker==8 &&
+        if(tile.type==before.tiles[5].type && (tile.blockers&(UINT64_C(1)<<8)) &&
            fabs(tile.rect.x-.763)<.020 && fabs(tile.rect.y-.371)<.012) foundOnion=YES;
     }
     assert(foundWatermelon && foundHoney && foundFly && foundOnion);
@@ -162,11 +175,39 @@ static void testWindowedApples(CGImageRef image,double scale,TMCatalogue *catalo
     BOOL foundApple=NO;
     for(unsigned i=0;i<scan.coveredCount;i++) {
         TMCoveredTile tile=scan.covered[i];
-        if(tile.type==apple && tile.blocker==5 && fabs(tile.rect.x-.505)<.018 && fabs(tile.rect.y-.407)<.014)
+        if(tile.type==apple && (tile.blockers&(UINT64_C(1)<<5)) && fabs(tile.rect.x-.505)<.018 && fabs(tile.rect.y-.407)<.014)
             foundApple=YES;
     }
     assert(foundApple);
     assert(TMChooseTile(&scan,&scan)==-1); // full except for one slot, no open match
+}
+
+static unsigned typeAt(const TMScan *scan,double x,double y) {
+    for(unsigned i=0;i<scan->tileCount;i++) {
+        TMTile tile=scan->tiles[i];
+        if(fabs(tile.rect.x-x)<.018 && fabs(tile.rect.y-y)<.012) return tile.type;
+    }
+    return 0;
+}
+
+static void testDenseBoard(CGImageRef image,double scale) {
+    int width=(int)round(CGImageGetWidth(image)*scale);
+    int height=(int)round(CGImageGetHeight(image)*scale);
+    NSMutableData *pixels=[NSMutableData dataWithLength:(NSUInteger)width*height*4];
+    CGContextRelease(drawScreenshot(image,pixels,width,height));
+
+    TMScan scan;
+    TMCatalogue catalogue={0};
+    assert(TMRecognize(pixels.bytes,width,height,&catalogue,&scan));
+    unsigned onion=typeAt(&scan,.50,.182),leaf=typeAt(&scan,.372,.12);
+    assert(onion && onion==typeAt(&scan,.355,.466) && leaf && onion!=leaf && scan.trayCount==2);
+    BOOL foundLeaf=NO;
+    for(unsigned i=0;i<scan.coveredCount;i++) {
+        TMCoveredTile tile=scan.covered[i];
+        if(tile.type==leaf && !tile.blockers && fabs(tile.rect.x-.177)<.018 && fabs(tile.rect.y-.183)<.014)
+            foundLeaf=YES;
+    }
+    assert(foundLeaf);
 }
 
 static CGImageRef loadScreenshot(const char *path) {
@@ -181,7 +222,7 @@ static CGImageRef loadScreenshot(const char *path) {
 
 int main(int argc,const char *argv[]) {
     @autoreleasepool {
-        assert(argc==3);
+        assert(argc==4);
         testMoveChoice();
         testCoveredChoice();
         testLookaheadAndTapVerification();
@@ -192,7 +233,10 @@ int main(int argc,const char *argv[]) {
         TMCatalogue catalogue={0};
         for(int i=0;i<3;i++) testWindowedApples(windowed,.75+i*.25,&catalogue);
         CGImageRelease(windowed);
-        puts("PASS: exposed and covered tiles, windowed apples, tray recognition and triple removal");
+        CGImageRef dense=loadScreenshot(argv[3]);
+        for(int i=0;i<3;i++) testDenseBoard(dense,.75+i*.25);
+        CGImageRelease(dense);
+        puts("PASS: exposed and covered tiles, dense board, tray recognition and triple removal");
     }
     return 0;
 }
