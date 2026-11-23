@@ -37,6 +37,7 @@
 
 @interface LCPassthroughWindow : UIWindow
 @property (nonatomic, copy) void (^layoutHandler)(void);
+@property (nonatomic, assign) BOOL allowsTextInput;
 @end
 
 @implementation LCPassthroughWindow
@@ -47,7 +48,7 @@
 }
 
 - (BOOL)canBecomeKeyWindow {
-    return NO;
+    return self.allowsTextInput;
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -171,7 +172,7 @@
 
 #pragma mark - LCAutoClicker Implementation
 
-@interface LCAutoClicker ()
+@interface LCAutoClicker () <UIAdaptivePresentationControllerDelegate>
 
 @property (nonatomic, strong) LCPassthroughWindow *overlayWindow;
 @property (nonatomic, strong) UIView *toolbarView;
@@ -182,6 +183,9 @@
 @property (nonatomic, strong) UIButton *settingsBtn;
 @property (nonatomic, strong) UIButton *minimizeBtn;
 @property (nonatomic, strong) NSMutableArray<LCTargetMarker *> *targets;
+@property (nonatomic, strong) UIAlertController *inputAlert;
+@property (nonatomic, weak) UIWindow *windowBeforeInput;
+@property (nonatomic, assign) NSUInteger overlayAlertGeneration;
 
 @property (nonatomic, assign) BOOL isPlaying;
 @property (nonatomic, assign) BOOL externalAutomationActive;
@@ -210,6 +214,11 @@
 - (void)saveConfiguration;
 - (void)loadConfiguration;
 - (void)showConfigurationMessage:(NSString *)message;
+- (void)presentOverlayAlert:(UIAlertController *)alert;
+- (void)endInputForAlert:(UIAlertController *)alert;
+- (void)dismissOverlayAlert;
+- (UIAlertAction *)inputActionForAlert:(UIAlertController *)alert title:(NSString *)title
+    style:(UIAlertActionStyle)style handler:(void (^)(NSString *text))handler;
 
 @end
 
@@ -286,6 +295,7 @@
 
 - (void)hideAutoClicker {
     [self pauseClicking];
+    [self dismissOverlayAlert];
     self.overlayWindow.hidden = YES;
 }
 
@@ -544,15 +554,15 @@
         textField.placeholder = @"Khoảng cách ms (vd: 200)";
     }];
 
-    UIAlertAction *saveOne = [UIAlertAction actionWithTitle:@"Lưu điểm này" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        NSInteger val = [alert.textFields.firstObject.text integerValue];
+    UIAlertAction *saveOne = [self inputActionForAlert:alert title:@"Lưu điểm này" style:UIAlertActionStyleDefault handler:^(NSString *text) {
+        NSInteger val = text.integerValue;
         if (val >= 10) {
             marker.intervalMs = val;
         }
     }];
 
-    UIAlertAction *saveAll = [UIAlertAction actionWithTitle:@"Áp dụng tất cả" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        NSInteger val = [alert.textFields.firstObject.text integerValue];
+    UIAlertAction *saveAll = [self inputActionForAlert:alert title:@"Áp dụng tất cả" style:UIAlertActionStyleDefault handler:^(NSString *text) {
+        NSInteger val = text.integerValue;
         if (val >= 10) {
             self.defaultIntervalMs = val;
             for (LCTargetMarker *m in self.targets) {
@@ -561,7 +571,7 @@
         }
     }];
 
-    UIAlertAction *cancel = [UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil];
+    UIAlertAction *cancel = [self inputActionForAlert:alert title:@"Hủy" style:UIAlertActionStyleCancel handler:nil];
 
     [alert addAction:saveOne];
     if (self.targets.count > 1) {
@@ -569,7 +579,7 @@
     }
     [alert addAction:cancel];
 
-    [self.overlayWindow.rootViewController presentViewController:alert animated:YES completion:nil];
+    [self presentOverlayAlert:alert];
 }
 
 #pragma mark - Play / Pause Control
@@ -584,6 +594,7 @@
 
 - (void)startClicking {
     if (self.externalAutomationActive) return;
+    if (self.inputAlert) return;
     if (self.targets.count == 0) return;
 
     self.playbackGeneration++;
@@ -971,6 +982,7 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
     if (active) {
         self.externalOverlayWasVisible = self.overlayWindow && !self.overlayWindow.hidden;
         [self pauseClicking];
+        [self dismissOverlayAlert];
         self.overlayWindow.hidden = YES;
     } else if (self.externalOverlayWasVisible) {
         self.overlayWindow.hidden = NO;
@@ -1082,14 +1094,7 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Cấu hình Auto Click"
         message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
-    UIViewController *presenter = self.overlayWindow.rootViewController;
-    if (presenter.presentedViewController) {
-        [presenter dismissViewControllerAnimated:YES completion:^{
-            [presenter presentViewController:alert animated:YES completion:nil];
-        }];
-    } else {
-        [presenter presentViewController:alert animated:YES completion:nil];
-    }
+    [self presentOverlayAlert:alert];
 }
 
 - (void)saveConfiguration {
@@ -1175,6 +1180,81 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
 
 #pragma mark - Settings Dialog
 
+- (void)presentOverlayAlert:(UIAlertController *)alert {
+    LCPassthroughWindow *overlay = self.overlayWindow;
+    UIViewController *presenter = overlay.rootViewController;
+    if (!overlay || overlay.hidden || self.externalAutomationActive || !presenter.viewIfLoaded.window) return;
+
+    UIViewController *shown = presenter.presentedViewController;
+    if (shown) {
+        NSUInteger generation = self.overlayAlertGeneration;
+        void (^showNext)(void) = ^{
+            if (self.overlayAlertGeneration == generation) [self presentOverlayAlert:alert];
+        };
+        if (shown.isBeingDismissed &&
+            [shown.transitionCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+                dispatch_async(dispatch_get_main_queue(), showNext);
+            }]) return;
+        [self endInputForAlert:self.inputAlert];
+        [presenter dismissViewControllerAnimated:YES completion:showNext];
+        return;
+    }
+
+    [self endInputForAlert:self.inputAlert];
+    UITextField *input = alert.textFields.firstObject;
+    if (input) {
+        self.windowBeforeInput = [self findAppKeyWindow];
+        self.inputAlert = alert;
+        overlay.allowsTextInput = YES;
+        [overlay makeKeyWindow];
+    }
+    alert.presentationController.delegate = self;
+    [presenter presentViewController:alert animated:YES completion:^{
+        if (self.inputAlert == alert && !overlay.hidden && input.window == overlay) {
+            if (!overlay.isKeyWindow) [overlay makeKeyWindow];
+            [input becomeFirstResponder];
+        }
+    }];
+}
+
+- (void)endInputForAlert:(UIAlertController *)alert {
+    if (!alert || alert != self.inputAlert) return;
+    [alert.viewIfLoaded endEditing:YES];
+    UIWindow *window = self.windowBeforeInput;
+    self.inputAlert = nil;
+    self.windowBeforeInput = nil;
+    LCPassthroughWindow *overlay = self.overlayWindow;
+    overlay.allowsTextInput = NO;
+    if (!overlay.isKeyWindow) return;
+    if (!window || window.hidden || window.windowScene != overlay.windowScene) window = [self findAppKeyWindow];
+    if (window && window.canBecomeKeyWindow) [window makeKeyWindow];
+    else [overlay resignKeyWindow];
+}
+
+- (void)dismissOverlayAlert {
+    self.overlayAlertGeneration++;
+    [self endInputForAlert:self.inputAlert];
+    UIViewController *presenter = self.overlayWindow.rootViewController;
+    if (presenter.presentedViewController) [presenter dismissViewControllerAnimated:NO completion:nil];
+}
+
+- (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
+    UIAlertController *alert = self.inputAlert;
+    if (presentationController.presentedViewController == alert) [self endInputForAlert:alert];
+}
+
+- (UIAlertAction *)inputActionForAlert:(UIAlertController *)alert title:(NSString *)title
+    style:(UIAlertActionStyle)style handler:(void (^)(NSString *text))handler {
+    __weak UIAlertController *weakAlert = alert;
+    return [UIAlertAction actionWithTitle:title style:style handler:^(UIAlertAction *action) {
+        UIAlertController *current = weakAlert;
+        if (!current || current != self.inputAlert) return;
+        NSString *text = current.textFields.firstObject.text ?: @"";
+        [self endInputForAlert:current];
+        if (handler) handler(text);
+    }];
+}
+
 - (void)showSettingsDialog {
     if (self.isPlaying) [self pauseClicking];
 
@@ -1218,7 +1298,7 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         alert.popoverPresentationController.sourceRect = self.toolbarView.bounds;
     }
 
-    [self.overlayWindow.rootViewController presentViewController:alert animated:YES completion:nil];
+    [self presentOverlayAlert:alert];
 }
 
 - (void)promptDefaultInterval {
@@ -1231,8 +1311,8 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         textField.text = [NSString stringWithFormat:@"%ld", (long)self.defaultIntervalMs];
     }];
 
-    [alert addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        NSInteger val = [alert.textFields.firstObject.text integerValue];
+    [alert addAction:[self inputActionForAlert:alert title:@"Lưu" style:UIAlertActionStyleDefault handler:^(NSString *text) {
+        NSInteger val = text.integerValue;
         if (val >= 10) {
             self.defaultIntervalMs = val;
             for (LCTargetMarker *m in self.targets) {
@@ -1240,9 +1320,9 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
             }
         }
     }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[self inputActionForAlert:alert title:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
 
-    [self.overlayWindow.rootViewController presentViewController:alert animated:YES completion:nil];
+    [self presentOverlayAlert:alert];
 }
 
 - (void)promptStopMode {
@@ -1255,12 +1335,10 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
     }]];
 
     [alert addAction:[UIAlertAction actionWithTitle:@"2. Hẹn giờ (ví dụ: 5 phút)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        self.stopMode = STOP_MODE_TIMER;
         [self promptTimerValue];
     }]];
 
     [alert addAction:[UIAlertAction actionWithTitle:@"3. Số vòng lặp chu kỳ (ví dụ: 50 vòng)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        self.stopMode = STOP_MODE_CYCLES;
         [self promptCyclesValue];
     }]];
 
@@ -1271,7 +1349,7 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         alert.popoverPresentationController.sourceRect = self.toolbarView.bounds;
     }
 
-    [self.overlayWindow.rootViewController presentViewController:alert animated:YES completion:nil];
+    [self presentOverlayAlert:alert];
 }
 
 - (void)promptTimerValue {
@@ -1282,12 +1360,15 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         textField.keyboardType = UIKeyboardTypeNumberPad;
         textField.text = [NSString stringWithFormat:@"%ld", (long)self.timerSeconds];
     }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        NSInteger val = [alert.textFields.firstObject.text integerValue];
-        if (val > 0) self.timerSeconds = val;
+    [alert addAction:[self inputActionForAlert:alert title:@"Lưu" style:UIAlertActionStyleDefault handler:^(NSString *text) {
+        NSInteger val = text.integerValue;
+        if (val > 0) {
+            self.timerSeconds = val;
+            self.stopMode = STOP_MODE_TIMER;
+        }
     }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
-    [self.overlayWindow.rootViewController presentViewController:alert animated:YES completion:nil];
+    [alert addAction:[self inputActionForAlert:alert title:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentOverlayAlert:alert];
 }
 
 - (void)promptCyclesValue {
@@ -1298,12 +1379,15 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         textField.keyboardType = UIKeyboardTypeNumberPad;
         textField.text = [NSString stringWithFormat:@"%ld", (long)self.targetCycles];
     }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        NSInteger val = [alert.textFields.firstObject.text integerValue];
-        if (val > 0) self.targetCycles = val;
+    [alert addAction:[self inputActionForAlert:alert title:@"Lưu" style:UIAlertActionStyleDefault handler:^(NSString *text) {
+        NSInteger val = text.integerValue;
+        if (val > 0) {
+            self.targetCycles = val;
+            self.stopMode = STOP_MODE_CYCLES;
+        }
     }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
-    [self.overlayWindow.rootViewController presentViewController:alert animated:YES completion:nil];
+    [alert addAction:[self inputActionForAlert:alert title:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentOverlayAlert:alert];
 }
 
 @end
