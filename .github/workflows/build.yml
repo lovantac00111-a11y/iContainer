@@ -69,6 +69,10 @@ jobs:
         run: |
           xcrun clang -std=c11 -O2 -Wall -Wextra -Werror TweakLoader/XepGachEngine.c tests/XepGachEngineTests.c -lm -o "$RUNNER_TEMP/xepgach-tests"
           "$RUNNER_TEMP/xepgach-tests"
+      - name: Test macro template matcher
+        run: |
+          xcrun clang -std=c11 -O2 -Wall -Wextra -Werror TweakLoader/MacroMatcher.c tests/MacroMatcherTests.c -lm -o "$RUNNER_TEMP/macro-matcher-tests"
+          "$RUNNER_TEMP/macro-matcher-tests"
       - name: Test automation PiP coordination
         run: |
           xcrun --sdk macosx clang -fobjc-arc -fmodules -O2 -Wall -Wextra tests/AutomationPiPTests.m -framework Foundation -o "$RUNNER_TEMP/automation-pip-tests"

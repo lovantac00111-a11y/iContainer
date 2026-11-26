@@ -5,6 +5,7 @@
 #import <LocalAuthentication/LocalAuthentication.h>
 #import "Localization.h"
 #import "AutoClicker.h"
+#import "MacroEngine.h"
 #import "XepGach.h"
 #import "../LiveContainer/AutoClickerNotification.h"
 #import <notify.h>
@@ -52,6 +53,11 @@ static void UIKitGuestHooksInit() {
     notify_register_dispatch(LCAutoClickerToggleNotificationName(getpid()).UTF8String,
                              &autoClickerNotificationToken, dispatch_get_main_queue(), ^(int token) {
         [LCAutoClicker.shared toggleAutoClicker];
+    });
+    static int macroEngineNotificationToken;
+    notify_register_dispatch(LCMacroEngineToggleNotificationName(getpid()).UTF8String,
+                             &macroEngineNotificationToken, dispatch_get_main_queue(), ^(int token) {
+        [LCMacroEngine.shared toggle];
     });
     static int xepGachNotificationToken;
     notify_register_dispatch(LCXepGachToggleNotificationName(getpid()).UTF8String,

@@ -42,6 +42,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
 @property(nonatomic, strong) NSUserDefaults *windowSettingsDefaults;
 - (UIButton *)windowButtonWithSymbol:(NSString *)symbol color:(UIColor *)color action:(SEL)action;
 - (void)updateWindowControls;
+- (void)toggleMacroEngine;
 - (CGRect)availableWindowFrame;
 - (CGRect)fullscreenWindowFrame;
 @end
@@ -68,6 +69,11 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf) return;
             UIPasteboard.generalPasteboard.string = @(strongSelf.appSceneVC.pid).stringValue;
+        }],
+        [UIAction actionWithTitle:@"Visual Macro" image:[UIImage systemImageNamed:@"bolt.fill"] identifier:nil handler:^(UIAction * _Nonnull action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf toggleMacroEngine];
         }],
         [UIAction actionWithTitle:@"lc.multitask.enablePip".loc image:[UIImage systemImageNamed:@"pip.enter"] identifier:nil handler:^(UIAction * _Nonnull action) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -120,6 +126,13 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     int pid = self.appSceneVC.pid;
     if (pid > 0 && self.appSceneVC.isAppRunning) {
         notify_post(LCAutoClickerToggleNotificationName(pid).UTF8String);
+    }
+}
+
+- (void)toggleMacroEngine {
+    int pid = self.appSceneVC.pid;
+    if (pid > 0 && self.appSceneVC.isAppRunning) {
+        notify_post(LCMacroEngineToggleNotificationName(pid).UTF8String);
     }
 }
 

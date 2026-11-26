@@ -6,6 +6,7 @@
 //
 
 #import "AutoClicker.h"
+#import "MacroEngine.h"
 #import <objc/runtime.h>
 #import <math.h>
 #import <stdlib.h>
@@ -1264,6 +1265,11 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Cài đặt Auto Clicker"
                                                                    message:nil
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"⚡ Visual Macro (Ảnh mẫu / OCR / Kịch bản)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [self minimizeToolbar];
+        [LCMacroEngine.shared show];
+    }]];
 
     [alert addAction:[UIAlertAction actionWithTitle:@"Lưu cấu hình" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         [self saveConfiguration];

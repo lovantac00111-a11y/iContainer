@@ -214,6 +214,9 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				AutoClicker.m,
+				MacroMatcher.c,
+				MacroCore.m,
+				MacroEngine.m,
 				XepGach.m,
 				XepGachEngine.c,
 				TriPeaksEngine.c,
