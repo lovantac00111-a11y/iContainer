@@ -84,7 +84,7 @@ static float lcm_evaluate_patch(const float *screenGray,
     double sumT = 0.0;
     double sumTT = 0.0;
     double sumR = 0.0, sumG = 0.0, sumB = 0.0;
-    double sumColorDiff = 0.0;
+    double sumTR = 0.0, sumTG = 0.0, sumTB = 0.0;
 
     for (int ty = 0; ty < th; ty += sampleStep) {
         const float *sRow = screenGray + (size_t)(oy + ty) * (size_t)sw + (size_t)ox;
@@ -97,19 +97,18 @@ static float lcm_evaluate_patch(const float *screenGray,
             sumS += s;
             sumSS += (double)s * (double)s;
             sumST += (double)s * (double)t;
-            if (sampleStep > 1) {
-                sumT += t;
-                sumTT += (double)t * (double)t;
-            }
             const uint8_t *sp = sPxRow + (size_t)tx * 4u;
-            const uint8_t *tp = tPxRow + (size_t)tx * 4u;
             sumR += sp[0];
             sumG += sp[1];
             sumB += sp[2];
-            int dr = (int)sp[0] - (int)tp[0];
-            int dg = (int)sp[1] - (int)tp[1];
-            int db = (int)sp[2] - (int)tp[2];
-            sumColorDiff += (double)(abs(dr) + abs(dg) + abs(db));
+            if (sampleStep > 1) {
+                sumT += t;
+                sumTT += (double)t * (double)t;
+                const uint8_t *tp = tPxRow + (size_t)tx * 4u;
+                sumTR += tp[0];
+                sumTG += tp[1];
+                sumTB += tp[2];
+            }
             count++;
         }
     }
@@ -123,21 +122,30 @@ static float lcm_evaluate_patch(const float *screenGray,
         ? (double)tmplNorm * (double)tmplNorm
         : (sumTT - (double)count * meanT * meanT);
 
-    // Color similarity term in [0, 1]: penalizes same-shape buttons with different color/brightness.
-    double avgAbsDiff = sumColorDiff / ((double)count * 3.0 * 255.0);
+    // Patch-level RGB + opponent chroma fidelity (invariant to 0.5px rescaling shifts,
+    // strongly rejects same-shape / same-luma buttons of different hue such as red vs grey).
     double meanR = sumR / (double)count;
     double meanG = sumG / (double)count;
     double meanB = sumB / (double)count;
-    double meanChannelDiff = (fabs(meanR - tmplMeanR) + fabs(meanG - tmplMeanG) + fabs(meanB - tmplMeanB)) / (3.0 * 255.0);
-    double colorSim = 1.0 - (0.65 * avgAbsDiff + 0.35 * meanChannelDiff);
-    if (colorSim < 0.0) colorSim = 0.0;
+    double mtR = (sampleStep == 1) ? (double)tmplMeanR : (sumTR / (double)count);
+    double mtG = (sampleStep == 1) ? (double)tmplMeanG : (sumTG / (double)count);
+    double mtB = (sampleStep == 1) ? (double)tmplMeanB : (sumTB / (double)count);
+
+    double meanRGBDiff = (fabs(meanR - mtR) + fabs(meanG - mtG) + fabs(meanB - mtB)) / (3.0 * 255.0);
+    double meanChromaDiff = (
+        fabs((meanR - meanG) - (mtR - mtG)) +
+        fabs((meanG - meanB) - (mtG - mtB)) +
+        fabs((meanB - meanR) - (mtB - mtR))
+    ) / (3.0 * 255.0);
+    double colorFactor = 1.0 - 1.2 * meanRGBDiff - 1.4 * meanChromaDiff;
+    if (colorFactor < 0.0) colorFactor = 0.0;
 
     // Flat/solid-color templates have near-zero variance; rely directly on color similarity.
     if (varT < 1e-3) {
         if (varS < 25.0 * (double)count) {
-            return (float)colorSim;
+            return (float)colorFactor;
         }
-        return (float)(colorSim * 0.5);
+        return (float)(colorFactor * 0.5);
     }
     if (varS < 1e-3) {
         return 0.0f;
@@ -150,9 +158,7 @@ static float lcm_evaluate_patch(const float *screenGray,
     if (zncc < 0.0) return 0.0f;
     if (zncc > 1.0) zncc = 1.0;
 
-    // Combine structural correlation (ZNCC) with RGB color fidelity.
-    // If color differs noticeably (e.g. red vs grey button), score drops cleanly below threshold.
-    double combined = zncc * (0.35 + 0.65 * colorSim);
+    double combined = zncc * colorFactor;
     if (combined < 0.0) combined = 0.0;
     if (combined > 1.0) combined = 1.0;
     return (float)combined;
@@ -287,8 +293,9 @@ int LCMFindTemplateRGBA(const uint8_t *screen, int sw, int sh,
     int minDim = tw < th ? tw : th;
     int coarseGridStep = (minDim >= 48) ? 3 : ((minDim >= 16) ? 2 : 1);
     int sampleStep = (minDim >= 40) ? 3 : ((minDim >= 14) ? 2 : 1);
-    float coarseGate = threshold - 0.16f;
+    float coarseGate = threshold - 0.30f;
     if (coarseGate < 0.25f) coarseGate = 0.25f;
+    if (coarseGate > 0.65f) coarseGate = 0.65f;
 
     int effMinDist = minDistancePx > 0 ? minDistancePx : (minDim / 2 > 4 ? minDim / 2 : 4);
     int coarseMergeSq = (effMinDist / 2 > 3 ? effMinDist / 2 : 3);
