@@ -100,9 +100,12 @@ class RefreshHandler: NSObject, RefreshServer {
 
         // launch SideStore if it's not running
         if (sideStorePid <= 0 || getpgid(sideStorePid) <= 0) && launchContinuation == nil {
-            let lcHome = String(cString:getenv("LC_HOME_PATH"))
+            let lcHome = getenv("LC_HOME_PATH").map { String(cString: $0) } ?? NSHomeDirectory()
             let sideStoreHomeURL = URL(fileURLWithPath: lcHome).appendingPathComponent("Documents/SideStore")
-            let bookmarkData = bookmarkForURL(sideStoreHomeURL)!
+            try? FileManager.default.createDirectory(at: sideStoreHomeURL, withIntermediateDirectories: true)
+            guard let bookmarkData = bookmarkForURL(sideStoreHomeURL) else {
+                throw NSError(domain: "SideStore", code: 1, userInfo: [NSLocalizedDescriptionKey: "Không tạo được bookmark thư mục SideStore. Hãy mở SideStore tích hợp ít nhất một lần trước."])
+            }
 
             // start LiveProcess
             let extensionItem = NSExtensionItem()
@@ -196,4 +199,35 @@ class RefreshHandler: NSObject, RefreshServer {
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: identifiers)
     }
     
+}
+
+@available(iOS 17.0, *)
+@objc(LCSideStoreRefreshBridge)
+public final class LCSideStoreRefreshBridge: NSObject {
+    @objc(refreshAllAppsWithProgress:completion:)
+    public static func refreshAllApps(
+        progress: @escaping @Sendable (Double) -> Void,
+        completion: @escaping @Sendable (NSError?) -> Void
+    ) {
+        Task { @MainActor in
+            let taskProgress = Progress(totalUnitCount: 100)
+            let observation = taskProgress.observe(\.fractionCompleted, options: [.new]) { p, _ in
+                let fraction = p.fractionCompleted
+                DispatchQueue.main.async {
+                    progress(fraction)
+                }
+            }
+            defer { observation.invalidate() }
+            do {
+                try await performIntentRefresh(
+                    identifier: "RefreshAllIntent",
+                    mangledTypeName: "9SideStore20RefreshAllAppsIntentV",
+                    intentProgress: taskProgress
+                )
+                completion(nil)
+            } catch {
+                completion(error as NSError)
+            }
+        }
+    }
 }

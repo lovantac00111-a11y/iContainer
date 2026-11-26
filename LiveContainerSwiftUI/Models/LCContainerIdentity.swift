@@ -73,4 +73,24 @@ enum LCContainerIdentity {
         }
         throw error("Không cấp được thư mục mới riêng biệt. Hãy thử lại.")
     }
+
+    /// Returns a relative symlink target when both paths live under `commonRoot`
+    /// so linked assets survive iOS sandbox UUID changes on reinstall/restore.
+    /// Falls back to an absolute path for targets outside `commonRoot`.
+    static func relativeSymlinkDestination(from linkDirectory: URL, to destination: URL, within commonRoot: URL) -> String {
+        let rootComponents = commonRoot.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let fromComponents = linkDirectory.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let toComponents = destination.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        guard fromComponents.starts(with: rootComponents), toComponents.starts(with: rootComponents) else {
+            return destination.path
+        }
+        var shared = 0
+        while shared < fromComponents.count && shared < toComponents.count && fromComponents[shared] == toComponents[shared] {
+            shared += 1
+        }
+        let ups = Array(repeating: "..", count: fromComponents.count - shared)
+        let tail = Array(toComponents.dropFirst(shared))
+        let parts = ups + tail
+        return parts.isEmpty ? "." : parts.joined(separator: "/")
+    }
 }

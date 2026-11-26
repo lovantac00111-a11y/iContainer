@@ -420,11 +420,15 @@ class LCContainer : ObservableObject, Hashable {
             for folder in ["Documents/local", "Library/Preferences", "tmp"] {
                 try fm.createDirectory(at: destination.appendingPathComponent(folder), withIntermediateDirectories: true)
             }
+            let commonRoot = destination.deletingLastPathComponent()
             for asset in assets {
                 let target = destination.appendingPathComponent(asset.path)
-                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                // Link only this asset; new files in the source stay private.
-                try fm.createSymbolicLink(at: target, withDestinationURL: asset.source)
+                let parent = target.deletingLastPathComponent()
+                try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                // Link only this asset via a path relative to the container root so
+                // links survive sandbox UUID relocation; new source files stay private.
+                let linkTarget = LCContainerIdentity.relativeSymlinkDestination(from: parent, to: asset.source, within: commonRoot)
+                try fm.createSymbolicLink(atPath: target.path, withDestinationPath: linkTarget)
             }
 
             try prepareAntLegionResourceMetadata(from: source, at: destination)

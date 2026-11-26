@@ -246,6 +246,7 @@ class AppInfoProvider {
         
         let totalVerticalMargin = Constants.adaptiveWidthVerticalMargin * 2
         let availableHeight = self.safeAreaHeight - totalVerticalMargin
+        guard availableHeight > 0 else { return originalDockWidth }
         
         let maxSafeHeight = availableHeight * Constants.maxHeightRatioOfAvailableArea
         
@@ -333,7 +334,8 @@ class AppInfoProvider {
     }
 
     private var safeAreaHeight: CGFloat {
-        keyWindow!.bounds.height - safeAreaInsets.top - safeAreaInsets.bottom
+        let height = (keyWindow ?? hostingController?.view.window)?.bounds.height ?? 0
+        return max(0, height - safeAreaInsets.top - safeAreaInsets.bottom)
     }
     
     override init() {
@@ -420,9 +422,9 @@ class AppInfoProvider {
     }
 
     private func updateDockFrame(animated: Bool = true) {
-        guard let hostingController = hostingController else { return }
-
-        let screenBounds = keyWindow!.bounds
+        guard let hostingController = hostingController,
+              let screenBounds = (keyWindow ?? hostingController.view.window)?.bounds,
+              !screenBounds.isEmpty else { return }
         let currentDockWidth = self.dockWidth
         
         let dockHeight = calculateTargetDockHeight(forWidth: currentDockWidth)
@@ -592,11 +594,12 @@ class AppInfoProvider {
                 let finalScale = Constants.initialScale
                 hostingController.view.transform = CGAffineTransform(scaleX: finalScale, y: finalScale)
                 // Move off-screen to hide, but keep in view hierarchy
-                let screenBounds = self.keyWindow!.bounds
-                let currentDockWidth = self.dockWidth
-                let targetX = self.calculateTargetX(isDockHidden: true, isOnRightSide: hostingController.view.frame.midX > screenBounds.width / 2, dockWidth: currentDockWidth, screenWidth: screenBounds.width)
-                let targetY = hostingController.view.frame.origin.y // Keep current Y
-                hostingController.view.frame.origin = CGPoint(x: targetX, y: targetY)
+                if let screenBounds = (self.keyWindow ?? hostingController.view.window)?.bounds, !screenBounds.isEmpty {
+                    let currentDockWidth = self.dockWidth
+                    let targetX = self.calculateTargetX(isDockHidden: true, isOnRightSide: hostingController.view.frame.midX > screenBounds.width / 2, dockWidth: currentDockWidth, screenWidth: screenBounds.width)
+                    let targetY = hostingController.view.frame.origin.y // Keep current Y
+                    hostingController.view.frame.origin = CGPoint(x: targetX, y: targetY)
+                }
             } completion: { _ in
                 self.isVisible = false
                 hostingController.view.transform = .identity
@@ -627,7 +630,9 @@ class AppInfoProvider {
     }
 
     func handleSwipeToHideOrShowGesture(for originalFrame: CGRect, translation: CGSize) -> Bool {
-        let screenWidth = keyWindow!.bounds.width
+        guard let screenWidth = (keyWindow ?? hostingController?.view.window)?.bounds.width, screenWidth > 0 else {
+            return false
+        }
         let isOnRightSide = originalFrame.origin.x > screenWidth / 2
         let isSwipingAway = (isOnRightSide && translation.width > 0) || (!isOnRightSide && translation.width < 0)
         
@@ -655,7 +660,9 @@ class AppInfoProvider {
             return false
         }
         
-        let screenWidth = keyWindow!.bounds.width
+        guard let screenWidth = (keyWindow ?? hostingController?.view.window)?.bounds.width, screenWidth > 0 else {
+            return false
+        }
         let isOnRightSide = originalFrame.origin.x > screenWidth / 2
         
         guard !self.isDockHidden else { return false }
@@ -719,8 +726,9 @@ class AppInfoProvider {
             view.isHidden = true
             view.transform = .identity
             let origFrame = view.frame
-            let pipManager = PiPManager.shared!
-            if let decoratedVC = view._viewDelegate(), pipManager.isPiP(withDecoratedVC: decoratedVC) {
+            if let decoratedVC = view._viewDelegate(),
+               let pipManager = PiPManager.shared,
+               pipManager.isPiP(withDecoratedVC: decoratedVC) {
                 pipManager.stopPiP()
             } else {
                 view.transform = CGAffineTransform(scaleX: 0.1, y: 0.1)
@@ -1036,6 +1044,14 @@ public struct MultitaskDockSwiftView: View {
                 dockManager.cancelAutoCollapseTimer()
             }
             .onEnded { value in
+                guard let screenBounds = (dockManager.keyWindow ?? dockManager.hostingController?.view.window)?.bounds,
+                      !screenBounds.isEmpty else {
+                    withAnimation(.spring(response: MultitaskDockManager.Constants.standardAnimationDuration, dampingFraction: MultitaskDockManager.Constants.standardSpringDamping)) {
+                        self.dragOffset = .zero
+                    }
+                    self.isMoving = false
+                    return
+                }
                 self.isMoving = true
 
                 let hcFrame = dockManager.hostingController?.view.frame ?? .zero
@@ -1043,7 +1059,6 @@ public struct MultitaskDockSwiftView: View {
                 let currentPhysicalFrame = hcFrame.offsetBy(dx: self.dragOffset.width, dy: self.dragOffset.height)
                 
                 if dockManager.isPositionChangeGesture(for: hcFrame, translation: value.translation) {
-                    let screenBounds = dockManager.keyWindow!.bounds
                     let targetX = dockManager.calculateTargetX(isDockHidden: false, isOnRightSide: currentPhysicalFrame.midX > screenBounds.width / 2, dockWidth: dockManager.dockWidth, screenWidth: screenBounds.width)
                     
                     let safeAreaInsets = dockManager.safeAreaInsets
@@ -1086,7 +1101,6 @@ public struct MultitaskDockSwiftView: View {
                     return
                 }
                 
-                let screenBounds = dockManager.keyWindow!.bounds
                 let safeAreaInsets = dockManager.safeAreaInsets
                 let dockVerticalMargin = MultitaskDockManager.Constants.dockVerticalMargin
                 let minY = safeAreaInsets.top + dockVerticalMargin

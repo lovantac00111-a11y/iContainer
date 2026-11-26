@@ -9,6 +9,7 @@
 #import <objc/runtime.h>
 #import <math.h>
 #import <stdlib.h>
+#import <string.h>
 
 #define STOP_MODE_INFINITE 0
 #define STOP_MODE_TIMER 1
@@ -686,7 +687,17 @@ static UIWindow *LCContentWindow(NSArray<UIWindow *> *windows, UIWindow *overlay
             if (self.currentTargetIndex % self.targets.count == 0) self.completedCycles++;
         }
 
-        NSInteger delayMs = MAX(20, target.intervalMs);
+        if (self.stopMode == STOP_MODE_CYCLES && self.completedCycles >= self.targetCycles) {
+            [self pauseClicking];
+            return;
+        }
+        if (self.stopMode == STOP_MODE_TIMER &&
+            [NSDate timeIntervalSinceReferenceDate] - self.startTime >= self.timerSeconds) {
+            [self pauseClicking];
+            return;
+        }
+
+        NSInteger delayMs = MAX(10, target.intervalMs);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayMs * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             if (self.isPlaying && generation == self.playbackGeneration) {
                 [self runClickLoop];
@@ -696,6 +707,34 @@ static UIWindow *LCContentWindow(NSArray<UIWindow *> *windows, UIWindow *overlay
 }
 
 #pragma mark - Touch Synthesis Helpers
+
+static BOOL LCIvarHasCGPointEncoding(Ivar ivar) {
+    const char *encoding = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    if (!encoding) return NO;
+    if (strcmp(encoding, @encode(CGPoint)) == 0) return YES;
+    if (strncmp(encoding, "{CGPoint=", 9) != 0) return NO;
+    NSUInteger size = 0;
+    @try {
+        NSGetSizeAndAlignment(encoding, &size, NULL);
+    } @catch (NSException *ignored) {
+        return NO;
+    }
+    return size == sizeof(CGPoint);
+}
+
+static BOOL LCIvarHasNSIntegerEncoding(Ivar ivar) {
+    const char *encoding = ivar ? ivar_getTypeEncoding(ivar) : NULL;
+    if (!encoding) return NO;
+    char code = encoding[0];
+    if (code != 'q' && code != 'Q' && code != 'l' && code != 'L' && code != 'i' && code != 'I') return NO;
+    NSUInteger size = 0;
+    @try {
+        NSGetSizeAndAlignment(encoding, &size, NULL);
+    } @catch (NSException *ignored) {
+        return NO;
+    }
+    return size == sizeof(NSInteger);
+}
 
 static void LCSetTouchLocation(UITouch *touch, CGPoint pointInWindow, UIWindow *window, UIView *view) {
     NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
@@ -717,6 +756,7 @@ static void LCSetTouchLocation(UITouch *touch, CGPoint pointInWindow, UIWindow *
     }
     
     // 3. Set window: try _setWindow: then setWindow:
+    BOOL setWinHandled = NO;
     SEL setWinSel = NSSelectorFromString(@"_setWindow:");
     if (![touch respondsToSelector:setWinSel]) setWinSel = NSSelectorFromString(@"setWindow:");
     if ([touch respondsToSelector:setWinSel]) {
@@ -724,9 +764,11 @@ static void LCSetTouchLocation(UITouch *touch, CGPoint pointInWindow, UIWindow *
         #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
         [touch performSelector:setWinSel withObject:window];
         #pragma clang diagnostic pop
+        setWinHandled = YES;
     }
     
     // 4. Set view: try _setView: then setView:
+    BOOL setViewHandled = NO;
     SEL setViewSel = NSSelectorFromString(@"_setView:");
     if (![touch respondsToSelector:setViewSel]) setViewSel = NSSelectorFromString(@"setView:");
     if ([touch respondsToSelector:setViewSel]) {
@@ -734,29 +776,42 @@ static void LCSetTouchLocation(UITouch *touch, CGPoint pointInWindow, UIWindow *
         #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
         [touch performSelector:setViewSel withObject:view];
         #pragma clang diagnostic pop
+        setViewHandled = YES;
     }
     
+    BOOL setLocHandled = NO;
     SEL setLocSel = NSSelectorFromString(@"_setLocationInWindow:resetPrevious:");
     if ([touch respondsToSelector:setLocSel]) {
         void (*imp)(id, SEL, CGPoint, BOOL) = (void (*)(id, SEL, CGPoint, BOOL))[touch methodForSelector:setLocSel];
         if (imp) {
             imp(touch, setLocSel, pointInWindow, YES);
+            setLocHandled = YES;
         }
     }
     
+    // Fall back to ivar writes only when the private setter is absent, verifying
+    // runtime type encodings so OS layout changes cannot corrupt adjacent fields.
     Class touchCls = [touch class];
-    const char *pointIvars[] = {"_point", "_locationInWindow", "_previousPoint", "_previousLocationInWindow"};
-    for (int i = 0; i < 4; i++) {
-        Ivar ivar = class_getInstanceVariable(touchCls, pointIvars[i]);
-        if (ivar) {
-            ptrdiff_t offset = ivar_getOffset(ivar);
-            *(CGPoint *)((uint8_t *)(__bridge void *)touch + offset) = pointInWindow;
+    if (!setLocHandled) {
+        const char *pointIvars[] = {"_point", "_locationInWindow", "_previousPoint", "_previousLocationInWindow"};
+        for (int i = 0; i < 4; i++) {
+            Ivar ivar = class_getInstanceVariable(touchCls, pointIvars[i]);
+            if (LCIvarHasCGPointEncoding(ivar)) {
+                ptrdiff_t offset = ivar_getOffset(ivar);
+                *(CGPoint *)((uint8_t *)(__bridge void *)touch + offset) = pointInWindow;
+            }
         }
     }
-    Ivar winIvar = class_getInstanceVariable(touchCls, "_window");
-    if (winIvar) object_setIvar(touch, winIvar, window);
-    Ivar viewIvar = class_getInstanceVariable(touchCls, "_view");
-    if (viewIvar) object_setIvar(touch, viewIvar, view);
+    if (!setWinHandled) {
+        Ivar winIvar = class_getInstanceVariable(touchCls, "_window");
+        const char *enc = winIvar ? ivar_getTypeEncoding(winIvar) : NULL;
+        if (enc && enc[0] == '@') object_setIvar(touch, winIvar, window);
+    }
+    if (!setViewHandled) {
+        Ivar viewIvar = class_getInstanceVariable(touchCls, "_view");
+        const char *enc = viewIvar ? ivar_getTypeEncoding(viewIvar) : NULL;
+        if (enc && enc[0] == '@') object_setIvar(touch, viewIvar, view);
+    }
 }
 
 static void LCSetTouchPhase(UITouch *touch, UITouchPhase phase) {
@@ -766,7 +821,7 @@ static void LCSetTouchPhase(UITouch *touch, UITouchPhase phase) {
         ((void (*)(id, SEL, UITouchPhase))[touch methodForSelector:phaseSelector])(touch, phaseSelector, phase);
     } else {
         Ivar phaseIvar = class_getInstanceVariable([touch class], "_phase");
-        if (phaseIvar) {
+        if (LCIvarHasNSIntegerEncoding(phaseIvar)) {
             ptrdiff_t offset = ivar_getOffset(phaseIvar);
             *(NSInteger *)((uint8_t *)(__bridge void *)touch + offset) = phase;
         }
@@ -777,6 +832,38 @@ static void LCSetTouchPhase(UITouch *touch, UITouchPhase phase) {
     if ([touch respondsToSelector:timestampSelector]) {
         ((void (*)(id, SEL, NSTimeInterval))[touch methodForSelector:timestampSelector])(
             touch, timestampSelector, NSProcessInfo.processInfo.systemUptime);
+    }
+}
+
+static BOOL LCEventHasActiveOtherTouches(UIEvent *event, UITouch *syntheticTouch) {
+    for (UITouch *existing in [event allTouches]) {
+        if (existing == syntheticTouch) continue;
+        UITouchPhase phase = existing.phase;
+        if (phase == UITouchPhaseBegan || phase == UITouchPhaseMoved || phase == UITouchPhaseStationary) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void LCRemoveTouchFromEvent(UIEvent *event, UITouch *touch) {
+    if (!event || !touch) return;
+    SEL removeTouchSel = NSSelectorFromString(@"_removeTouch:");
+    if ([event respondsToSelector:removeTouchSel]) {
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [event performSelector:removeTouchSel withObject:touch];
+        #pragma clang diagnostic pop
+        return;
+    }
+    if (!LCEventHasActiveOtherTouches(event, touch)) {
+        SEL clearTouchesSel = NSSelectorFromString(@"_clearTouches");
+        if ([event respondsToSelector:clearTouchesSel]) {
+            #pragma clang diagnostic push
+            #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+            [event performSelector:clearTouchesSel];
+            #pragma clang diagnostic pop
+        }
     }
 }
 
@@ -795,12 +882,18 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         event = [[eventClass alloc] init];
     }
     
-    SEL clearTouchesSel = NSSelectorFromString(@"_clearTouches");
-    if ([event respondsToSelector:clearTouchesSel]) {
-        #pragma clang diagnostic push
-        #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-        [event performSelector:clearTouchesSel];
-        #pragma clang diagnostic pop
+    // Do not wipe active physical touches (e.g. tapping Pause or dragging UI)
+    // from UIKit's shared _touchesEvent singleton.
+    if (!LCEventHasActiveOtherTouches(event, touch)) {
+        SEL clearTouchesSel = NSSelectorFromString(@"_clearTouches");
+        if ([event respondsToSelector:clearTouchesSel]) {
+            #pragma clang diagnostic push
+            #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+            [event performSelector:clearTouchesSel];
+            #pragma clang diagnostic pop
+        }
+    } else if ([[event allTouches] containsObject:touch]) {
+        LCRemoveTouchFromEvent(event, touch);
     }
     
     SEL addTouchSel = NSSelectorFromString(@"_addTouch:forDelayedDelivery:");
@@ -895,7 +988,12 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         LCSetTouchPhase(touch,UITouchPhaseBegan);
         [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)];
     } @catch(NSException *exception) {
-        @try { LCSetTouchPhase(touch,UITouchPhaseCancelled); [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)]; } @catch(NSException *ignored) {}
+        @try {
+            LCSetTouchPhase(touch,UITouchPhaseCancelled);
+            UIEvent *cancelEvent = LCCreateTouchesEventWithTouch(touch);
+            [UIApplication.sharedApplication sendEvent:cancelEvent];
+            LCRemoveTouchFromEvent(cancelEvent, touch);
+        } @catch(NSException *ignored) {}
         completion([NSError errorWithDomain:@"TriPeaks" code:2 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"Không gửi được thao tác bấm."}]); return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
@@ -903,10 +1001,17 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         NSError *error=nil;
         @try {
             LCSetTouchPhase(touch,cancelled ? UITouchPhaseCancelled : UITouchPhaseEnded);
-            [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)];
+            UIEvent *endEvent = LCCreateTouchesEventWithTouch(touch);
+            [UIApplication.sharedApplication sendEvent:endEvent];
+            LCRemoveTouchFromEvent(endEvent, touch);
             if(cancelled) error=[NSError errorWithDomain:@"TriPeaks" code:3 userInfo:@{NSLocalizedDescriptionKey:@"Đã hủy thao tác bấm."}];
         } @catch(NSException *exception) {
-            @try { LCSetTouchPhase(touch,UITouchPhaseCancelled); [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)]; } @catch(NSException *ignored) {}
+            @try {
+                LCSetTouchPhase(touch,UITouchPhaseCancelled);
+                UIEvent *cancelEvent = LCCreateTouchesEventWithTouch(touch);
+                [UIApplication.sharedApplication sendEvent:cancelEvent];
+                LCRemoveTouchFromEvent(cancelEvent, touch);
+            } @catch(NSException *ignored) {}
             error=[NSError errorWithDomain:@"TriPeaks" code:4 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"Không kết thúc được thao tác bấm."}];
         }
         completion(error);
@@ -917,7 +1022,7 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
            duration:(NSTimeInterval)duration shouldCancel:(BOOL (^)(void))shouldCancel
          completion:(void (^)(NSError *error))completion {
     NSAssert(NSThread.isMainThread, @"Synthetic input must run on the main thread");
-    if (!window || !CGRectContainsPoint(window.bounds, start) || !CGRectContainsPoint(window.bounds, end)) {
+    if (!window || window.hidden || shouldCancel() || !CGRectContainsPoint(window.bounds, start) || !CGRectContainsPoint(window.bounds, end)) {
         completion([NSError errorWithDomain:@"XepGach" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Điểm kéo nằm ngoài cửa sổ game."}]);
         return;
     }
@@ -930,14 +1035,16 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
     } @catch (NSException *exception) {
         @try {
             LCSetTouchPhase(touch, UITouchPhaseCancelled);
-            [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)];
+            UIEvent *cancelEvent = LCCreateTouchesEventWithTouch(touch);
+            [UIApplication.sharedApplication sendEvent:cancelEvent];
+            LCRemoveTouchFromEvent(cancelEvent, touch);
         } @catch (NSException *ignored) {}
         completion([NSError errorWithDomain:@"XepGach" code:2 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"Không gửi được thao tác kéo."}]);
         return;
     }
     CGRect originalBounds = window.bounds;
     NSTimeInterval began = NSProcessInfo.processInfo.systemUptime;
-    [NSTimer scheduledTimerWithTimeInterval:1.0/60.0 repeats:YES block:^(NSTimer *timer) {
+    NSTimer *dragTimer = [NSTimer timerWithTimeInterval:1.0/60.0 repeats:YES block:^(NSTimer *timer) {
         BOOL cancelled = shouldCancel() || window.hidden || !CGRectEqualToRect(window.bounds, originalBounds);
         double t = MIN(1, (NSProcessInfo.processInfo.systemUptime-began)/MAX(.2,duration));
         CGPoint point = CGPointMake(start.x+(end.x-start.x)*t, start.y+(end.y-start.y)*t);
@@ -947,8 +1054,10 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
                 [NSException raise:@"XepGachTouch" format:@"iOS không hỗ trợ cập nhật vị trí kéo."];
             ((void (*)(id, SEL, CGPoint, BOOL))[touch methodForSelector:selector])(touch,selector,point,NO);
             LCSetTouchPhase(touch, cancelled ? UITouchPhaseCancelled : (t>=1 ? UITouchPhaseEnded : UITouchPhaseMoved));
-            [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)];
+            UIEvent *moveEvent = LCCreateTouchesEventWithTouch(touch);
+            [UIApplication.sharedApplication sendEvent:moveEvent];
             if (cancelled || t>=1) {
+                LCRemoveTouchFromEvent(moveEvent, touch);
                 [timer invalidate];
                 completion(cancelled ? [NSError errorWithDomain:@"XepGach" code:3 userInfo:@{NSLocalizedDescriptionKey:@"Đã dừng kéo hoặc cửa sổ game thay đổi."}] : nil);
             }
@@ -956,11 +1065,14 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
             [timer invalidate];
             @try {
                 LCSetTouchPhase(touch, UITouchPhaseCancelled);
-                [UIApplication.sharedApplication sendEvent:LCCreateTouchesEventWithTouch(touch)];
+                UIEvent *cancelEvent = LCCreateTouchesEventWithTouch(touch);
+                [UIApplication.sharedApplication sendEvent:cancelEvent];
+                LCRemoveTouchFromEvent(cancelEvent, touch);
             } @catch (NSException *ignored) {}
             completion([NSError errorWithDomain:@"XepGach" code:4 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"Kéo thất bại."}]);
         }
     }];
+    [[NSRunLoop mainRunLoop] addTimer:dragTimer forMode:NSRunLoopCommonModes];
 }
 
 - (void)reportTouchFailure:(NSString *)reason {

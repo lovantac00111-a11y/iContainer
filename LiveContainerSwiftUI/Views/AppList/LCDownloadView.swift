@@ -7,6 +7,7 @@
 
 import SwiftUI
 
+@MainActor
 public final class DownloadHelper : ObservableObject {
     @Published var downloadProgress : Float = 0.0
     @Published var downloadedSize : Int64 = 0
@@ -15,70 +16,55 @@ public final class DownloadHelper : ObservableObject {
     @Published var cancelled = false
     @Published var isMinimized = false
     private var downloadTask: URLSessionDownloadTask?
-    private var continuation: UnsafeContinuation<(), Never>?
+    private var continuation: UnsafeContinuation<Void, Error>?
     private var activeDownloadID: UUID?
     
     func download(url: URL, to: URL) async throws {
-        var ansError: Error? = nil
         let downloadID = UUID()
 
-        try await MainActor.run {
-            guard !isDownloading else {
-                throw NSError(domain: "Download", code: 1, userInfo: [NSLocalizedDescriptionKey: "Đang có một lượt tải. Hãy chờ hoàn tất hoặc hủy lượt tải hiện tại."])
-            }
-            cancelled = false
-            isMinimized = false
-            
-            downloadProgress = 0.0
-            downloadedSize = 0
-            totalSize = 0
-            
-            isDownloading = true
-            activeDownloadID = downloadID
+        guard !isDownloading else {
+            throw NSError(domain: "Download", code: 1, userInfo: [NSLocalizedDescriptionKey: "Đang có một lượt tải. Hãy chờ hoàn tất hoặc hủy lượt tải hiện tại."])
         }
+        cancelled = false
+        isMinimized = false
         
-        await withUnsafeContinuation { c in
+        downloadProgress = 0.0
+        downloadedSize = 0
+        totalSize = 0
+        
+        isDownloading = true
+        activeDownloadID = downloadID
+        
+        try await withUnsafeThrowingContinuation { c in
             continuation = c
             
             let bgConfig = URLSessionConfiguration.background(withIdentifier: "com.livecontainer.download.\(UUID().uuidString)")
-            let session = URLSession(configuration: bgConfig, delegate: DownloadDelegate(progressCallback: { progress, downloaded, total in
-                Task{ await MainActor.run {
-                    guard self.activeDownloadID == downloadID else { return }
+            let delegate = DownloadDelegate(destinationURL: to, progressCallback: { [weak self] progress, downloaded, total in
+                Task { @MainActor in
+                    guard let self, self.activeDownloadID == downloadID else { return }
                     self.downloadProgress = progress
                     self.downloadedSize = downloaded
                     self.totalSize = total
-                }}
-            }, completeCallback: {tempFileURL, error in
-                // Completion and cancellation both run on the main delegate queue.
-                // A cancelled/completed transfer must not resume its continuation again.
-                guard self.activeDownloadID == downloadID, let pending = self.continuation else { return }
-                self.continuation = nil
-                Task{ await MainActor.run {
-                    guard self.activeDownloadID == downloadID else { return }
-                    self.isDownloading = false
-                }}
-                if let error {
-                    print(error)
-                    ansError = error
                 }
-                else if let tempFileURL {
-                    do {
-                        let fm = FileManager.default
-                        print(to)
-                        try fm.moveItem(at: tempFileURL, to: to)
-                    } catch {
-                        ansError = error
+            }, completeCallback: { [weak self] error in
+                Task { @MainActor in
+                    guard let self, self.activeDownloadID == downloadID, let pending = self.continuation else { return }
+                    self.continuation = nil
+                    self.downloadTask = nil
+                    self.activeDownloadID = nil
+                    self.isDownloading = false
+                    if let error {
+                        print(error)
+                        pending.resume(throwing: error)
+                    } else {
+                        pending.resume()
                     }
                 }
-                pending.resume()
-
-            }), delegateQueue: .main)
+            })
+            let session = URLSession(configuration: bgConfig, delegate: delegate, delegateQueue: .main)
 
             downloadTask = session.downloadTask(with: url)
             downloadTask?.resume()
-        }
-        if let ansError {
-            throw ansError
         }
     }
     
@@ -88,6 +74,7 @@ public final class DownloadHelper : ObservableObject {
         activeDownloadID = nil
         cancelled = true
         downloadTask?.cancel()
+        downloadTask = nil
         isDownloading = false
         pending?.resume()
     }
@@ -200,18 +187,21 @@ public struct DownloadAlertModifier: ViewModifier {
 
 class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
     private var completed = false
+    let destinationURL: URL
+    let progressCallback: @Sendable (Float, Int64, Int64) -> Void
+    let completeCallback: @Sendable (Error?) -> Void
 
-    private func finish(_ session: URLSession, location: URL?, error: Error?) {
+    private func finish(_ session: URLSession, error: Error?) {
         guard !completed else { return }
         completed = true
-        completeCallback(location, error)
+        completeCallback(error)
         session.finishTasksAndInvalidate()
     }
-    let progressCallback: (Float, Int64, Int64) -> Void
-    let completeCallback: (URL?, Error?) -> Void
 
-    init(progressCallback: @escaping (Float, Int64, Int64) -> Void,
-         completeCallback: @escaping (URL?, Error?) -> Void) {
+    init(destinationURL: URL,
+         progressCallback: @escaping @Sendable (Float, Int64, Int64) -> Void,
+         completeCallback: @escaping @Sendable (Error?) -> Void) {
+        self.destinationURL = destinationURL
         self.progressCallback = progressCallback
         self.completeCallback = completeCallback
     }
@@ -227,22 +217,27 @@ class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
 
             // Check if the status code is in the 2xx range
             if (200...299).contains(statusCode) {
-                finish(session, location: location, error: nil)
+                do {
+                    let fm = FileManager.default
+                    if fm.fileExists(atPath: destinationURL.path) {
+                        try fm.removeItem(at: destinationURL)
+                    }
+                    try fm.moveItem(at: location, to: destinationURL)
+                    finish(session, error: nil)
+                } catch {
+                    finish(session, error: error)
+                }
             } else {
-                finish(session, location: nil, error: NSError(domain: "Download", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(statusCode): \(downloadTask.originalRequest?.url?.absoluteString ?? "")"]))
+                finish(session, error: NSError(domain: "Download", code: statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(statusCode): \(downloadTask.originalRequest?.url?.absoluteString ?? "")"]))
             }
         } else {
-            finish(session, location: nil, error: NSError(domain: "Download", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid response"]))
+            finish(session, error: NSError(domain: "Download", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid response"]))
         }
-        
-
     }
     
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
-            finish(session, location: nil, error: error)
-        } else {
-
+            finish(session, error: error)
         }
     }
 }

@@ -52,4 +52,24 @@ try LCContainerIdentity.createExclusiveDirectory(at: privateRoot.appendingPathCo
 expectFailure {
     _ = try LCContainerIdentity.reserveDirectory(in: privateRoot, otherRoots: [], registered: []) { repeatedlyOccupied }
 }
-print("PASS: duplicate names, Keychain isolation, exclusive directory allocation, cross-root collisions, broken symlinks, no overwrite")
+
+let sandboxA = scratch.appendingPathComponent("SandboxA")
+let sandboxB = scratch.appendingPathComponent("SandboxB")
+let dataRootA = sandboxA.appendingPathComponent("Data/Application")
+let srcAsset = dataRootA.appendingPathComponent("SRC-UUID/Documents/ABAsset/test.assetbundles")
+let dstAssetDir = dataRootA.appendingPathComponent("DST-UUID/Documents/ABAsset")
+try fm.createDirectory(at: srcAsset.deletingLastPathComponent(), withIntermediateDirectories: true)
+try fm.createDirectory(at: dstAssetDir, withIntermediateDirectories: true)
+try Data("ASSET_PAYLOAD".utf8).write(to: srcAsset)
+let relTarget = LCContainerIdentity.relativeSymlinkDestination(from: dstAssetDir, to: srcAsset, within: dataRootA)
+assert(relTarget == "../../../SRC-UUID/Documents/ABAsset/test.assetbundles")
+let linkInA = dstAssetDir.appendingPathComponent("test.assetbundles")
+try fm.createSymbolicLink(atPath: linkInA.path, withDestinationPath: relTarget)
+try fm.moveItem(at: sandboxA, to: sandboxB)
+let linkInB = sandboxB.appendingPathComponent("Data/Application/DST-UUID/Documents/ABAsset/test.assetbundles")
+let relocatedPayload = try Data(contentsOf: linkInB.resolvingSymlinksInPath())
+assert(relocatedPayload == Data("ASSET_PAYLOAD".utf8))
+let outsideTarget = LCContainerIdentity.relativeSymlinkDestination(from: linkInB.deletingLastPathComponent(), to: marker, within: sandboxB.appendingPathComponent("Data/Application"))
+assert(outsideTarget == marker.path)
+
+print("PASS: duplicate names, Keychain isolation, exclusive directory allocation, cross-root collisions, broken symlinks, no overwrite, relocatable relative symlinks")

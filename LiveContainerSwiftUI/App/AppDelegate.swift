@@ -30,6 +30,11 @@ import Intents
             LCUtils.appGroupUserDefault.removeObject(forKey: "symbolOffsetCache")
             LCUtils.appGroupUserDefault.setValue(UIDevice.current.buildVersion, forKey: "LCLastIOSBuildVersion")
         }
+
+        LCAutoRefreshManager.registerBackgroundTask()
+        Task { @MainActor in
+            LCAutoRefreshManager.shared.reschedule()
+        }
         
         return true
     }
@@ -63,6 +68,7 @@ class SceneDelegate: NSObject, UIWindowSceneDelegate, ObservableObject { // Make
                 ?? scene.windows.first { $0.windowLevel == .normal }
         }
         LCHostPiPManager.shared.hostBecameActive(window: window)
+        LCAutoRefreshManager.shared.handleForegroundActive()
     }
 
     func sceneDidDisconnect(_ scene: UIScene) {

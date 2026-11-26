@@ -53,6 +53,7 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
     private var possibleObservation: NSKeyValueObservation?
     private var startTask: Task<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
+    private var stopTimeoutTask: Task<Void, Never>?
     private var hasRequestedStart = false
     private var movedHostView = false
     private weak var automaticWindow: UIWindow?
@@ -100,9 +101,10 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
                 isRestoringInterface = true
                 restoreHostView()
             }
-            if !isStopping {
+            if !isStopping, let pip = controller {
                 isStopping = true
-                controller?.stopPictureInPicture()
+                installStopTimeout(pip)
+                pip.stopPictureInPicture()
             }
         } else {
             armAutomaticPiP()
@@ -425,6 +427,16 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         }
     }
 
+    private func installStopTimeout(_ pip: AVPictureInPictureController) {
+        stopTimeoutTask?.cancel()
+        stopTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, let self, self.controller === pip, self.isStopping else { return }
+            self.clear()
+            self.scheduleAutomaticPreparation()
+        }
+    }
+
     @objc private func restoreTapped() { stop() }
 
     func stop() {
@@ -432,9 +444,10 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         rearmTask?.cancel()
         controller?.canStartPictureInPictureAutomaticallyFromInline = false
         if controller?.isPictureInPictureActive == true {
-            if !isStopping {
+            if !isStopping, let pip = controller {
                 isStopping = true
-                controller?.stopPictureInPicture()
+                installStopTimeout(pip)
+                pip.stopPictureInPicture()
             }
         }
         else { clear() }
@@ -454,6 +467,8 @@ final class LCHostPiPManager: NSObject, ObservableObject, AVPictureInPictureCont
         startTask = nil
         timeoutTask?.cancel()
         timeoutTask = nil
+        stopTimeoutTask?.cancel()
+        stopTimeoutTask = nil
         possibleObservation = nil
         controller?.delegate = nil
         controller = nil

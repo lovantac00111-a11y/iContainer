@@ -31,9 +31,10 @@ static NSString *LCTPRankName(int rank) {
 }
 
 @interface XGOverlayWindow : UIWindow
+@property(nonatomic,assign) BOOL allowsTextInput;
 @end
 @implementation XGOverlayWindow
-- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeKeyWindow { return self.allowsTextInput; }
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit=[super hitTest:point withEvent:event];
     return hit==self || hit==self.rootViewController.view ? nil : hit;
@@ -125,6 +126,8 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
 @property(nonatomic,copy) NSString *cardStopMessage;
 @property(nonatomic,readonly) BOOL symbolSortMode,tripleMatchMode;
 @property(nonatomic) XGToolMode toolMode;
+@property(nonatomic,strong) UIAlertController *inputAlert;
+@property(nonatomic,weak) UIWindow *windowBeforeInput;
 @end
 
 @implementation LCXepGach
@@ -392,8 +395,26 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
 }
 - (void)minimize { if(self.cardMode) return; self.panel.hidden=YES; self.bubble.hidden=NO; }
 - (void)expand { self.panel.hidden=NO; self.bubble.hidden=YES; }
+- (void)endOffsetInputForAlert:(UIAlertController *)alert {
+    if(!alert || alert!=self.inputAlert) return;
+    XGOverlayWindow *overlay=self.overlay;
+    BOOL restoreKeyWindow=overlay.isKeyWindow;
+    [alert.viewIfLoaded endEditing:YES];
+    UIWindow *window=self.windowBeforeInput;
+    self.inputAlert=nil;
+    self.windowBeforeInput=nil;
+    overlay.allowsTextInput=NO;
+    if(!restoreKeyWindow) return;
+    if(!window || window.hidden || window.windowScene!=overlay.windowScene) window=self.gameWindow;
+    if(window && window.canBecomeKeyWindow) {
+        if(!window.isKeyWindow) [window makeKeyWindow];
+    } else if(overlay.isKeyWindow) {
+        [overlay resignKeyWindow];
+    }
+}
 - (void)stop { [self stopWithMessage:@"Đã dừng."]; }
 - (void)stopWithMessage:(NSString *)message {
+    [self endOffsetInputForAlert:self.inputAlert];
     self.cardStopMessage=message;self.cardWindowRecoveryPending=NO;
     TPWindowRecoveryCancel(&_cardWindowRecovery);
     self.cardDialogFrame=nil;
@@ -427,7 +448,12 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
     [self.cardFrames removeFromSuperview]; self.cardFrames=nil;
     self.cardFrameLayers=nil;
     if(self.cardMode) { [self.panel removeFromSuperview]; self.panel=nil; }
-    [self stop]; [self dismissPreview]; self.overlay.hidden=YES;
+    UIAlertController *shownInput=self.inputAlert;
+    [self stop]; [self dismissPreview];
+    if(shownInput && self.overlay.rootViewController.presentedViewController==shownInput) {
+        [self.overlay.rootViewController dismissViewControllerAnimated:NO completion:nil];
+    }
+    self.overlay.hidden=YES;
     [LCAutoClicker.shared setExternalAutomationActive:NO];
     self.captureGeneration++;
     if(self.capturing && !self.directCapture) [RPScreenRecorder.sharedRecorder stopCaptureWithHandler:^(NSError *error) {}];
@@ -608,7 +634,9 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
             NSTimeInterval delay=.25-(now-self.lastDirectCapture);
             if(delay>0) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-                    if(generation==self.generation && session==self.captureGeneration && !self.overlay.hidden) [self snapshot:completion];
+                    if(generation!=self.generation) return;
+                    if(session!=self.captureGeneration || self.overlay.hidden) { completion(nil); return; }
+                    [self snapshot:completion];
                 });
                 return;
             }
@@ -619,7 +647,8 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
                 @autoreleasepool {
                     XGSnapshot *frame=[self frameFromGameImage:shot cards:YES timestamp:timestamp];
                     dispatch_async(dispatch_get_main_queue(),^{
-                        if(generation!=self.generation || session!=self.captureGeneration || self.overlay.hidden) return;
+                        if(generation!=self.generation) return;
+                        if(session!=self.captureGeneration || self.overlay.hidden) { completion(nil); return; }
                         self.latest=frame;
                         self.captureError=frame ? nil : @"Ảnh cửa sổ game trống. Hãy mở lại tiện ích khi game đang hiển thị.";
                         self.panel.hidden=NO;
@@ -659,8 +688,11 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
             XGSnapshot *fallback=[self captureGameWindow];
             if(fallback && !self.capturing && !self.captureStarting) { self.capturing=YES; self.directCapture=YES; }
             self.captureError=fallback ? nil : (self.captureError ?: @"Chưa nhận được khung hình game. Mở game trên màn hình, đóng PiP rồi bấm Lấy ảnh game lại.");
-            self.panel.hidden=NO; self.bubble.hidden=YES; completion(fallback);
-            self.cardFrames.hidden=NO;
+            if(!self.overlay.hidden) {
+                self.panel.hidden=NO; self.bubble.hidden=YES;
+                self.cardFrames.hidden=NO;
+            }
+            completion(self.overlay.hidden ? nil : fallback);
         }
     });
 }
@@ -816,15 +848,32 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         return;
     }
     if(!self.calibrated) { self.status.text=@"Căn vùng trước khi chỉnh độ lệch kéo."; return; }
+    if(self.overlay.rootViewController.presentedViewController) return;
     UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"Độ lệch khi kéo" message:@"Số ô ngón tay nằm dưới ô gạch đang giữ. Nếu thả bị lệch, chỉnh giá trị này rồi thử lại." preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *text) { text.keyboardType=UIKeyboardTypeNumbersAndPunctuation; text.text=[NSString stringWithFormat:@"%.2f",self.dragOffset]; }];
+    __weak UIAlertController *weakAlert=alert;
     [alert addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSScanner *scanner=[NSScanner scannerWithString:alert.textFields.firstObject.text ?: @""]; double value;
+        UIAlertController *current=weakAlert;
+        NSString *raw=current.textFields.firstObject.text ?: @"";
+        [self endOffsetInputForAlert:current];
+        NSScanner *scanner=[NSScanner scannerWithString:raw]; double value;
         if([scanner scanDouble:&value] && scanner.isAtEnd && isfinite(value) && fabs(value)<=4) { self.dragOffset=value; [self saveConfiguration]; }
         else self.status.text=@"Nhập số từ -4 đến 4.";
     }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
-    [self.overlay.rootViewController presentViewController:alert animated:YES completion:nil];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        [self endOffsetInputForAlert:weakAlert];
+    }]];
+    self.windowBeforeInput=self.gameWindow;
+    self.inputAlert=alert;
+    self.overlay.allowsTextInput=YES;
+    [self.overlay makeKeyWindow];
+    UITextField *input=alert.textFields.firstObject;
+    [self.overlay.rootViewController presentViewController:alert animated:YES completion:^{
+        if(self.inputAlert==alert && !self.overlay.hidden && input.window==self.overlay) {
+            if(!self.overlay.isKeyWindow) [self.overlay makeKeyWindow];
+            [input becomeFirstResponder];
+        }
+    }];
 }
 - (void)toggleRun {
     if(self.running) { [self stop]; return; }
@@ -973,7 +1022,8 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
             next=(SSCatalogue){0};valid=SSRecognize(frame.pixels.bytes,(int)frame.width,(int)frame.height,&next,&scan);reset=valid;
         }
         dispatch_async(dispatch_get_main_queue(),^{
-            if(generation!=self.generation || !self.symbolSortMode || self.overlay.hidden) return;
+            if(generation!=self.generation) return;
+            if(!self.symbolSortMode || self.overlay.hidden) { completion(NO); return; }
             if(valid) {
                 if(reset) SSMemoryReset(&self->_symbolMemory);
                 self->_symbolCatalogue=next;self->_symbolScan=scan;self->_symbolHasScan=YES;[self renderCardFrames];
@@ -1089,7 +1139,8 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         TMScan scan;
         BOOL valid=TMRecognize(frame.pixels.bytes,(int)frame.width,(int)frame.height,&next,&scan);
         dispatch_async(dispatch_get_main_queue(),^{
-            if(generation!=self.generation || !self.tripleMatchMode || self.overlay.hidden) return;
+            if(generation!=self.generation) return;
+            if(!self.tripleMatchMode || self.overlay.hidden) { completion(NO); return; }
             self->_tripleHasScan=valid;
             if(valid) {
                 self->_tripleCatalogue=next;
@@ -1155,6 +1206,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         [self readCurrentTripleScan:generation completion:^(BOOL valid) {
             BOOL moved=valid && TMTapConfirmed(before.bytes,&self->_tripleScan,index);
             if(moved && previous.length==sizeof(TMScan) && TMScanMatches(previous.bytes,&self->_tripleScan)) {
+                TPAutoRetryConfirmClick(&self->_cardRetry);
                 NSData *current=[NSData dataWithBytes:&self->_tripleScan length:sizeof(TMScan)];
                 [self nextTripleTurn:generation previous:current attempts:12];
                 return;
@@ -1173,7 +1225,9 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
 
 - (void)startCardAuto {
     if(self.running || self.cardRestartPending) return;
-    [self stopWithMessage:self.symbolSortMode ? @"Đang tự quét các ống và hình…" : @"Đang tự quét và căn vùng bài…"];
+    NSString *startMessage=self.tripleMatchMode ? @"Gom 3 · Đang tự quét bàn và khay…" :
+        (self.symbolSortMode ? @"Đang tự quét các ống và hình…" : @"Đang tự quét và căn vùng bài…");
+    [self stopWithMessage:startMessage];
     self.cardStopMessage=nil;
     if(self.symbolSortMode) {_symbolCatalogue=(SSCatalogue){0};_symbolHasScan=NO;SSMemoryReset(&_symbolMemory);}
     if(self.tripleMatchMode) { _tripleCatalogue=(TMCatalogue){0}; _tripleHasScan=NO; }
@@ -1403,7 +1457,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         completion(nil,[NSError errorWithDomain:@"TriPeaks" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Ảnh chưa khớp kích thước cửa sổ game. Chờ giao diện ổn định rồi thử lại."}]); return;
     }
     NSUInteger requestGeneration=self.generation;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+    dispatch_async(self.imageProcessingQueue,^{
         NSError *error=nil;
         TPLayout detected={0}; TPScan *scan=nil;
         CGRect board=CGRectZero,target=CGRectZero,stock=CGRectZero; CGSize size=CGSizeZero; CGPoint stockPoint=CGPointZero;
@@ -1417,7 +1471,8 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
                 boardArea:board targetArea:target cardSize:size error:&error];
         } else error=[NSError errorWithDomain:@"TriPeaks" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Chưa thấy bàn bài và lá mục tiêu. Mở ván bài, đóng hướng dẫn rồi thử lại."}];
         dispatch_async(dispatch_get_main_queue(),^{
-            if(requestGeneration!=self.generation || !self.cardMode || self.overlay.hidden) return;
+            if(requestGeneration!=self.generation) return;
+            if(!self.cardMode || self.overlay.hidden) { completion(nil,nil); return; }
             self.cardBoardArea=board; self.targetCardArea=target; self.stockArea=stock;
             self.stockPoint=stockPoint; self.cardSize=size; self.calibrated=scan!=nil;
             self.cardScan=scan; [self renderCardFrames];

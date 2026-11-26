@@ -62,21 +62,25 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     
     [MultitaskDockManager.shared addRunningApp:windowName appUUID:dataUUID view:self.view];
     
+    __weak typeof(self) weakSelf = self;
     NSArray *menuItems = @[
         [UIAction actionWithTitle:@"lc.multitask.copyPid".loc image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction * _Nonnull action) {
-            UIPasteboard.generalPasteboard.string = @(self.appSceneVC.pid).stringValue;
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            UIPasteboard.generalPasteboard.string = @(strongSelf.appSceneVC.pid).stringValue;
         }],
         [UIAction actionWithTitle:@"lc.multitask.enablePip".loc image:[UIImage systemImageNamed:@"pip.enter"] identifier:nil handler:^(UIAction * _Nonnull action) {
-            if ([PiPManager.shared isPiPWithVC:self.appSceneVC]) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if ([PiPManager.shared isPiPWithVC:strongSelf.appSceneVC]) {
                 [PiPManager.shared stopPiP];
             } else {
-                [PiPManager.shared startPiPWithVC:self.appSceneVC];
+                [PiPManager.shared startPiPWithVC:strongSelf.appSceneVC];
             }
         }]
     ];
     
 
-    __weak typeof(self) weakSelf = self;
     UIDeferredMenuElement *windowMenu = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^completion)(NSArray<UIMenuElement *> *)) {
         if(!weakSelf.appSceneVC.isAppRunning) {
             completion(@[]);
@@ -245,7 +249,7 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
     
     CGRect contentFrame = CGRectMake(0, 0, self.view.frame.size.width, self.view.frame.size.height - navBarHeight);
     UIView *fixedPositionContentView = [[UIView alloc] initWithFrame:contentFrame];
-    self.contentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    fixedPositionContentView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     if([NSUserDefaults.lcSharedDefaults boolForKey:@"LCMultitaskBottomWindowBar"]) {
         [self.view insertArrangedSubview:fixedPositionContentView atIndex:0];
     } else {
@@ -398,10 +402,12 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
         [dock removeRunningApp:self.dataUUID];
         
         self.view.layer.masksToBounds = NO;
+        [self willMoveToParentViewController:nil];
         [UIView transitionWithView:self.view duration:0.4 options:UIViewAnimationOptionTransitionCurlUp animations:^{
             self.view.hidden = YES;
         } completion:^(BOOL b){
             [self.view removeFromSuperview];
+            [self removeFromParentViewController];
         }];
         
         if(skipTerminationScreen) {
@@ -487,25 +493,30 @@ static CGSize LCWindowSizeForWidth(CGFloat width, CGSize availableSize, CGFloat 
         [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
         return;
     }
-    [self.view layoutIfNeeded];
-    [UIView animateWithDuration:0.3 animations:^{
-        BOOL bottomWindowBar = [change[NSKeyValueChangeNewKey] boolValue];
-        if(bottomWindowBar) {
-            [self.view addArrangedSubview:self.navigationBar];
-        } else {
-            [self.view insertArrangedSubview:self.navigationBar atIndex:0];
-        }
-        
-        [self updateVerticalConstraints];
-        [self updateWindowControls];
-        
-        if(_isMaximized) {
-            [self.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
-                [self updateMaximizedFrameWithSettings:settings];
-            }];
-        }
-        [self.view layoutIfNeeded];
-    }];
+    BOOL bottomWindowBar = [change[NSKeyValueChangeNewKey] boolValue];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf.view layoutIfNeeded];
+        [UIView animateWithDuration:0.3 animations:^{
+            if(bottomWindowBar) {
+                [strongSelf.view addArrangedSubview:strongSelf.navigationBar];
+            } else {
+                [strongSelf.view insertArrangedSubview:strongSelf.navigationBar atIndex:0];
+            }
+            
+            [strongSelf updateVerticalConstraints];
+            [strongSelf updateWindowControls];
+            
+            if(strongSelf->_isMaximized) {
+                [strongSelf.appSceneVC updateSettingsWithBlock:^(UIMutableApplicationSceneSettings *settings) {
+                    [strongSelf updateMaximizedFrameWithSettings:settings];
+                }];
+            }
+            [strongSelf.view layoutIfNeeded];
+        }];
+    });
 }
 
 - (void)moveWindow:(UIPanGestureRecognizer*)sender {

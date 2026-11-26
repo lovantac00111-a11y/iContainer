@@ -9,6 +9,7 @@
 #import "DecoratedAppSceneViewController.h"
 #import "../LiveContainer/utils.h"
 #import "LiveContainerSwiftUI-Swift.h"
+#import <math.h>
 
 API_AVAILABLE(ios(16.0))
 @interface PiPManager()
@@ -19,6 +20,7 @@ API_AVAILABLE(ios(16.0))
 @property(nonatomic) BOOL startingPiP;
 @property(nonatomic) NSUInteger startGeneration;
 @property(nonatomic) BOOL movedContent;
+@property(nonatomic, weak) CALayer *observedPiPLayer;
 @end
 
 
@@ -53,10 +55,31 @@ static PiPManager* sharedInstance = nil;
 }
 
 - (instancetype)init {
-    NSError* error = nil;
-    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&error];
-    [[AVAudioSession sharedInstance] setActive:YES withOptions:1 error:&error];
+    self = [super init];
+    if (self) {
+        NSError* error = nil;
+        [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:&error];
+        [[AVAudioSession sharedInstance] setActive:YES withOptions:1 error:&error];
+    }
     return self;
+}
+
+- (void)dealloc {
+    [self stopObservingPiPLayerBounds];
+}
+
+- (void)startObservingPiPLayerBounds:(CALayer *)layer {
+    if (!layer || self.observedPiPLayer == layer) return;
+    [self stopObservingPiPLayerBounds];
+    [layer addObserver:self forKeyPath:@"bounds" options:NSKeyValueObservingOptionNew context:NULL];
+    self.observedPiPLayer = layer;
+}
+
+- (void)stopObservingPiPLayerBounds {
+    CALayer *layer = self.observedPiPLayer;
+    if (!layer) return;
+    [layer removeObserver:self forKeyPath:@"bounds"];
+    self.observedPiPLayer = nil;
 }
 
 - (void)startPiPWithVC:(AppSceneViewController*)vc {
@@ -137,10 +160,7 @@ static PiPManager* sharedInstance = nil;
         self.displayingVC.contentView.frame = CGRectMake(0, 0, self.displayingVC.view.bounds.size.width, self.displayingVC.view.bounds.size.height);
     }
     [self.pipVideoCallViewController.view addSubview:self.pipVideoCallContentView];
-    [self.pipVideoCallViewController.view.layer addObserver:self
-                                forKeyPath:@"bounds"
-                                   options:NSKeyValueObservingOptionNew
-                                   context:NULL];
+    [self startObservingPiPLayerBounds:self.pipVideoCallViewController.view.layer];
     self.pipVideoCallViewController.preferredContentSize = self.displayingVC.view.bounds.size;
     [self.displayingVC setBackgroundNotificationEnabled:false];
     self.displayingVC.shouldIgnoreSceneUpdates = YES;
@@ -165,7 +185,7 @@ static PiPManager* sharedInstance = nil;
     ++self.startGeneration;
     self.pipController.canStartPictureInPictureAutomaticallyFromInline = NO;
     if (self.movedContent) {
-        [self.pipVideoCallViewController.view.layer removeObserver:self forKeyPath:@"bounds"];
+        [self stopObservingPiPLayerBounds];
         self.movedContent = NO;
         self.displayingVC.shouldIgnoreSceneUpdates = NO;
         [self.displayingDecoratedVC unminimizeWindowPiP];
@@ -193,9 +213,22 @@ static PiPManager* sharedInstance = nil;
 }
 
 - (void)observeValueForKeyPath:(NSString*)keyPath ofObject:(NSObject*)object change:(NSDictionary<NSString *,id> *) change context:(void *) context {
-    CGRect rect = [change[@"new"] CGRectValue];
-    CGFloat scale = self.displayingVC.usesHostingControllerAPI ? self.displayingVC.scaleRatio : 1;
-    CGAffineTransform transform1 = CGAffineTransformScale(CGAffineTransformIdentity, rect.size.width / self.displayingVC.contentView.bounds.size.width/scale,rect.size.height /self.displayingVC.contentView.bounds.size.height/scale);
+    if (![keyPath isEqualToString:@"bounds"]) {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        return;
+    }
+    CGRect rect = [change[NSKeyValueChangeNewKey] CGRectValue];
+    CGSize contentSize = self.displayingVC.contentView.bounds.size;
+    CGFloat scale = self.displayingVC.usesHostingControllerAPI ? self.displayingVC.scaleRatio : 1.0;
+    if (contentSize.width <= 0 || contentSize.height <= 0 || scale <= 0 ||
+        !isfinite(rect.size.width) || !isfinite(rect.size.height)) {
+        return;
+    }
+    CGAffineTransform transform1 = CGAffineTransformScale(
+        CGAffineTransformIdentity,
+        rect.size.width / contentSize.width / scale,
+        rect.size.height / contentSize.height / scale
+    );
     self.pipVideoCallContentView.transform = transform1;
 }
 

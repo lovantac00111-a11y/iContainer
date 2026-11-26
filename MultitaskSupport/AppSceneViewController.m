@@ -302,7 +302,8 @@ static BOOL LCHostPiPBackgroundEnabled;
     self.contentView.layer.anchorPoint = CGPointMake(0, 0);
     self.contentView.layer.position = CGPointMake(0, 0);
     
-    [self.view.window.windowScene _registerSettingsDiffActionArray:@[self] forKey:self.sceneID];
+    self.hostScene = self.view.window.windowScene;
+    [self.hostScene _registerSettingsDiffActionArray:@[self] forKey:self.sceneID];
     if (!LCHostPiPScenes) LCHostPiPScenes = [NSHashTable weakObjectsHashTable];
     [LCHostPiPScenes addObject:self];
     [self publishAutomationPiPState:NO];
@@ -432,6 +433,10 @@ static BOOL LCHostPiPBackgroundEnabled;
         [LCHostPiPScenes removeObject:self];
         [self publishAutomationPiPState:NO];
         if(self.sceneID) {
+            if(self.hostScene) {
+                [self.hostScene _unregisterSettingsDiffActionArrayForKey:self.sceneID];
+                self.hostScene = nil;
+            }
             [[PrivClass(FBSceneManager) sharedInstance] destroyScene:self.sceneID withTransitionContext:nil];
         }
         if(self.usesHostingControllerAPI) {
@@ -478,8 +483,9 @@ static BOOL LCHostPiPBackgroundEnabled;
     // Host PiP reparents the entire host hierarchy. A temporary detach is not
     // a closed guest window; retain its delegate and scene registration.
     if(!newWindow && !self.hostPiPBackgroundHeld) {
-        if(self.sceneID) {
-            [self.view.window.windowScene _unregisterSettingsDiffActionArrayForKey:self.sceneID];
+        if(self.sceneID && self.hostScene) {
+            [self.hostScene _unregisterSettingsDiffActionArrayForKey:self.sceneID];
+            self.hostScene = nil;
         }
         self.delegate = nil;
     }

@@ -261,7 +261,7 @@ bool SSRecognizeWithDiagnostics(const uint8_t *rgba,int width,int height,SSCatal
     }
     // Resampling can attenuate thin white outlines below 190. Keep the same
     // shape confidence and four-per-symbol checks at each nearby threshold.
-    // Two successful fallback readings must agree; guesses never reach taps.
+    // Conflicting fallback readings are rejected; guesses never reach taps.
     bool found=false;SSCatalogue accepted={0};SSScan acceptedScan={0};SSImageDiagnostics acceptedReport={0};
     const int thresholds[2]={185,180};
     for(int i=0;i<2;i++) {
