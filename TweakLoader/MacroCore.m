@@ -600,6 +600,8 @@ static LCMacroFrame *LCMBuildFrameFromCGImage(CGImageRef cgImage, NSTimeInterval
 }
 
 - (nullable NSMutableDictionary *)saveTemplateImage:(UIImage *)image
+                                          fullImage:(nullable UIImage *)fullImage
+                                           cropRect:(CGRect)cropRect
                                                name:(NSString *)name
                                           threshold:(float)threshold
                                        captureWidth:(NSInteger)capW
@@ -616,6 +618,13 @@ static LCMacroFrame *LCMBuildFrameFromCGImage(CGImageRef cgImage, NSTimeInterval
     if (![png writeToURL:fileURL options:NSDataWritingAtomic error:error]) {
         return nil;
     }
+    if (fullImage) {
+        NSData *fullPng = UIImagePNGRepresentation(fullImage);
+        if (fullPng) {
+            NSURL *fullURL = [[self templatesDirectoryURL] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@_full.png", tid]];
+            [fullPng writeToURL:fullURL options:NSDataWritingAtomic error:nil];
+        }
+    }
 
     NSInteger imgW = image.CGImage ? (NSInteger)CGImageGetWidth(image.CGImage) : (NSInteger)image.size.width;
     NSInteger imgH = image.CGImage ? (NSInteger)CGImageGetHeight(image.CGImage) : (NSInteger)image.size.height;
@@ -627,6 +636,7 @@ static LCMacroFrame *LCMBuildFrameFromCGImage(CGImageRef cgImage, NSTimeInterval
         @"height": @(imgH),
         @"captureWidth": @(capW),
         @"captureHeight": @(capH),
+        @"cropRect": [LCMacroStore dictionaryFromRect:cropRect],
         @"createdAt": @((long long)([[NSDate date] timeIntervalSince1970] * 1000.0))
     } mutableCopy];
     self.templates[tid] = meta;
@@ -637,13 +647,58 @@ static LCMacroFrame *LCMBuildFrameFromCGImage(CGImageRef cgImage, NSTimeInterval
     return meta;
 }
 
+- (BOOL)updateTemplateId:(NSString *)templateId
+            croppedImage:(UIImage *)croppedImage
+               fullImage:(nullable UIImage *)fullImage
+                cropRect:(CGRect)cropRect
+            captureWidth:(NSInteger)capW
+           captureHeight:(NSInteger)capH
+                   error:(NSError * _Nullable * _Nullable)error {
+    NSString *safe = LCMSanitizeId(templateId);
+    NSMutableDictionary *meta = safe.length ? self.templates[safe] : nil;
+    if (!meta) {
+        if (error) *error = [NSError errorWithDomain:@"LCMacroStore" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Không tìm thấy ảnh mẫu để cập nhật."}];
+        return NO;
+    }
+    NSData *png = UIImagePNGRepresentation(croppedImage);
+    if (!png) {
+        if (error) *error = [NSError errorWithDomain:@"LCMacroStore" code:3 userInfo:@{NSLocalizedDescriptionKey: @"Không nén được ảnh cắt sang PNG."}];
+        return NO;
+    }
+    [self ensureDirectories];
+    NSURL *fileURL = [[self templatesDirectoryURL] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.png", safe]];
+    if (![png writeToURL:fileURL options:NSDataWritingAtomic error:error]) {
+        return NO;
+    }
+    if (fullImage) {
+        NSData *fullPng = UIImagePNGRepresentation(fullImage);
+        if (fullPng) {
+            NSURL *fullURL = [[self templatesDirectoryURL] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@_full.png", safe]];
+            [fullPng writeToURL:fullURL options:NSDataWritingAtomic error:nil];
+        }
+    }
+    NSInteger imgW = croppedImage.CGImage ? (NSInteger)CGImageGetWidth(croppedImage.CGImage) : (NSInteger)croppedImage.size.width;
+    NSInteger imgH = croppedImage.CGImage ? (NSInteger)CGImageGetHeight(croppedImage.CGImage) : (NSInteger)croppedImage.size.height;
+    meta[@"width"] = @(imgW);
+    meta[@"height"] = @(imgH);
+    if (capW > 0 && capH > 0) {
+        meta[@"captureWidth"] = @(capW);
+        meta[@"captureHeight"] = @(capH);
+    }
+    meta[@"cropRect"] = [LCMacroStore dictionaryFromRect:cropRect];
+    [self.rgbaCache removeObjectForKey:safe];
+    return [self saveTemplates:error];
+}
+
 - (BOOL)deleteTemplateWithId:(NSString *)templateId {
     NSString *safe = LCMSanitizeId(templateId);
     if (!safe.length) return NO;
     [self.templates removeObjectForKey:safe];
     [self.rgbaCache removeObjectForKey:safe];
     NSURL *fileURL = [[self templatesDirectoryURL] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.png", safe]];
+    NSURL *fullURL = [[self templatesDirectoryURL] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@_full.png", safe]];
     [NSFileManager.defaultManager removeItemAtURL:fileURL error:nil];
+    [NSFileManager.defaultManager removeItemAtURL:fullURL error:nil];
     return [self saveTemplates:nil];
 }
 
@@ -652,6 +707,15 @@ static LCMacroFrame *LCMBuildFrameFromCGImage(CGImageRef cgImage, NSTimeInterval
     if (!safe.length) return nil;
     NSURL *fileURL = [[self templatesDirectoryURL] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.png", safe]];
     NSData *png = [NSData dataWithContentsOfURL:fileURL];
+    if (!png) return nil;
+    return [UIImage imageWithData:png];
+}
+
+- (nullable UIImage *)fullImageForTemplateId:(NSString *)templateId {
+    NSString *safe = LCMSanitizeId(templateId);
+    if (!safe.length) return nil;
+    NSURL *fullURL = [[self templatesDirectoryURL] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@_full.png", safe]];
+    NSData *png = [NSData dataWithContentsOfURL:fullURL];
     if (!png) return nil;
     return [UIImage imageWithData:png];
 }
@@ -823,6 +887,12 @@ static LCMacroFrame *LCMBuildFrameFromCGImage(CGImageRef cgImage, NSTimeInterval
         step[@"ignoreDiacritics"] = @YES;
         step[@"caseSensitive"] = @NO;
         step[@"saveVar"] = @"";
+    } else if ([type isEqualToString:@"findText"]) {
+        step[@"text"] = @"";
+        step[@"timeoutMs"] = @2000;
+        step[@"ignoreDiacritics"] = @YES;
+        step[@"caseSensitive"] = @NO;
+        step[@"variableName"] = @"pos";
     } else if ([type isEqualToString:@"readText"]) {
         step[@"variableName"] = @"ocr";
     } else if ([type isEqualToString:@"setVariable"]) {
@@ -876,7 +946,10 @@ static LCMacroFrame *LCMBuildFrameFromCGImage(CGImageRef cgImage, NSTimeInterval
         return [NSString stringWithFormat:@"Tìm ảnh [%@] → biến %@", tname, step[@"variableName"] ?: @"pos"];
     }
     if ([type isEqualToString:@"tapText"]) {
-        return [NSString stringWithFormat:@"Tìm & chạm chữ \"%@\" · chờ %ldms", step[@"text"] ?: @"", (long)[step[@"timeoutMs"] integerValue]];
+        return [NSString stringWithFormat:@"Chạm chữ \"%@\" · chờ %ldms", step[@"text"] ?: @"", (long)[step[@"timeoutMs"] integerValue]];
+    }
+    if ([type isEqualToString:@"findText"]) {
+        return [NSString stringWithFormat:@"Tìm chữ \"%@\" → biến %@", step[@"text"] ?: @"", step[@"variableName"] ?: @"pos"];
     }
     if ([type isEqualToString:@"readText"]) {
         return [NSString stringWithFormat:@"Đọc chữ OCR → biến %@", step[@"variableName"] ?: @"ocr"];

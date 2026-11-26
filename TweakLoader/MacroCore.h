@@ -71,13 +71,23 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)saveTemplates:(NSError * _Nullable * _Nullable)error;
 
 - (nullable NSMutableDictionary *)saveTemplateImage:(UIImage *)image
+                                          fullImage:(nullable UIImage *)fullImage
+                                           cropRect:(CGRect)cropRect
                                                name:(NSString *)name
                                           threshold:(float)threshold
                                        captureWidth:(NSInteger)capW
                                       captureHeight:(NSInteger)capH
                                               error:(NSError * _Nullable * _Nullable)error;
+- (BOOL)updateTemplateId:(NSString *)templateId
+            croppedImage:(UIImage *)croppedImage
+               fullImage:(nullable UIImage *)fullImage
+                cropRect:(CGRect)cropRect
+            captureWidth:(NSInteger)capW
+           captureHeight:(NSInteger)capH
+                   error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)deleteTemplateWithId:(NSString *)templateId;
 - (nullable UIImage *)imageForTemplateId:(NSString *)templateId;
+- (nullable UIImage *)fullImageForTemplateId:(NSString *)templateId;
 - (nullable NSData *)rgbaDataForTemplateId:(NSString *)templateId outWidth:(NSInteger *)outW outHeight:(NSInteger *)outH;
 
 - (nullable NSString *)exportMacroAsJSON:(NSDictionary *)macro error:(NSError * _Nullable * _Nullable)error;

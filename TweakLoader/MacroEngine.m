@@ -3,6 +3,13 @@
 #import "AutoClicker.h"
 #import <math.h>
 
+static UIColor *LCMColorHex(uint32_t hex, CGFloat alpha) {
+    return [UIColor colorWithRed:((hex >> 16) & 0xFF) / 255.0
+                           green:((hex >> 8) & 0xFF) / 255.0
+                            blue:(hex & 0xFF) / 255.0
+                           alpha:alpha];
+}
+
 #pragma mark - Passthrough Overlay Window
 
 @interface LCMacroOverlayController : UIViewController
@@ -31,7 +38,7 @@
 }
 @end
 
-#pragma mark - Interactive Visual Picker (Point / Swipe / Box)
+#pragma mark - Interactive Visual Picker (Point / Swipe / 4-Corner Resizable Box)
 
 typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     LCMacroPickerPoint = 0,
@@ -39,52 +46,88 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     LCMacroPickerBox = 2
 };
 
+typedef NS_ENUM(NSInteger, LCMacroBoxDragKind) {
+    LCMacroBoxDragNone = 0,
+    LCMacroBoxDragCreate,
+    LCMacroBoxDragMove,
+    LCMacroBoxDragTL,
+    LCMacroBoxDragTR,
+    LCMacroBoxDragBL,
+    LCMacroBoxDragBR
+};
+
 @interface LCMacroVisualPickerView : UIView
 @property (nonatomic, assign) LCMacroPickerMode mode;
-@property (nonatomic, strong) LCMacroFrame *frameData;
+@property (nonatomic, strong) UIImage *displayImage;
+@property (nonatomic, assign) NSInteger pixelWidth;
+@property (nonatomic, assign) NSInteger pixelHeight;
 @property (nonatomic, strong) UIImageView *imageView;
+@property (nonatomic, strong) CAShapeLayer *dimMaskLayer;
 @property (nonatomic, strong) CAShapeLayer *shapeLayer;
+@property (nonatomic, strong) CAShapeLayer *handlesLayer;
 @property (nonatomic, strong) UILabel *instructionLabel;
 @property (nonatomic, strong) UIButton *confirmBtn;
-@property (nonatomic, strong) UIButton *fullScreenBtn;
+@property (nonatomic, strong, nullable) UIButton *fullScreenBtn;
+@property (nonatomic, strong, nullable) UIButton *retakeBtn;
 @property (nonatomic, assign) BOOL allowFullScreen;
 @property (nonatomic, assign) BOOL hasSelection;
 @property (nonatomic, assign) CGPoint pointA;
 @property (nonatomic, assign) CGPoint pointB;
 @property (nonatomic, assign) BOOL hasPointA;
 @property (nonatomic, assign) CGRect normalizedBox;
-@property (nonatomic, copy) void (^onComplete)(BOOL confirmed, CGPoint pA, CGPoint pB, CGRect box);
+@property (nonatomic, assign) LCMacroBoxDragKind dragKind;
+@property (nonatomic, assign) CGPoint dragAnchorNorm;
+@property (nonatomic, assign) CGRect dragInitialBox;
+@property (nonatomic, copy, nullable) void (^onComplete)(BOOL confirmed, CGPoint pA, CGPoint pB, CGRect box);
+@property (nonatomic, copy, nullable) void (^onRetakeRequested)(void);
 @end
 
 @implementation LCMacroVisualPickerView
 
 - (instancetype)initWithFrame:(CGRect)frame
-                    frameData:(LCMacroFrame *)frameData
+                        image:(UIImage *)image
+                   pixelWidth:(NSInteger)pxW
+                  pixelHeight:(NSInteger)pxH
                          mode:(LCMacroPickerMode)mode
+                   initialBox:(CGRect)initialBox
                         title:(NSString *)title
-              allowFullScreen:(BOOL)allowFullScreen {
+              allowFullScreen:(BOOL)allowFullScreen
+                  allowRetake:(BOOL)allowRetake {
     self = [super initWithFrame:frame];
     if (self) {
         _mode = mode;
-        _frameData = frameData;
+        _displayImage = image;
+        _pixelWidth = pxW > 0 ? pxW : (NSInteger)(image.size.width * image.scale);
+        _pixelHeight = pxH > 0 ? pxH : (NSInteger)(image.size.height * image.scale);
         _allowFullScreen = allowFullScreen;
-        self.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.95];
+        self.backgroundColor = LCMColorHex(0x0B0E17, 0.96);
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
-        _imageView = [[UIImageView alloc] initWithImage:frameData.image];
+        _imageView = [[UIImageView alloc] initWithImage:image];
         _imageView.contentMode = UIViewContentModeScaleAspectFit;
         _imageView.userInteractionEnabled = YES;
         [self addSubview:_imageView];
 
+        _dimMaskLayer = [CAShapeLayer layer];
+        _dimMaskLayer.fillRule = kCAFillRuleEvenOdd;
+        _dimMaskLayer.fillColor = [UIColor colorWithWhite:0.0 alpha:0.52].CGColor;
+        [_imageView.layer addSublayer:_dimMaskLayer];
+
         _shapeLayer = [CAShapeLayer layer];
-        _shapeLayer.strokeColor = [UIColor colorWithRed:0.15 green:0.92 blue:0.45 alpha:1.0].CGColor;
-        _shapeLayer.fillColor = [UIColor colorWithRed:0.15 green:0.92 blue:0.45 alpha:0.18].CGColor;
-        _shapeLayer.lineWidth = 2.5;
+        _shapeLayer.strokeColor = LCMColorHex(0x10B981, 1.0).CGColor;
+        _shapeLayer.fillColor = LCMColorHex(0x10B981, 0.10).CGColor;
+        _shapeLayer.lineWidth = 2.2;
         [_imageView.layer addSublayer:_shapeLayer];
+
+        _handlesLayer = [CAShapeLayer layer];
+        _handlesLayer.strokeColor = LCMColorHex(0x10B981, 1.0).CGColor;
+        _handlesLayer.fillColor = UIColor.whiteColor.CGColor;
+        _handlesLayer.lineWidth = 2.5;
+        [_imageView.layer addSublayer:_handlesLayer];
 
         UIView *topBar = [[UIView alloc] initWithFrame:CGRectZero];
         topBar.tag = 101;
-        topBar.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
+        topBar.backgroundColor = LCMColorHex(0x111827, 0.95);
         [self addSubview:topBar];
 
         _instructionLabel = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -95,24 +138,38 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         _instructionLabel.text = title;
         [topBar addSubview:_instructionLabel];
 
+        if (allowRetake) {
+            _retakeBtn = [self makeBarButton:@"📷 Chụp mới" color:LCMColorHex(0x2563EB, 1.0) action:@selector(handleRetake)];
+            _retakeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+            [topBar addSubview:_retakeBtn];
+        }
+
         UIView *bottomBar = [[UIView alloc] initWithFrame:CGRectZero];
         bottomBar.tag = 102;
-        bottomBar.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94];
+        bottomBar.backgroundColor = LCMColorHex(0x111827, 0.96);
         [self addSubview:bottomBar];
 
-        UIButton *cancelBtn = [self makeBarButton:@"Hủy" color:UIColor.systemGrayColor action:@selector(handleCancel)];
+        UIButton *cancelBtn = [self makeBarButton:@"Hủy" color:LCMColorHex(0x475569, 1.0) action:@selector(handleCancel)];
         cancelBtn.tag = 201;
         [bottomBar addSubview:cancelBtn];
 
         if (allowFullScreen) {
-            _fullScreenBtn = [self makeBarButton:@"Toàn màn hình" color:UIColor.systemOrangeColor action:@selector(handleFullScreen)];
+            _fullScreenBtn = [self makeBarButton:@"Toàn màn hình" color:LCMColorHex(0xD97706, 1.0) action:@selector(handleFullScreen)];
             [bottomBar addSubview:_fullScreenBtn];
         }
 
-        _confirmBtn = [self makeBarButton:@"Xác nhận" color:UIColor.systemGreenColor action:@selector(handleConfirm)];
-        _confirmBtn.enabled = NO;
-        _confirmBtn.alpha = 0.45;
+        _confirmBtn = [self makeBarButton:@"✓ Xác nhận" color:LCMColorHex(0x16A34A, 1.0) action:@selector(handleConfirm)];
         [bottomBar addSubview:_confirmBtn];
+
+        if (mode == LCMacroPickerBox && initialBox.size.width > 0.01 && initialBox.size.height > 0.01) {
+            _normalizedBox = CGRectIntersection(CGRectMake(0, 0, 1, 1), initialBox);
+            _hasPointA = YES;
+            _hasSelection = YES;
+            [self updateBoxStatusLabel];
+        } else {
+            _confirmBtn.enabled = NO;
+            _confirmBtn.alpha = 0.45;
+        }
 
         if (mode == LCMacroPickerBox) {
             UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleBoxPan:)];
@@ -131,7 +188,7 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     [btn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     btn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
     btn.backgroundColor = color;
-    btn.layer.cornerRadius = 8.0;
+    btn.layer.cornerRadius = 10.0;
     [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     return btn;
 }
@@ -141,19 +198,24 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     UIEdgeInsets safe = self.safeAreaInsets;
     CGFloat w = self.bounds.size.width;
     CGFloat h = self.bounds.size.height;
-    CGFloat topH = safe.top + 48.0;
-    CGFloat botH = safe.bottom + 58.0;
+    CGFloat topH = safe.top + 52.0;
+    CGFloat botH = safe.bottom + 62.0;
 
     UIView *topBar = [self viewWithTag:101];
     topBar.frame = CGRectMake(0, 0, w, topH);
-    self.instructionLabel.frame = CGRectMake(12, safe.top + 4, w - 24, 40);
+    if (self.retakeBtn) {
+        self.retakeBtn.frame = CGRectMake(w - 104, safe.top + 10, 94, 32);
+        self.instructionLabel.frame = CGRectMake(12, safe.top + 4, w - 122, 44);
+    } else {
+        self.instructionLabel.frame = CGRectMake(12, safe.top + 4, w - 24, 44);
+    }
 
     UIView *bottomBar = [self viewWithTag:102];
     bottomBar.frame = CGRectMake(0, h - botH, w, botH);
     UIView *cancelBtn = [bottomBar viewWithTag:201];
     CGFloat pad = 12.0;
     CGFloat btnY = 10.0;
-    CGFloat btnH = 38.0;
+    CGFloat btnH = 42.0;
     if (self.allowFullScreen && self.fullScreenBtn) {
         CGFloat bw = (w - pad * 4) / 3.0;
         cancelBtn.frame = CGRectMake(pad, btnY, bw, btnH);
@@ -166,12 +228,14 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     }
 
     self.imageView.frame = CGRectMake(0, topH, w, MAX(40.0, h - topH - botH));
+    self.dimMaskLayer.frame = self.imageView.bounds;
     self.shapeLayer.frame = self.imageView.bounds;
+    self.handlesLayer.frame = self.imageView.bounds;
     [self redrawOverlay];
 }
 
 - (CGRect)imageDisplayRect {
-    CGSize imgSz = self.frameData.image.size;
+    CGSize imgSz = self.displayImage.size;
     CGSize viewSz = self.imageView.bounds.size;
     if (imgSz.width <= 0 || imgSz.height <= 0 || viewSz.width <= 0 || viewSz.height <= 0) return CGRectZero;
     CGFloat scale = MIN(viewSz.width / imgSz.width, viewSz.height / imgSz.height);
@@ -183,10 +247,8 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 - (BOOL)normalizedPointFromViewPoint:(CGPoint)pt outPoint:(CGPoint *)outPt {
     CGRect imgRect = [self imageDisplayRect];
     if (CGRectIsEmpty(imgRect)) return NO;
-    CGFloat nx = (pt.x - imgRect.origin.x) / imgRect.size.width;
-    CGFloat ny = (pt.y - imgRect.origin.y) / imgRect.size.height;
-    nx = MAX(0.0, MIN(1.0, nx));
-    ny = MAX(0.0, MIN(1.0, ny));
+    CGFloat nx = MAX(0.0, MIN(1.0, (pt.x - imgRect.origin.x) / imgRect.size.width));
+    CGFloat ny = MAX(0.0, MIN(1.0, (pt.y - imgRect.origin.y) / imgRect.size.height));
     if (outPt) *outPt = CGPointMake(nx, ny);
     return YES;
 }
@@ -197,6 +259,24 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
                        imgRect.origin.y + norm.y * imgRect.size.height);
 }
 
+- (CGRect)viewRectFromNormalizedBox:(CGRect)box {
+    CGRect imgRect = [self imageDisplayRect];
+    return CGRectMake(imgRect.origin.x + box.origin.x * imgRect.size.width,
+                      imgRect.origin.y + box.origin.y * imgRect.size.height,
+                      box.size.width * imgRect.size.width,
+                      box.size.height * imgRect.size.height);
+}
+
+- (void)updateBoxStatusLabel {
+    NSInteger pxW = (NSInteger)llround(self.normalizedBox.size.width * (double)self.pixelWidth);
+    NSInteger pxH = (NSInteger)llround(self.normalizedBox.size.height * (double)self.pixelHeight);
+    self.hasSelection = (pxW >= 6 && pxH >= 6);
+    self.confirmBtn.enabled = self.hasSelection;
+    self.confirmBtn.alpha = self.hasSelection ? 1.0 : 0.45;
+    self.instructionLabel.text = [NSString stringWithFormat:@"%ld × %ld px · Kéo 4 góc để chỉnh cỡ, kéo trong khung để di chuyển",
+                                  (long)pxW, (long)pxH];
+}
+
 - (void)handlePointTap:(UITapGestureRecognizer *)tap {
     CGPoint loc = [tap locationInView:self.imageView];
     CGPoint norm = CGPointZero;
@@ -205,13 +285,13 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     if (self.mode == LCMacroPickerPoint) {
         self.pointA = norm;
         self.hasSelection = YES;
-        self.instructionLabel.text = [NSString stringWithFormat:@"Điểm chọn: (%.1f%%, %.1f%%)", norm.x * 100.0, norm.y * 100.0];
+        self.instructionLabel.text = [NSString stringWithFormat:@"Điểm chọn: (%.1f%%, %.1f%%) · Chạm nơi khác để đổi", norm.x * 100.0, norm.y * 100.0];
     } else if (self.mode == LCMacroPickerSwipe) {
         if (!self.hasPointA || self.hasSelection) {
             self.pointA = norm;
             self.hasPointA = YES;
             self.hasSelection = NO;
-            self.instructionLabel.text = [NSString stringWithFormat:@"Điểm đầu (%.0f%%, %.0f%%) · Chạm điểm kết thúc", norm.x * 100.0, norm.y * 100.0];
+            self.instructionLabel.text = [NSString stringWithFormat:@"Điểm đầu (%.0f%%, %.0f%%) → Chạm điểm cuối", norm.x * 100.0, norm.y * 100.0];
         } else {
             self.pointB = norm;
             self.hasSelection = YES;
@@ -225,43 +305,80 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     [self redrawOverlay];
 }
 
+static CGFloat LCMDist(CGPoint a, CGPoint b) {
+    return hypot(a.x - b.x, a.y - b.y);
+}
+
 - (void)handleBoxPan:(UIPanGestureRecognizer *)pan {
     CGPoint loc = [pan locationInView:self.imageView];
     CGPoint norm = CGPointZero;
     if (![self normalizedPointFromViewPoint:loc outPoint:&norm]) return;
 
     if (pan.state == UIGestureRecognizerStateBegan) {
-        self.pointA = norm;
-        self.pointB = norm;
-        self.hasPointA = YES;
-        self.hasSelection = NO;
+        self.dragKind = LCMacroBoxDragCreate;
+        if (self.hasSelection && self.normalizedBox.size.width > 0.005) {
+            CGRect vr = [self viewRectFromNormalizedBox:self.normalizedBox];
+            CGPoint tl = CGPointMake(CGRectGetMinX(vr), CGRectGetMinY(vr));
+            CGPoint tr = CGPointMake(CGRectGetMaxX(vr), CGRectGetMinY(vr));
+            CGPoint bl = CGPointMake(CGRectGetMinX(vr), CGRectGetMaxY(vr));
+            CGPoint br = CGPointMake(CGRectGetMaxX(vr), CGRectGetMaxY(vr));
+            CGFloat grab = 30.0;
+            if (LCMDist(loc, tl) <= grab) {
+                self.dragKind = LCMacroBoxDragTL;
+                self.dragAnchorNorm = CGPointMake(CGRectGetMaxX(self.normalizedBox), CGRectGetMaxY(self.normalizedBox));
+            } else if (LCMDist(loc, tr) <= grab) {
+                self.dragKind = LCMacroBoxDragTR;
+                self.dragAnchorNorm = CGPointMake(CGRectGetMinX(self.normalizedBox), CGRectGetMaxY(self.normalizedBox));
+            } else if (LCMDist(loc, bl) <= grab) {
+                self.dragKind = LCMacroBoxDragBL;
+                self.dragAnchorNorm = CGPointMake(CGRectGetMaxX(self.normalizedBox), CGRectGetMinY(self.normalizedBox));
+            } else if (LCMDist(loc, br) <= grab) {
+                self.dragKind = LCMacroBoxDragBR;
+                self.dragAnchorNorm = CGPointMake(CGRectGetMinX(self.normalizedBox), CGRectGetMinY(self.normalizedBox));
+            } else if (CGRectContainsPoint(CGRectInset(vr, -6, -6), loc)) {
+                self.dragKind = LCMacroBoxDragMove;
+                self.dragAnchorNorm = norm;
+                self.dragInitialBox = self.normalizedBox;
+            }
+        }
+        if (self.dragKind == LCMacroBoxDragCreate) {
+            self.dragAnchorNorm = norm;
+            self.normalizedBox = CGRectMake(norm.x, norm.y, 0, 0);
+            self.hasPointA = YES;
+        }
     } else if (pan.state == UIGestureRecognizerStateChanged || pan.state == UIGestureRecognizerStateEnded) {
-        self.pointB = norm;
-        CGFloat x0 = MIN(self.pointA.x, self.pointB.x);
-        CGFloat y0 = MIN(self.pointA.y, self.pointB.y);
-        CGFloat w = fabs(self.pointB.x - self.pointA.x);
-        CGFloat h = fabs(self.pointB.y - self.pointA.y);
-        self.normalizedBox = CGRectMake(x0, y0, w, h);
-        NSInteger pxW = (NSInteger)llround(w * (double)self.frameData.width);
-        NSInteger pxH = (NSInteger)llround(h * (double)self.frameData.height);
-        self.hasSelection = (pxW >= 6 && pxH >= 6);
-        self.instructionLabel.text = [NSString stringWithFormat:@"Vùng chọn: %ld×%ld px (%.0f%%×%.0f%%)",
-                                      (long)pxW, (long)pxH, w * 100.0, h * 100.0];
+        if (self.dragKind == LCMacroBoxDragMove) {
+            CGFloat dx = norm.x - self.dragAnchorNorm.x;
+            CGFloat dy = norm.y - self.dragAnchorNorm.y;
+            CGFloat w = self.dragInitialBox.size.width;
+            CGFloat h = self.dragInitialBox.size.height;
+            CGFloat nx = MAX(0.0, MIN(1.0 - w, self.dragInitialBox.origin.x + dx));
+            CGFloat ny = MAX(0.0, MIN(1.0 - h, self.dragInitialBox.origin.y + dy));
+            self.normalizedBox = CGRectMake(nx, ny, w, h);
+        } else {
+            CGFloat x0 = MIN(self.dragAnchorNorm.x, norm.x);
+            CGFloat y0 = MIN(self.dragAnchorNorm.y, norm.y);
+            CGFloat w = fabs(norm.x - self.dragAnchorNorm.x);
+            CGFloat h = fabs(norm.y - self.dragAnchorNorm.y);
+            self.normalizedBox = CGRectMake(x0, y0, w, h);
+        }
+        [self updateBoxStatusLabel];
     }
-    self.confirmBtn.enabled = self.hasSelection;
-    self.confirmBtn.alpha = self.hasSelection ? 1.0 : 0.45;
     [self redrawOverlay];
 }
 
 - (void)redrawOverlay {
     UIBezierPath *path = [UIBezierPath bezierPath];
+    UIBezierPath *handles = [UIBezierPath bezierPath];
+    UIBezierPath *dimPath = nil;
+
     if (self.mode == LCMacroPickerPoint && self.hasSelection) {
         CGPoint p = [self viewPointFromNormalized:self.pointA];
         [path appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(p.x - 14, p.y - 14, 28, 28)]];
-        [path moveToPoint:CGPointMake(p.x - 20, p.y)];
-        [path addLineToPoint:CGPointMake(p.x + 20, p.y)];
-        [path moveToPoint:CGPointMake(p.x, p.y - 20)];
-        [path addLineToPoint:CGPointMake(p.x, p.y + 20)];
+        [path moveToPoint:CGPointMake(p.x - 22, p.y)];
+        [path addLineToPoint:CGPointMake(p.x + 22, p.y)];
+        [path moveToPoint:CGPointMake(p.x, p.y - 22)];
+        [path addLineToPoint:CGPointMake(p.x, p.y + 22)];
     } else if (self.mode == LCMacroPickerSwipe && self.hasPointA) {
         CGPoint a = [self viewPointFromNormalized:self.pointA];
         [path appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(a.x - 10, a.y - 10, 20, 20)]];
@@ -269,19 +386,36 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
             CGPoint b = [self viewPointFromNormalized:self.pointB];
             [path moveToPoint:a];
             [path addLineToPoint:b];
-            [path appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(b.x - 7, b.y - 7, 14, 14)]];
+            [handles appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(b.x - 8, b.y - 8, 16, 16)]];
         }
-    } else if (self.mode == LCMacroPickerBox && self.hasPointA) {
-        CGRect imgRect = [self imageDisplayRect];
-        CGRect vr = CGRectMake(
-            imgRect.origin.x + self.normalizedBox.origin.x * imgRect.size.width,
-            imgRect.origin.y + self.normalizedBox.origin.y * imgRect.size.height,
-            self.normalizedBox.size.width * imgRect.size.width,
-            self.normalizedBox.size.height * imgRect.size.height
-        );
+    } else if (self.mode == LCMacroPickerBox && self.hasPointA && self.normalizedBox.size.width > 0.002) {
+        CGRect vr = [self viewRectFromNormalizedBox:self.normalizedBox];
         [path appendPath:[UIBezierPath bezierPathWithRect:vr]];
+
+        dimPath = [UIBezierPath bezierPathWithRect:[self imageDisplayRect]];
+        [dimPath appendPath:[UIBezierPath bezierPathWithRect:vr]];
+
+        CGFloat r = 7.5;
+        CGPoint corners[4] = {
+            CGPointMake(CGRectGetMinX(vr), CGRectGetMinY(vr)),
+            CGPointMake(CGRectGetMaxX(vr), CGRectGetMinY(vr)),
+            CGPointMake(CGRectGetMinX(vr), CGRectGetMaxY(vr)),
+            CGPointMake(CGRectGetMaxX(vr), CGRectGetMaxY(vr))
+        };
+        for (int i = 0; i < 4; i++) {
+            [handles appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(corners[i].x - r, corners[i].y - r, r * 2, r * 2)]];
+        }
     }
+
+    self.dimMaskLayer.path = dimPath.CGPath;
     self.shapeLayer.path = path.CGPath;
+    self.handlesLayer.path = handles.CGPath;
+}
+
+- (void)handleRetake {
+    void (^cb)(void) = self.onRetakeRequested;
+    [self removeFromSuperview];
+    if (cb) cb();
 }
 
 - (void)handleCancel {
@@ -307,15 +441,224 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 
 @end
 
+#pragma mark - Custom Card Cells (Macro Card, Step Card, Template Grid Card)
+
+@interface LCMacroCardCell : UITableViewCell
+@property (nonatomic, strong) UIView *cardView;
+@property (nonatomic, strong) UIView *iconCircle;
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, strong) UILabel *metaLabel;
+@property (nonatomic, strong) UILabel *badgeLabel;
+@property (nonatomic, strong) UIButton *playButton;
+@property (nonatomic, strong) UIButton *moreButton;
+@property (nonatomic, copy, nullable) void (^onPlayTapped)(void);
+@property (nonatomic, copy, nullable) void (^onMoreTapped)(void);
+@end
+
+@implementation LCMacroCardCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.backgroundColor = UIColor.clearColor;
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        _cardView = [[UIView alloc] initWithFrame:CGRectZero];
+        _cardView.backgroundColor = UIColor.whiteColor;
+        _cardView.layer.cornerRadius = 14.0;
+        _cardView.layer.borderWidth = 1.0;
+        _cardView.layer.borderColor = LCMColorHex(0xE2E8F0, 1.0).CGColor;
+        [self.contentView addSubview:_cardView];
+
+        _iconCircle = [[UIView alloc] initWithFrame:CGRectZero];
+        _iconCircle.layer.cornerRadius = 21.0;
+        [_cardView addSubview:_iconCircle];
+
+        _iconView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _iconView.contentMode = UIViewContentModeScaleAspectFit;
+        _iconView.tintColor = UIColor.whiteColor;
+        [_iconCircle addSubview:_iconView];
+
+        _nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _nameLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+        _nameLabel.textColor = LCMColorHex(0x0F172A, 1.0);
+        [_cardView addSubview:_nameLabel];
+
+        _metaLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _metaLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+        _metaLabel.textColor = LCMColorHex(0x64748B, 1.0);
+        [_cardView addSubview:_metaLabel];
+
+        _badgeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _badgeLabel.font = [UIFont systemFontOfSize:10 weight:UIFontWeightBold];
+        _badgeLabel.textAlignment = NSTextAlignmentCenter;
+        _badgeLabel.layer.cornerRadius = 6.0;
+        _badgeLabel.clipsToBounds = YES;
+        [_cardView addSubview:_badgeLabel];
+
+        _moreButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [_moreButton setImage:[UIImage systemImageNamed:@"ellipsis"] forState:UIControlStateNormal];
+        _moreButton.tintColor = LCMColorHex(0x64748B, 1.0);
+        [_moreButton addTarget:self action:@selector(handleMore) forControlEvents:UIControlEventTouchUpInside];
+        [_cardView addSubview:_moreButton];
+
+        _playButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        _playButton.backgroundColor = LCMColorHex(0x16A34A, 1.0);
+        _playButton.tintColor = UIColor.whiteColor;
+        _playButton.layer.cornerRadius = 19.0;
+        [_playButton setImage:[UIImage systemImageNamed:@"play.fill"] forState:UIControlStateNormal];
+        [_playButton addTarget:self action:@selector(handlePlay) forControlEvents:UIControlEventTouchUpInside];
+        [_cardView addSubview:_playButton];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.cardView.frame = CGRectInset(self.contentView.bounds, 12, 5);
+    CGFloat cw = self.cardView.bounds.size.width;
+    CGFloat ch = self.cardView.bounds.size.height;
+    self.iconCircle.frame = CGRectMake(12, (ch - 42) * 0.5, 42, 42);
+    self.iconView.frame = CGRectMake(10, 10, 22, 22);
+    self.playButton.frame = CGRectMake(cw - 48, (ch - 38) * 0.5, 38, 38);
+    self.moreButton.frame = CGRectMake(cw - 84, (ch - 34) * 0.5, 32, 34);
+    CGFloat textX = 64.0;
+    CGFloat textW = MAX(60.0, cw - textX - 90.0);
+    self.nameLabel.frame = CGRectMake(textX, 13, textW, 20);
+    [self.metaLabel sizeToFit];
+    CGFloat metaW = MIN(textW - 60.0, self.metaLabel.bounds.size.width);
+    self.metaLabel.frame = CGRectMake(textX, 37, metaW, 17);
+    self.badgeLabel.frame = CGRectMake(textX + metaW + 6, 37, 50, 17);
+}
+
+- (void)handlePlay { if (self.onPlayTapped) self.onPlayTapped(); }
+- (void)handleMore { if (self.onMoreTapped) self.onMoreTapped(); }
+
+@end
+
+@interface LCStepCardCell : UITableViewCell
+@property (nonatomic, strong) UIView *cardView;
+@property (nonatomic, strong) UIView *iconBox;
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *subLabel;
+@end
+
+@implementation LCStepCardCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.backgroundColor = UIColor.clearColor;
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        _cardView = [[UIView alloc] initWithFrame:CGRectZero];
+        _cardView.backgroundColor = UIColor.whiteColor;
+        _cardView.layer.cornerRadius = 12.0;
+        _cardView.layer.borderWidth = 1.0;
+        _cardView.layer.borderColor = LCMColorHex(0xE2E8F0, 1.0).CGColor;
+        [self.contentView addSubview:_cardView];
+
+        _iconBox = [[UIView alloc] initWithFrame:CGRectZero];
+        _iconBox.layer.cornerRadius = 10.0;
+        [_cardView addSubview:_iconBox];
+
+        _iconView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _iconView.contentMode = UIViewContentModeScaleAspectFit;
+        [_iconBox addSubview:_iconView];
+
+        _titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightBold];
+        _titleLabel.textColor = LCMColorHex(0x0F172A, 1.0);
+        [_cardView addSubview:_titleLabel];
+
+        _subLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _subLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+        _subLabel.textColor = LCMColorHex(0x64748B, 1.0);
+        [_cardView addSubview:_subLabel];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.cardView.frame = CGRectInset(self.contentView.bounds, 12, 4);
+    CGFloat cw = self.cardView.bounds.size.width;
+    CGFloat ch = self.cardView.bounds.size.height;
+    self.iconBox.frame = CGRectMake(10, (ch - 38) * 0.5, 38, 38);
+    self.iconView.frame = CGRectMake(9, 9, 20, 20);
+    self.titleLabel.frame = CGRectMake(58, 10, cw - 70, 19);
+    self.subLabel.frame = CGRectMake(58, 31, cw - 70, 17);
+}
+
+@end
+
+@interface LCTemplateGridCell : UICollectionViewCell
+@property (nonatomic, strong) UIView *previewBg;
+@property (nonatomic, strong) UIImageView *thumbView;
+@property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, strong) UILabel *badgeLabel;
+@end
+
+@implementation LCTemplateGridCell
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.contentView.backgroundColor = UIColor.whiteColor;
+        self.contentView.layer.cornerRadius = 12.0;
+        self.contentView.layer.borderWidth = 1.0;
+        self.contentView.layer.borderColor = LCMColorHex(0xE2E8F0, 1.0).CGColor;
+        self.contentView.clipsToBounds = YES;
+
+        _previewBg = [[UIView alloc] initWithFrame:CGRectZero];
+        _previewBg.backgroundColor = LCMColorHex(0xEEF2F7, 1.0);
+        [self.contentView addSubview:_previewBg];
+
+        _thumbView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _thumbView.contentMode = UIViewContentModeScaleAspectFit;
+        [_previewBg addSubview:_thumbView];
+
+        _badgeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _badgeLabel.backgroundColor = LCMColorHex(0x0F172A, 0.75);
+        _badgeLabel.textColor = UIColor.whiteColor;
+        _badgeLabel.font = [UIFont boldSystemFontOfSize:10];
+        _badgeLabel.textAlignment = NSTextAlignmentCenter;
+        _badgeLabel.layer.cornerRadius = 5.0;
+        _badgeLabel.clipsToBounds = YES;
+        [_previewBg addSubview:_badgeLabel];
+
+        _nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _nameLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+        _nameLabel.textColor = LCMColorHex(0x1E293B, 1.0);
+        [self.contentView addSubview:_nameLabel];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.contentView.bounds.size.width;
+    CGFloat h = self.contentView.bounds.size.height;
+    CGFloat imgH = MAX(40.0, h - 30.0);
+    self.previewBg.frame = CGRectMake(0, 0, w, imgH);
+    self.thumbView.frame = CGRectInset(self.previewBg.bounds, 6, 6);
+    self.badgeLabel.frame = CGRectMake(w - 40, 6, 34, 18);
+    self.nameLabel.frame = CGRectMake(8, imgH + 4, w - 16, 22);
+}
+
+@end
+
 #pragma mark - LCMacroEngine
 
-@interface LCMacroEngine () <UITableViewDataSource, UITableViewDelegate>
+@interface LCMacroEngine () <UITableViewDataSource, UITableViewDelegate, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout, UITextFieldDelegate>
 
 @property (nonatomic, strong) LCMacroStore *store;
 @property (nonatomic, strong) LCMacroCaptureSession *captureSession;
 @property (nonatomic, strong) dispatch_queue_t visionQueue;
 
-// Overlay UI
+// Overlay & Floating Bar
 @property (nonatomic, strong, nullable) LCMacroOverlayWindow *overlayWindow;
 @property (nonatomic, strong, nullable) UIView *pillBar;
 @property (nonatomic, strong, nullable) UIButton *playBtn;
@@ -323,27 +666,57 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 @property (nonatomic, strong, nullable) UIButton *captureBtn;
 @property (nonatomic, strong, nullable) UIButton *collapseBtn;
 @property (nonatomic, strong, nullable) UIButton *miniBubble;
+
+// Main Builder Sheet
 @property (nonatomic, strong, nullable) UIView *panelBackdrop;
 @property (nonatomic, strong, nullable) UIView *panelCard;
-@property (nonatomic, strong, nullable) UISegmentedControl *tabControl;
-@property (nonatomic, strong, nullable) UILabel *panelHeaderLabel;
-@property (nonatomic, strong, nullable) UIButton *panelActionBtn;
-@property (nonatomic, strong, nullable) UIButton *panelSecondaryBtn;
+@property (nonatomic, strong, nullable) UILabel *panelTitleLabel;
+@property (nonatomic, strong, nullable) UIButton *importTopBtn;
+@property (nonatomic, strong, nullable) UIView *statsRowView;
+@property (nonatomic, strong, nullable) UILabel *statMacrosLabel;
+@property (nonatomic, strong, nullable) UILabel *statTemplatesLabel;
+@property (nonatomic, strong, nullable) UILabel *statActionsLabel;
+@property (nonatomic, strong, nullable) UIView *stepsHeaderBar;
+@property (nonatomic, strong, nullable) UIButton *loopConfigBtn;
+@property (nonatomic, strong, nullable) UIButton *runActiveBtn;
+@property (nonatomic, strong, nullable) UIView *searchBox;
+@property (nonatomic, strong, nullable) UITextField *searchField;
 @property (nonatomic, strong, nullable) UITableView *tableView;
+@property (nonatomic, strong, nullable) UICollectionView *templateGrid;
 @property (nonatomic, strong, nullable) UITextView *logTextView;
+@property (nonatomic, strong, nullable) UIView *logToolbar;
+@property (nonatomic, strong, nullable) UIButton *fabButton;
+@property (nonatomic, strong, nullable) UIView *bottomNavBar;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *navButtons;
+
+// Sub-Modals (Action Grid & Sửa mẫu Editor)
+@property (nonatomic, strong, nullable) UIView *actionGridModal;
+@property (nonatomic, strong, nullable) UIView *templateEditorModal;
+@property (nonatomic, strong, nullable) UIImageView *editorPreviewImageView;
+@property (nonatomic, strong, nullable) UITextField *editorNameField;
+@property (nonatomic, strong, nullable) UILabel *editorThresholdLabel;
+@property (nonatomic, strong, nullable) UISlider *editorThresholdSlider;
+@property (nonatomic, copy, nullable) NSString *editingTemplateId;
+@property (nonatomic, strong, nullable) UIImage *editingCroppedImage;
+@property (nonatomic, strong, nullable) UIImage *editingFullImage;
+@property (nonatomic, assign) CGRect editingCropRect;
+@property (nonatomic, assign) NSInteger editingCapW;
+@property (nonatomic, assign) NSInteger editingCapH;
+@property (nonatomic, assign) BOOL editingIsNew;
+
 @property (nonatomic, strong, nullable) UIView *matchFlashView;
 
-// Alert / text input focus tracking
+// Focus & State
 @property (nonatomic, strong, nullable) UIAlertController *inputAlert;
 @property (nonatomic, weak, nullable) UIWindow *windowBeforeInput;
-
-// Selection & Logs
 @property (nonatomic, copy, nullable) NSString *selectedMacroId;
 @property (nonatomic, assign) NSInteger selectedTab; // 0=Macros, 1=Steps, 2=Templates, 3=Log
+@property (nonatomic, copy) NSString *searchQuery;
+@property (nonatomic, strong) NSArray<NSMutableDictionary *> *filteredMacros;
+@property (nonatomic, strong) NSArray<NSString *> *filteredTemplateIds;
 @property (nonatomic, strong) NSMutableArray<NSString *> *logLines;
-@property (nonatomic, strong) NSArray<NSString *> *sortedTemplateIds;
 
-// Execution state
+// Execution
 @property (nonatomic, assign) BOOL running;
 @property (nonatomic, assign) NSUInteger runGeneration;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *runtimeVars;
@@ -372,10 +745,12 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         _logLines = [NSMutableArray array];
         _runtimeVars = [NSMutableDictionary dictionary];
         _execStack = [NSMutableArray array];
+        _navButtons = [NSMutableArray array];
+        _searchQuery = @"";
         _timeFormatter = [NSDateFormatter new];
         _timeFormatter.dateFormat = @"HH:mm:ss";
         _selectedMacroId = _store.macros.firstObject[@"id"];
-        [self rebuildSortedTemplateIds];
+        [self rebuildFilteredData];
     }
     return self;
 }
@@ -407,22 +782,19 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self hide]; });
         return;
     }
-    [self stopExecutionWithReason:@"Đã ẩn Visual Macro."];
+    [self stopExecutionWithReason:@"Đã đóng Visual Macro."];
     [self.captureSession stopReplayKitIfNeeded];
     [self closePanel];
-    [self endInputForAlert:self.inputAlert];
+    [self releaseKeyboardFocus];
     self.overlayWindow.hidden = YES;
 }
 
 - (void)toggle {
-    if ([self isVisible]) {
-        [self hide];
-    } else {
-        [self show];
-    }
+    if ([self isVisible]) [self hide];
+    else [self show];
 }
 
-#pragma mark - Helpers & Logging
+#pragma mark - Data Filtering & Helpers
 
 - (nullable NSMutableDictionary *)activeMacro {
     if (self.selectedMacroId.length) {
@@ -443,13 +815,39 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     return nil;
 }
 
-- (void)rebuildSortedTemplateIds {
-    NSArray<NSString *> *keys = self.store.templates.allKeys;
-    self.sortedTemplateIds = [keys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-        NSString *na = self.store.templates[a][@"name"] ?: a;
-        NSString *nb = self.store.templates[b][@"name"] ?: b;
-        return [na localizedCaseInsensitiveCompare:nb];
+- (void)rebuildFilteredData {
+    NSString *q = [self.searchQuery stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!q.length) {
+        self.filteredMacros = [self.store.macros copy];
+    } else {
+        NSMutableArray *list = [NSMutableArray array];
+        for (NSMutableDictionary *m in self.store.macros) {
+            NSString *name = m[@"name"] ?: @"";
+            if ([name rangeOfString:q options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location != NSNotFound) {
+                [list addObject:m];
+            }
+        }
+        self.filteredMacros = list;
+    }
+
+    NSArray<NSString *> *sortedTids = [self.store.templates.allKeys sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        long long ca = [self.store.templates[a][@"createdAt"] longLongValue];
+        long long cb = [self.store.templates[b][@"createdAt"] longLongValue];
+        if (ca != cb) return ca > cb ? NSOrderedAscending : NSOrderedDescending;
+        return [a compare:b];
     }];
+    if (!q.length) {
+        self.filteredTemplateIds = sortedTids;
+    } else {
+        NSMutableArray *tlist = [NSMutableArray array];
+        for (NSString *tid in sortedTids) {
+            NSString *tname = self.store.templates[tid][@"name"] ?: tid;
+            if ([tname rangeOfString:q options:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch].location != NSNotFound) {
+                [tlist addObject:tid];
+            }
+        }
+        self.filteredTemplateIds = tlist;
+    }
 }
 
 - (void)appendLog:(NSString *)message {
@@ -470,24 +868,37 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 - (void)refreshLogView {
     NSMutableString *text = [NSMutableString string];
     if (self.runtimeVars.count > 0) {
-        [text appendString:@"── Biến hiện tại ──\n"];
-        NSArray<NSString *> *keys = [self.runtimeVars.allKeys sortedArrayUsingSelector:@selector(compare:)];
-        for (NSString *k in keys) {
+        [text appendString:@"── Biến đang lưu ──\n"];
+        for (NSString *k in [self.runtimeVars.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
             [text appendFormat:@"  %@ = %@\n", k, self.runtimeVars[k]];
         }
-        [text appendString:@"\n── Nhật ký ──\n"];
+        [text appendString:@"\n── Lịch sử chạy ──\n"];
     }
-    for (NSString *l in self.logLines) {
-        [text appendFormat:@"%@\n", l];
-    }
+    for (NSString *l in self.logLines) [text appendFormat:@"%@\n", l];
     self.logTextView.text = text.length ? text : @"Chưa có nhật ký chạy.";
     if (self.logTextView.text.length > 0) {
-        NSRange bottom = NSMakeRange(self.logTextView.text.length - 1, 1);
-        [self.logTextView scrollRangeToVisible:bottom];
+        [self.logTextView scrollRangeToVisible:NSMakeRange(self.logTextView.text.length - 1, 1)];
     }
 }
 
-#pragma mark - Overlay Setup
++ (void)iconForStepType:(NSString *)type outSymbol:(NSString * _Nonnull * _Nonnull)outSym outColor:(UIColor * _Nonnull * _Nonnull)outCol {
+    if ([type isEqualToString:@"tap"]) { *outSym = @"hand.tap.fill"; *outCol = LCMColorHex(0x10B981, 1.0); return; }
+    if ([type isEqualToString:@"swipe"]) { *outSym = @"hand.draw.fill"; *outCol = LCMColorHex(0xF59E0B, 1.0); return; }
+    if ([type isEqualToString:@"tapTemplate"]) { *outSym = @"photo.fill"; *outCol = LCMColorHex(0x3B82F6, 1.0); return; }
+    if ([type isEqualToString:@"findTemplate"]) { *outSym = @"magnifyingglass"; *outCol = LCMColorHex(0x6366F1, 1.0); return; }
+    if ([type isEqualToString:@"tapText"]) { *outSym = @"character.bubble.fill"; *outCol = LCMColorHex(0x0EA5E9, 1.0); return; }
+    if ([type isEqualToString:@"findText"]) { *outSym = @"doc.text.magnifyingglass"; *outCol = LCMColorHex(0x06B6D4, 1.0); return; }
+    if ([type isEqualToString:@"readText"]) { *outSym = @"text.viewfinder"; *outCol = LCMColorHex(0x8B5CF6, 1.0); return; }
+    if ([type isEqualToString:@"wait"]) { *outSym = @"hourglass"; *outCol = LCMColorHex(0xD97706, 1.0); return; }
+    if ([type isEqualToString:@"setVariable"]) { *outSym = @"pencil"; *outCol = LCMColorHex(0xEC4899, 1.0); return; }
+    if ([type isEqualToString:@"loopStart"] || [type isEqualToString:@"loopEnd"]) { *outSym = @"repeat"; *outCol = LCMColorHex(0x7C3AED, 1.0); return; }
+    if ([type isEqualToString:@"runMacro"]) { *outSym = @"play.fill"; *outCol = LCMColorHex(0x14B8A6, 1.0); return; }
+    if ([type isEqualToString:@"httpRequest"]) { *outSym = @"network"; *outCol = LCMColorHex(0x2563EB, 1.0); return; }
+    if ([type isEqualToString:@"endMacro"]) { *outSym = @"stop.fill"; *outCol = LCMColorHex(0xEF4444, 1.0); return; }
+    *outSym = @"bolt.fill"; *outCol = LCMColorHex(0x64748B, 1.0);
+}
+
+#pragma mark - Overlay & Modern Card UI Setup
 
 - (void)setupOverlayWindow {
     UIWindow *target = [LCAutoClicker.shared automationTargetWindow];
@@ -510,9 +921,7 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     LCMacroOverlayController *vc = [LCMacroOverlayController new];
     vc.view.backgroundColor = UIColor.clearColor;
     __weak typeof(self) weakSelf = self;
-    vc.onLayout = ^{
-        [weakSelf layoutOverlayControls];
-    };
+    vc.onLayout = ^{ [weakSelf layoutOverlayControls]; };
     self.overlayWindow.rootViewController = vc;
     self.overlayWindow.hidden = NO;
 
@@ -522,45 +931,45 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 }
 
 - (void)buildFloatingControlsInView:(UIView *)root {
-    self.pillBar = [[UIView alloc] initWithFrame:CGRectMake(14, 72, 236, 40)];
-    self.pillBar.backgroundColor = [UIColor colorWithRed:0.09 green:0.10 blue:0.14 alpha:0.92];
-    self.pillBar.layer.cornerRadius = 20.0;
+    self.pillBar = [[UIView alloc] initWithFrame:CGRectMake(14, 72, 244, 42)];
+    self.pillBar.backgroundColor = LCMColorHex(0x0F172A, 0.94);
+    self.pillBar.layer.cornerRadius = 21.0;
     self.pillBar.layer.borderWidth = 1.0;
-    self.pillBar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
+    self.pillBar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
     self.pillBar.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.pillBar.layer.shadowOpacity = 0.45;
-    self.pillBar.layer.shadowOffset = CGSizeMake(0, 2);
-    self.pillBar.layer.shadowRadius = 5;
+    self.pillBar.layer.shadowOpacity = 0.35;
+    self.pillBar.layer.shadowOffset = CGSizeMake(0, 3);
+    self.pillBar.layer.shadowRadius = 6;
 
     self.playBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.playBtn.frame = CGRectMake(4, 3, 34, 34);
-    [self.playBtn setTitle:@"▶" forState:UIControlStateNormal];
-    self.playBtn.titleLabel.font = [UIFont boldSystemFontOfSize:16];
-    [self.playBtn setTitleColor:[UIColor colorWithRed:0.22 green:0.90 blue:0.45 alpha:1.0] forState:UIControlStateNormal];
+    self.playBtn.frame = CGRectMake(5, 4, 34, 34);
+    self.playBtn.backgroundColor = LCMColorHex(0x16A34A, 1.0);
+    self.playBtn.tintColor = UIColor.whiteColor;
+    self.playBtn.layer.cornerRadius = 17.0;
+    [self.playBtn setImage:[UIImage systemImageNamed:@"play.fill"] forState:UIControlStateNormal];
     [self.playBtn addTarget:self action:@selector(toggleRun) forControlEvents:UIControlEventTouchUpInside];
     [self.pillBar addSubview:self.playBtn];
 
     self.statusBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.statusBtn.frame = CGRectMake(38, 2, 128, 36);
+    self.statusBtn.frame = CGRectMake(45, 3, 127, 36);
     self.statusBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-    self.statusBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    self.statusBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightBold];
     self.statusBtn.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [self.statusBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     [self.statusBtn addTarget:self action:@selector(openPanel) forControlEvents:UIControlEventTouchUpInside];
     [self.pillBar addSubview:self.statusBtn];
 
     self.captureBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.captureBtn.frame = CGRectMake(166, 3, 34, 34);
-    [self.captureBtn setTitle:@"📷" forState:UIControlStateNormal];
-    self.captureBtn.titleLabel.font = [UIFont systemFontOfSize:15];
+    self.captureBtn.frame = CGRectMake(174, 4, 34, 34);
+    self.captureBtn.tintColor = LCMColorHex(0x60A5FA, 1.0);
+    [self.captureBtn setImage:[UIImage systemImageNamed:@"camera.viewfinder"] forState:UIControlStateNormal];
     [self.captureBtn addTarget:self action:@selector(quickCaptureTemplate) forControlEvents:UIControlEventTouchUpInside];
     [self.pillBar addSubview:self.captureBtn];
 
     self.collapseBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.collapseBtn.frame = CGRectMake(200, 3, 32, 34);
-    [self.collapseBtn setTitle:@"–" forState:UIControlStateNormal];
-    self.collapseBtn.titleLabel.font = [UIFont boldSystemFontOfSize:18];
-    [self.collapseBtn setTitleColor:[UIColor colorWithWhite:0.75 alpha:1.0] forState:UIControlStateNormal];
+    self.collapseBtn.frame = CGRectMake(208, 4, 32, 34);
+    self.collapseBtn.tintColor = LCMColorHex(0x94A3B8, 1.0);
+    [self.collapseBtn setImage:[UIImage systemImageNamed:@"chevron.down"] forState:UIControlStateNormal];
     [self.collapseBtn addTarget:self action:@selector(collapsePill) forControlEvents:UIControlEventTouchUpInside];
     [self.pillBar addSubview:self.collapseBtn];
 
@@ -568,14 +977,14 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     [self.pillBar addGestureRecognizer:pillPan];
     [root addSubview:self.pillBar];
 
-    self.miniBubble = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.miniBubble.frame = CGRectMake(14, 72, 44, 44);
-    self.miniBubble.backgroundColor = [UIColor colorWithRed:0.12 green:0.14 blue:0.22 alpha:0.94];
-    self.miniBubble.layer.cornerRadius = 22.0;
-    self.miniBubble.layer.borderWidth = 1.5;
-    self.miniBubble.layer.borderColor = [UIColor colorWithRed:0.35 green:0.70 blue:1.0 alpha:0.85].CGColor;
-    [self.miniBubble setTitle:@"⚡" forState:UIControlStateNormal];
-    self.miniBubble.titleLabel.font = [UIFont systemFontOfSize:20];
+    self.miniBubble = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.miniBubble.frame = CGRectMake(14, 72, 46, 46);
+    self.miniBubble.backgroundColor = LCMColorHex(0x2563EB, 0.95);
+    self.miniBubble.tintColor = UIColor.whiteColor;
+    self.miniBubble.layer.cornerRadius = 23.0;
+    self.miniBubble.layer.borderWidth = 2.0;
+    self.miniBubble.layer.borderColor = UIColor.whiteColor.CGColor;
+    [self.miniBubble setImage:[UIImage systemImageNamed:@"bolt.fill"] forState:UIControlStateNormal];
     [self.miniBubble addTarget:self action:@selector(expandPill) forControlEvents:UIControlEventTouchUpInside];
     UIPanGestureRecognizer *bubblePan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleFloatingPan:)];
     [self.miniBubble addGestureRecognizer:bubblePan];
@@ -583,80 +992,239 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     [root addSubview:self.miniBubble];
 }
 
+- (UIView *)makeStatCardWithIcon:(NSString *)symbol color:(UIColor *)color valueOut:(UILabel * __strong *)valOut caption:(NSString *)caption {
+    UIView *card = [[UIView alloc] initWithFrame:CGRectZero];
+    card.backgroundColor = UIColor.whiteColor;
+    card.layer.cornerRadius = 14.0;
+    card.layer.borderWidth = 1.0;
+    card.layer.borderColor = LCMColorHex(0xE2E8F0, 1.0).CGColor;
+
+    UIImageView *iv = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:symbol]];
+    iv.tintColor = color;
+    iv.contentMode = UIViewContentModeScaleAspectFit;
+    iv.tag = 11;
+    [card addSubview:iv];
+
+    UILabel *val = [[UILabel alloc] initWithFrame:CGRectZero];
+    val.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
+    val.textColor = color;
+    val.textAlignment = NSTextAlignmentCenter;
+    val.tag = 12;
+    [card addSubview:val];
+    *valOut = val;
+
+    UILabel *cap = [[UILabel alloc] initWithFrame:CGRectZero];
+    cap.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    cap.textColor = LCMColorHex(0x64748B, 1.0);
+    cap.textAlignment = NSTextAlignmentCenter;
+    cap.text = caption;
+    cap.tag = 13;
+    [card addSubview:cap];
+    return card;
+}
+
 - (void)buildBuilderPanelInView:(UIView *)root {
     self.panelBackdrop = [[UIView alloc] initWithFrame:root.bounds];
-    self.panelBackdrop.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+    self.panelBackdrop.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.48];
     self.panelBackdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.panelBackdrop.hidden = YES;
     [root addSubview:self.panelBackdrop];
 
     self.panelCard = [[UIView alloc] initWithFrame:CGRectZero];
-    self.panelCard.backgroundColor = [UIColor colorWithRed:0.10 green:0.11 blue:0.14 alpha:0.97];
-    self.panelCard.layer.cornerRadius = 14.0;
-    self.panelCard.layer.borderWidth = 1.0;
-    self.panelCard.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+    self.panelCard.backgroundColor = LCMColorHex(0xF4F6FB, 1.0);
+    self.panelCard.layer.cornerRadius = 20.0;
     self.panelCard.clipsToBounds = YES;
     [self.panelBackdrop addSubview:self.panelCard];
 
-    self.panelHeaderLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.panelHeaderLabel.textColor = UIColor.whiteColor;
-    self.panelHeaderLabel.font = [UIFont boldSystemFontOfSize:15];
-    self.panelHeaderLabel.text = @"⚡ Visual Macro";
-    [self.panelCard addSubview:self.panelHeaderLabel];
+    // Top Header Bar (White)
+    UIView *topHeader = [[UIView alloc] initWithFrame:CGRectZero];
+    topHeader.tag = 400;
+    topHeader.backgroundColor = UIColor.whiteColor;
+    [self.panelCard addSubview:topHeader];
 
-    UIButton *hideAllBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    hideAllBtn.tag = 301;
-    [hideAllBtn setTitle:@"Tắt" forState:UIControlStateNormal];
-    [hideAllBtn setTitleColor:UIColor.systemRedColor forState:UIControlStateNormal];
-    hideAllBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    [hideAllBtn addTarget:self action:@selector(hide) forControlEvents:UIControlEventTouchUpInside];
-    [self.panelCard addSubview:hideAllBtn];
+    self.panelTitleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.panelTitleLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
+    self.panelTitleLabel.textColor = LCMColorHex(0x0F172A, 1.0);
+    [topHeader addSubview:self.panelTitleLabel];
 
-    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    closeBtn.tag = 302;
-    [closeBtn setTitle:@"Đóng" forState:UIControlStateNormal];
-    [closeBtn setTitleColor:UIColor.systemBlueColor forState:UIControlStateNormal];
-    closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
-    [closeBtn addTarget:self action:@selector(closePanel) forControlEvents:UIControlEventTouchUpInside];
-    [self.panelCard addSubview:closeBtn];
+    self.importTopBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.importTopBtn setImage:[UIImage systemImageNamed:@"square.and.arrow.down"] forState:UIControlStateNormal];
+    self.importTopBtn.tintColor = LCMColorHex(0x334155, 1.0);
+    [self.importTopBtn addTarget:self action:@selector(handleImportJSON) forControlEvents:UIControlEventTouchUpInside];
+    [topHeader addSubview:self.importTopBtn];
 
-    self.tabControl = [[UISegmentedControl alloc] initWithItems:@[@"Kịch bản", @"Các bước", @"Ảnh mẫu", @"Nhật ký"]];
-    self.tabControl.selectedSegmentIndex = 0;
-    [self.tabControl addTarget:self action:@selector(handleTabChanged) forControlEvents:UIControlEventValueChanged];
-    [self.panelCard addSubview:self.tabControl];
+    UIButton *minPanelBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    minPanelBtn.tag = 401;
+    [minPanelBtn setImage:[UIImage systemImageNamed:@"chevron.down.circle.fill"] forState:UIControlStateNormal];
+    minPanelBtn.tintColor = LCMColorHex(0x2563EB, 1.0);
+    [minPanelBtn addTarget:self action:@selector(closePanel) forControlEvents:UIControlEventTouchUpInside];
+    [topHeader addSubview:minPanelBtn];
 
-    self.panelActionBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.panelActionBtn.backgroundColor = [UIColor colorWithRed:0.15 green:0.48 blue:0.95 alpha:1.0];
-    [self.panelActionBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    self.panelActionBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    self.panelActionBtn.layer.cornerRadius = 8.0;
-    [self.panelActionBtn addTarget:self action:@selector(handlePrimaryPanelAction) forControlEvents:UIControlEventTouchUpInside];
-    [self.panelCard addSubview:self.panelActionBtn];
+    UIButton *quitBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    quitBtn.tag = 402;
+    [quitBtn setImage:[UIImage systemImageNamed:@"xmark.circle.fill"] forState:UIControlStateNormal];
+    quitBtn.tintColor = LCMColorHex(0xEF4444, 1.0);
+    [quitBtn addTarget:self action:@selector(hide) forControlEvents:UIControlEventTouchUpInside];
+    [topHeader addSubview:quitBtn];
 
-    self.panelSecondaryBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    self.panelSecondaryBtn.backgroundColor = [UIColor colorWithWhite:0.22 alpha:1.0];
-    [self.panelSecondaryBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    self.panelSecondaryBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    self.panelSecondaryBtn.layer.cornerRadius = 8.0;
-    [self.panelSecondaryBtn addTarget:self action:@selector(handleSecondaryPanelAction) forControlEvents:UIControlEventTouchUpInside];
-    [self.panelCard addSubview:self.panelSecondaryBtn];
+    // Stats Row (Tab 0)
+    self.statsRowView = [[UIView alloc] initWithFrame:CGRectZero];
+    UILabel *l1 = nil, *l2 = nil, *l3 = nil;
+    UIView *c1 = [self makeStatCardWithIcon:@"heart.fill" color:LCMColorHex(0x2563EB, 1.0) valueOut:&l1 caption:@"Macros"];
+    UIView *c2 = [self makeStatCardWithIcon:@"viewfinder" color:LCMColorHex(0x16A34A, 1.0) valueOut:&l2 caption:@"Ảnh mẫu"];
+    UIView *c3 = [self makeStatCardWithIcon:@"bolt.fill" color:LCMColorHex(0x7C3AED, 1.0) valueOut:&l3 caption:@"Các bước"];
+    c1.tag = 501; c2.tag = 502; c3.tag = 503;
+    self.statMacrosLabel = l1; self.statTemplatesLabel = l2; self.statActionsLabel = l3;
+    [self.statsRowView addSubview:c1];
+    [self.statsRowView addSubview:c2];
+    [self.statsRowView addSubview:c3];
+    [self.panelCard addSubview:self.statsRowView];
 
+    // Steps Sub-Header (Tab 1)
+    self.stepsHeaderBar = [[UIView alloc] initWithFrame:CGRectZero];
+    self.loopConfigBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.loopConfigBtn.backgroundColor = UIColor.whiteColor;
+    self.loopConfigBtn.layer.cornerRadius = 10.0;
+    self.loopConfigBtn.layer.borderWidth = 1.0;
+    self.loopConfigBtn.layer.borderColor = LCMColorHex(0xCBD5E1, 1.0).CGColor;
+    [self.loopConfigBtn setTitleColor:LCMColorHex(0x1E293B, 1.0) forState:UIControlStateNormal];
+    self.loopConfigBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [self.loopConfigBtn addTarget:self action:@selector(editActiveMacroLoopConfig) forControlEvents:UIControlEventTouchUpInside];
+    [self.stepsHeaderBar addSubview:self.loopConfigBtn];
+
+    self.runActiveBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.runActiveBtn.backgroundColor = LCMColorHex(0x16A34A, 1.0);
+    self.runActiveBtn.layer.cornerRadius = 10.0;
+    [self.runActiveBtn setTitle:@"▶ Chạy ngay" forState:UIControlStateNormal];
+    [self.runActiveBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    self.runActiveBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    [self.runActiveBtn addTarget:self action:@selector(runActiveFromPanel) forControlEvents:UIControlEventTouchUpInside];
+    [self.stepsHeaderBar addSubview:self.runActiveBtn];
+    [self.panelCard addSubview:self.stepsHeaderBar];
+
+    // Search Bar (Tab 0 & Tab 2)
+    self.searchBox = [[UIView alloc] initWithFrame:CGRectZero];
+    self.searchBox.backgroundColor = UIColor.whiteColor;
+    self.searchBox.layer.cornerRadius = 12.0;
+    self.searchBox.layer.borderWidth = 1.0;
+    self.searchBox.layer.borderColor = LCMColorHex(0xCBD5E1, 1.0).CGColor;
+
+    UIImageView *mag = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"magnifyingglass"]];
+    mag.tintColor = LCMColorHex(0x64748B, 1.0);
+    mag.frame = CGRectMake(12, 10, 18, 18);
+    [self.searchBox addSubview:mag];
+
+    self.searchField = [[UITextField alloc] initWithFrame:CGRectZero];
+    self.searchField.font = [UIFont systemFontOfSize:14];
+    self.searchField.textColor = LCMColorHex(0x0F172A, 1.0);
+    self.searchField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    self.searchField.returnKeyType = UIReturnKeyDone;
+    self.searchField.delegate = self;
+    [self.searchField addTarget:self action:@selector(handleSearchChanged) forControlEvents:UIControlEventEditingChanged];
+    [self.searchBox addSubview:self.searchField];
+    [self.panelCard addSubview:self.searchBox];
+
+    // TableView (Tab 0 & Tab 1)
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     self.tableView.backgroundColor = UIColor.clearColor;
-    self.tableView.separatorColor = [UIColor colorWithWhite:1.0 alpha:0.12];
+    self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
     self.tableView.dataSource = self;
     self.tableView.delegate = self;
-    self.tableView.rowHeight = 56.0;
+    self.tableView.contentInset = UIEdgeInsetsMake(4, 0, 74, 0);
     [self.panelCard addSubview:self.tableView];
 
+    // CollectionView Grid (Tab 2 - Mẫu)
+    UICollectionViewFlowLayout *flow = [[UICollectionViewFlowLayout alloc] init];
+    flow.minimumInteritemSpacing = 10;
+    flow.minimumLineSpacing = 12;
+    flow.sectionInset = UIEdgeInsetsMake(6, 12, 76, 12);
+    self.templateGrid = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:flow];
+    self.templateGrid.backgroundColor = UIColor.clearColor;
+    self.templateGrid.dataSource = self;
+    self.templateGrid.delegate = self;
+    [self.templateGrid registerClass:LCTemplateGridCell.class forCellWithReuseIdentifier:@"LCTemplateGridCell"];
+    self.templateGrid.hidden = YES;
+    [self.panelCard addSubview:self.templateGrid];
+
+    // Log Toolbar + Log View (Tab 3)
+    self.logToolbar = [[UIView alloc] initWithFrame:CGRectZero];
+    UIButton *copyLogBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    copyLogBtn.tag = 601;
+    copyLogBtn.backgroundColor = LCMColorHex(0x2563EB, 1.0);
+    [copyLogBtn setTitle:@"Sao chép nhật ký" forState:UIControlStateNormal];
+    [copyLogBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    copyLogBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    copyLogBtn.layer.cornerRadius = 10.0;
+    [copyLogBtn addTarget:self action:@selector(copyLogs) forControlEvents:UIControlEventTouchUpInside];
+    [self.logToolbar addSubview:copyLogBtn];
+
+    UIButton *clearLogBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    clearLogBtn.tag = 602;
+    clearLogBtn.backgroundColor = UIColor.whiteColor;
+    clearLogBtn.layer.borderWidth = 1.0;
+    clearLogBtn.layer.borderColor = LCMColorHex(0xCBD5E1, 1.0).CGColor;
+    [clearLogBtn setTitle:@"Xóa nhật ký" forState:UIControlStateNormal];
+    [clearLogBtn setTitleColor:LCMColorHex(0xEF4444, 1.0) forState:UIControlStateNormal];
+    clearLogBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    clearLogBtn.layer.cornerRadius = 10.0;
+    [clearLogBtn addTarget:self action:@selector(clearLogs) forControlEvents:UIControlEventTouchUpInside];
+    [self.logToolbar addSubview:clearLogBtn];
+    [self.panelCard addSubview:self.logToolbar];
+
     self.logTextView = [[UITextView alloc] initWithFrame:CGRectZero];
-    self.logTextView.backgroundColor = [UIColor colorWithWhite:0.06 alpha:1.0];
-    self.logTextView.textColor = [UIColor colorWithRed:0.78 green:0.95 blue:0.82 alpha:1.0];
-    self.logTextView.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    self.logTextView.backgroundColor = LCMColorHex(0x0F172A, 1.0);
+    self.logTextView.textColor = LCMColorHex(0xA7F3D0, 1.0);
+    self.logTextView.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightRegular];
     self.logTextView.editable = NO;
-    self.logTextView.layer.cornerRadius = 8.0;
-    self.logTextView.hidden = YES;
+    self.logTextView.layer.cornerRadius = 12.0;
+    self.logTextView.textContainerInset = UIEdgeInsetsMake(10, 10, 10, 10);
     [self.panelCard addSubview:self.logTextView];
+
+    // Floating Action Button (+ / Camera+)
+    self.fabButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.fabButton.backgroundColor = LCMColorHex(0x4F46E5, 1.0);
+    self.fabButton.tintColor = UIColor.whiteColor;
+    self.fabButton.layer.cornerRadius = 26.0;
+    self.fabButton.layer.shadowColor = LCMColorHex(0x1E1B4B, 1.0).CGColor;
+    self.fabButton.layer.shadowOpacity = 0.30;
+    self.fabButton.layer.shadowOffset = CGSizeMake(0, 4);
+    self.fabButton.layer.shadowRadius = 8;
+    [self.fabButton addTarget:self action:@selector(handleFabTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.panelCard addSubview:self.fabButton];
+
+    // Bottom Navigation Bar (4 tabs like Screenshots 1 & 3)
+    self.bottomNavBar = [[UIView alloc] initWithFrame:CGRectZero];
+    self.bottomNavBar.backgroundColor = UIColor.whiteColor;
+    self.bottomNavBar.layer.borderWidth = 0.5;
+    self.bottomNavBar.layer.borderColor = LCMColorHex(0xCBD5E1, 1.0).CGColor;
+    [self.panelCard addSubview:self.bottomNavBar];
+
+    NSArray *tabDefs = @[
+        @{@"title": @"Macro", @"icon": @"play.circle.fill"},
+        @{@"title": @"Các bước", @"icon": @"list.bullet.rectangle.portrait"},
+        @{@"title": @"Mẫu", @"icon": @"viewfinder"},
+        @{@"title": @"Nhật ký", @"icon": @"clock.arrow.circlepath"}
+    ];
+    UIImageSymbolConfiguration *navSymCfg = [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightSemibold];
+    [self.navButtons removeAllObjects];
+    for (NSInteger i = 0; i < (NSInteger)tabDefs.count; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.tag = i;
+        b.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightBold];
+        [b setTitle:[NSString stringWithFormat:@" %@", tabDefs[(NSUInteger)i][@"title"]] forState:UIControlStateNormal];
+        [b setImage:[UIImage systemImageNamed:tabDefs[(NSUInteger)i][@"icon"] withConfiguration:navSymCfg] forState:UIControlStateNormal];
+        [b addTarget:self action:@selector(handleNavTabTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [self.bottomNavBar addSubview:b];
+        [self.navButtons addObject:b];
+    }
+}
+
+- (void)layoutStatCard:(UIView *)card frame:(CGRect)frame {
+    card.frame = frame;
+    CGFloat w = frame.size.width;
+    [card viewWithTag:11].frame = CGRectMake((w - 16) * 0.5, 8, 16, 16);
+    [card viewWithTag:12].frame = CGRectMake(4, 26, w - 8, 22);
+    [card viewWithTag:13].frame = CGRectMake(4, 48, w - 8, 14);
 }
 
 - (void)layoutOverlayControls {
@@ -667,8 +1235,8 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 
     CGRect bounds = root.bounds;
     UIEdgeInsets safe = root.safeAreaInsets;
-    CGFloat maxW = MIN(460.0, bounds.size.width - 20.0);
-    CGFloat maxH = MIN(620.0, bounds.size.height - safe.top - safe.bottom - 24.0);
+    CGFloat maxW = MIN(460.0, bounds.size.width - 16.0);
+    CGFloat maxH = MIN(680.0, bounds.size.height - safe.top - safe.bottom - 16.0);
     self.panelCard.frame = CGRectMake(
         (bounds.size.width - maxW) * 0.5,
         safe.top + (bounds.size.height - safe.top - safe.bottom - maxH) * 0.5,
@@ -677,19 +1245,64 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 
     CGFloat cw = self.panelCard.bounds.size.width;
     CGFloat ch = self.panelCard.bounds.size.height;
-    self.panelHeaderLabel.frame = CGRectMake(14, 10, cw - 128, 28);
-    [self.panelCard viewWithTag:301].frame = CGRectMake(cw - 110, 10, 44, 28);
-    [self.panelCard viewWithTag:302].frame = CGRectMake(cw - 62, 10, 52, 28);
-    self.tabControl.frame = CGRectMake(12, 44, cw - 24, 30);
+    CGFloat headerH = 52.0;
+    CGFloat navH = 56.0;
 
-    CGFloat btnY = 82.0;
-    CGFloat btnW = (cw - 32.0) * 0.5;
-    self.panelActionBtn.frame = CGRectMake(12, btnY, btnW, 34);
-    self.panelSecondaryBtn.frame = CGRectMake(20 + btnW, btnY, btnW, 34);
+    UIView *topHeader = [self.panelCard viewWithTag:400];
+    topHeader.frame = CGRectMake(0, 0, cw, headerH);
+    self.panelTitleLabel.frame = CGRectMake(16, 12, cw - 140, 28);
+    self.importTopBtn.frame = CGRectMake(cw - 116, 10, 34, 32);
+    [topHeader viewWithTag:401].frame = CGRectMake(cw - 78, 10, 34, 32);
+    [topHeader viewWithTag:402].frame = CGRectMake(cw - 42, 10, 34, 32);
 
-    CGRect contentFrame = CGRectMake(8, 124, cw - 16, MAX(60.0, ch - 132));
-    self.tableView.frame = contentFrame;
-    self.logTextView.frame = CGRectInset(contentFrame, 4, 4);
+    self.bottomNavBar.frame = CGRectMake(0, ch - navH, cw, navH);
+    CGFloat tabW = cw / 4.0;
+    for (NSInteger i = 0; i < (NSInteger)self.navButtons.count; i++) {
+        UIButton *b = self.navButtons[(NSUInteger)i];
+        b.frame = CGRectMake(tabW * i + 4, 6, tabW - 8, navH - 12);
+        b.layer.cornerRadius = 12.0;
+    }
+
+    CGFloat y = headerH + 10.0;
+    if (self.selectedTab == 0) {
+        self.statsRowView.frame = CGRectMake(12, y, cw - 24, 70);
+        CGFloat scW = (cw - 24 - 16) / 3.0;
+        [self layoutStatCard:[self.statsRowView viewWithTag:501] frame:CGRectMake(0, 0, scW, 70)];
+        [self layoutStatCard:[self.statsRowView viewWithTag:502] frame:CGRectMake(scW + 8, 0, scW, 70)];
+        [self layoutStatCard:[self.statsRowView viewWithTag:503] frame:CGRectMake((scW + 8) * 2, 0, scW, 70)];
+        y += 78.0;
+    }
+
+    if (self.selectedTab == 1) {
+        self.stepsHeaderBar.frame = CGRectMake(12, y, cw - 24, 38);
+        CGFloat half = (cw - 24 - 10) * 0.5;
+        self.loopConfigBtn.frame = CGRectMake(0, 0, half, 38);
+        self.runActiveBtn.frame = CGRectMake(half + 10, 0, half, 38);
+        y += 46.0;
+    }
+
+    if (self.selectedTab == 0 || self.selectedTab == 2) {
+        self.searchBox.frame = CGRectMake(12, y, cw - 24, 38);
+        self.searchField.frame = CGRectMake(36, 2, cw - 24 - 42, 34);
+        y += 46.0;
+    }
+
+    if (self.selectedTab == 3) {
+        self.logToolbar.frame = CGRectMake(12, y, cw - 24, 38);
+        CGFloat half = (cw - 24 - 10) * 0.5;
+        [self.logToolbar viewWithTag:601].frame = CGRectMake(0, 0, half, 38);
+        [self.logToolbar viewWithTag:602].frame = CGRectMake(half + 10, 0, half, 38);
+        y += 46.0;
+    }
+
+    CGRect bodyFrame = CGRectMake(0, y, cw, MAX(60.0, ch - navH - y));
+    self.tableView.frame = bodyFrame;
+    self.templateGrid.frame = bodyFrame;
+    self.logTextView.frame = CGRectInset(bodyFrame, 12, 4);
+    self.fabButton.frame = CGRectMake(cw - 66, ch - navH - 64, 52, 52);
+
+    if (self.actionGridModal) self.actionGridModal.frame = self.panelCard.bounds;
+    if (self.templateEditorModal) [self layoutTemplateEditorModal];
 }
 
 - (void)keepViewInBounds:(UIView *)view {
@@ -730,23 +1343,41 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 }
 
 - (void)openPanel {
-    if (self.running) {
-        [self stopExecutionWithReason:@"Tạm dừng để mở bảng chỉnh sửa."];
-    }
+    if (self.running) [self stopExecutionWithReason:@"Tạm dừng để chỉnh kịch bản."];
     self.panelBackdrop.hidden = NO;
     [self refreshPanelUI];
 }
 
 - (void)closePanel {
+    [self.panelCard endEditing:YES];
+    [self dismissSubModals];
+    [self releaseKeyboardFocus];
     self.panelBackdrop.hidden = YES;
     [self updatePillStatus];
+}
+
+- (void)handleNavTabTapped:(UIButton *)sender {
+    [self.panelCard endEditing:YES];
+    [self dismissSubModals];
+    [self releaseKeyboardFocus];
+    self.selectedTab = sender.tag;
+    self.searchQuery = @"";
+    self.searchField.text = @"";
+    [self refreshPanelUI];
+}
+
+- (void)handleSearchChanged {
+    self.searchQuery = self.searchField.text ?: @"";
+    [self rebuildFilteredData];
+    if (self.selectedTab == 0) [self.tableView reloadData];
+    else if (self.selectedTab == 2) [self.templateGrid reloadData];
 }
 
 - (void)updatePillStatus {
     NSDictionary *macro = [self activeMacro];
     if (self.running) {
-        [self.playBtn setTitle:@"⏹" forState:UIControlStateNormal];
-        [self.playBtn setTitleColor:UIColor.systemRedColor forState:UIControlStateNormal];
+        self.playBtn.backgroundColor = LCMColorHex(0xEF4444, 1.0);
+        [self.playBtn setImage:[UIImage systemImageNamed:@"stop.fill"] forState:UIControlStateNormal];
         NSDictionary *top = self.execStack.lastObject;
         NSInteger step = top ? [top[@"stepIndex"] integerValue] + 1 : 1;
         NSInteger total = [top[@"actions"] count];
@@ -754,49 +1385,103 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         [self.statusBtn setTitle:[NSString stringWithFormat:@"B%ld/%ld · V%ld", (long)step, (long)MAX(1, total), (long)loop]
                         forState:UIControlStateNormal];
     } else {
-        [self.playBtn setTitle:@"▶" forState:UIControlStateNormal];
-        [self.playBtn setTitleColor:[UIColor colorWithRed:0.22 green:0.90 blue:0.45 alpha:1.0] forState:UIControlStateNormal];
-        NSString *name = macro[@"name"] ?: @"Chưa có macro";
-        [self.statusBtn setTitle:[NSString stringWithFormat:@"⚡ %@", name] forState:UIControlStateNormal];
+        self.playBtn.backgroundColor = LCMColorHex(0x16A34A, 1.0);
+        [self.playBtn setImage:[UIImage systemImageNamed:@"play.fill"] forState:UIControlStateNormal];
+        NSString *name = macro[@"name"] ?: @"Mở Macro";
+        [self.statusBtn setTitle:name forState:UIControlStateNormal];
     }
 }
 
 - (void)refreshPanelUI {
-    self.selectedTab = self.tabControl.selectedSegmentIndex;
+    [self rebuildFilteredData];
     NSDictionary *macro = [self activeMacro];
-    self.panelHeaderLabel.text = macro
-        ? [NSString stringWithFormat:@"⚡ %@", macro[@"name"] ?: @"Macro"]
-        : @"⚡ Visual Macro";
+    NSArray *activeActs = [macro[@"actions"] isKindOfClass:NSArray.class] ? macro[@"actions"] : @[];
 
-    self.tableView.hidden = (self.selectedTab == 3);
+    self.statMacrosLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)self.store.macros.count];
+    self.statTemplatesLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)self.store.templates.count];
+    self.statActionsLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)activeActs.count];
+
+    if (self.selectedTab == 0) self.panelTitleLabel.text = @"Macro của bạn";
+    else if (self.selectedTab == 1) self.panelTitleLabel.text = macro[@"name"] ?: @"Các bước";
+    else if (self.selectedTab == 2) self.panelTitleLabel.text = @"Mẫu nhận diện";
+    else self.panelTitleLabel.text = @"Nhật ký chạy";
+
+    self.importTopBtn.hidden = (self.selectedTab != 0);
+    self.statsRowView.hidden = (self.selectedTab != 0);
+    self.stepsHeaderBar.hidden = (self.selectedTab != 1);
+    self.searchBox.hidden = !(self.selectedTab == 0 || self.selectedTab == 2);
+    self.searchField.placeholder = (self.selectedTab == 0) ? @"Tìm kiếm macro..." : @"Tìm kiếm mẫu...";
+    self.tableView.hidden = !(self.selectedTab == 0 || self.selectedTab == 1);
+    self.templateGrid.hidden = (self.selectedTab != 2);
+    self.logToolbar.hidden = (self.selectedTab != 3);
     self.logTextView.hidden = (self.selectedTab != 3);
+    self.fabButton.hidden = (self.selectedTab == 3);
 
-    if (self.selectedTab == 0) {
-        [self.panelActionBtn setTitle:@"+ Kịch bản mới" forState:UIControlStateNormal];
-        [self.panelSecondaryBtn setTitle:@"Nhập JSON" forState:UIControlStateNormal];
-    } else if (self.selectedTab == 1) {
-        [self.panelActionBtn setTitle:@"+ Thêm bước" forState:UIControlStateNormal];
-        NSInteger lc = [macro[@"loopCount"] integerValue];
-        NSString *loopLbl = lc > 0 ? [NSString stringWithFormat:@"Lặp: %ld vòng", (long)lc] : @"Lặp: Vô hạn";
-        [self.panelSecondaryBtn setTitle:loopLbl forState:UIControlStateNormal];
-    } else if (self.selectedTab == 2) {
-        [self.panelActionBtn setTitle:@"+ Chụp ảnh mẫu" forState:UIControlStateNormal];
-        [self.panelSecondaryBtn setTitle:@"Thử đọc OCR" forState:UIControlStateNormal];
-        [self rebuildSortedTemplateIds];
+    if (self.selectedTab == 2) {
+        self.fabButton.backgroundColor = LCMColorHex(0x2563EB, 1.0);
+        [self.fabButton setImage:[UIImage systemImageNamed:@"camera.fill"] forState:UIControlStateNormal];
     } else {
-        [self.panelActionBtn setTitle:@"Sao chép log" forState:UIControlStateNormal];
-        [self.panelSecondaryBtn setTitle:@"Xóa log" forState:UIControlStateNormal];
-        [self refreshLogView];
+        self.fabButton.backgroundColor = LCMColorHex(0x4F46E5, 1.0);
+        [self.fabButton setImage:[UIImage systemImageNamed:@"plus"] forState:UIControlStateNormal];
     }
-    [self.tableView reloadData];
+
+    NSInteger lc = [macro[@"loopCount"] integerValue];
+    NSString *loopTitle = lc > 0 ? [NSString stringWithFormat:@"🔁 Lặp: %ld vòng", (long)lc] : @"🔁 Lặp: Vô hạn";
+    [self.loopConfigBtn setTitle:loopTitle forState:UIControlStateNormal];
+
+    for (NSInteger i = 0; i < (NSInteger)self.navButtons.count; i++) {
+        UIButton *b = self.navButtons[(NSUInteger)i];
+        BOOL sel = (i == self.selectedTab);
+        b.backgroundColor = sel ? LCMColorHex(0xDBEAFE, 1.0) : UIColor.clearColor;
+        b.tintColor = sel ? LCMColorHex(0x1D4ED8, 1.0) : LCMColorHex(0x64748B, 1.0);
+    }
+
+    [self layoutOverlayControls];
+    if (self.selectedTab == 0 || self.selectedTab == 1) [self.tableView reloadData];
+    else if (self.selectedTab == 2) [self.templateGrid reloadData];
+    else [self refreshLogView];
     [self updatePillStatus];
 }
 
-- (void)handleTabChanged {
-    [self refreshPanelUI];
+#pragma mark - Keyboard & Alert Focus
+
+- (void)acquireKeyboardFocus {
+    if (!self.overlayWindow) return;
+    if (!self.windowBeforeInput) {
+        self.windowBeforeInput = [LCAutoClicker.shared automationTargetWindow];
+    }
+    self.overlayWindow.allowsTextInput = YES;
+    if (!self.overlayWindow.isKeyWindow) [self.overlayWindow makeKeyWindow];
 }
 
-#pragma mark - Alert & Keyboard Focus Management
+- (void)releaseKeyboardFocus {
+    if (!self.overlayWindow) return;
+    BOOL wasKey = self.overlayWindow.isKeyWindow;
+    UIWindow *prev = self.windowBeforeInput;
+    self.windowBeforeInput = nil;
+    self.inputAlert = nil;
+    self.overlayWindow.allowsTextInput = NO;
+    if (!wasKey) return;
+    if (!prev || prev.hidden || prev.windowScene != self.overlayWindow.windowScene) {
+        prev = [LCAutoClicker.shared automationTargetWindow];
+    }
+    if (prev && prev.canBecomeKeyWindow) {
+        if (!prev.isKeyWindow) [prev makeKeyWindow];
+    } else if (self.overlayWindow.isKeyWindow) {
+        [self.overlayWindow resignKeyWindow];
+    }
+}
+
+- (BOOL)textFieldShouldBeginEditing:(UITextField *)textField {
+    [self acquireKeyboardFocus];
+    return YES;
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    if (textField == self.searchField) [self releaseKeyboardFocus];
+    return YES;
+}
 
 - (void)presentAlert:(UIAlertController *)alert {
     LCMacroOverlayWindow *overlay = self.overlayWindow;
@@ -804,51 +1489,24 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     if (!overlay || overlay.hidden || !presenter) return;
 
     if (alert.popoverPresentationController) {
-        alert.popoverPresentationController.sourceView = self.panelCard.hidden ? self.pillBar : self.panelCard;
-        alert.popoverPresentationController.sourceRect = CGRectMake(20, 20, 40, 40);
+        alert.popoverPresentationController.sourceView = self.panelBackdrop.hidden ? self.pillBar : self.panelCard;
+        alert.popoverPresentationController.sourceRect = CGRectMake(24, 24, 40, 40);
     }
-
     if (presenter.presentedViewController) {
-        [self endInputForAlert:self.inputAlert];
-        [presenter dismissViewControllerAnimated:NO completion:^{
-            [self presentAlert:alert];
-        }];
+        [presenter dismissViewControllerAnimated:NO completion:^{ [self presentAlert:alert]; }];
         return;
     }
-
     UITextField *firstInput = alert.textFields.firstObject;
     if (firstInput) {
-        self.windowBeforeInput = [LCAutoClicker.shared automationTargetWindow];
         self.inputAlert = alert;
-        overlay.allowsTextInput = YES;
-        [overlay makeKeyWindow];
+        [self acquireKeyboardFocus];
     }
     [presenter presentViewController:alert animated:YES completion:^{
-        if (self.inputAlert == alert && !overlay.hidden && firstInput.window == overlay) {
+        if (firstInput && !overlay.hidden) {
             if (!overlay.isKeyWindow) [overlay makeKeyWindow];
             [firstInput becomeFirstResponder];
         }
     }];
-}
-
-- (void)endInputForAlert:(nullable UIAlertController *)alert {
-    if (!alert || alert != self.inputAlert) return;
-    LCMacroOverlayWindow *overlay = self.overlayWindow;
-    BOOL restoreKey = overlay.isKeyWindow;
-    [alert.viewIfLoaded endEditing:YES];
-    UIWindow *prev = self.windowBeforeInput;
-    self.inputAlert = nil;
-    self.windowBeforeInput = nil;
-    overlay.allowsTextInput = NO;
-    if (!restoreKey) return;
-    if (!prev || prev.hidden || prev.windowScene != overlay.windowScene) {
-        prev = [LCAutoClicker.shared automationTargetWindow];
-    }
-    if (prev && prev.canBecomeKeyWindow) {
-        if (!prev.isKeyWindow) [prev makeKeyWindow];
-    } else if (overlay.isKeyWindow) {
-        [overlay resignKeyWindow];
-    }
 }
 
 - (void)showMessage:(NSString *)title body:(NSString *)body {
@@ -872,32 +1530,32 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     __weak UIAlertController *weakAlert = alert;
     [alert addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
         NSString *val = weakAlert.textFields.firstObject.text ?: @"";
-        [self endInputForAlert:weakAlert];
+        [self releaseKeyboardFocus];
         if (completion) completion(val);
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:^(UIAlertAction *act) {
-        [self endInputForAlert:weakAlert];
+        [self releaseKeyboardFocus];
         if (completion) completion(nil);
     }]];
     [self presentAlert:alert];
 }
 
-#pragma mark - Panel Actions
+#pragma mark - FAB, Import, Logs
 
-- (void)handlePrimaryPanelAction {
+- (void)handleFabTapped {
     if (self.selectedTab == 0) {
-        [self promptTextWithTitle:@"Tạo kịch bản mới"
-                          message:@"Nhập tên macro:"
+        [self promptTextWithTitle:@"Tạo Macro mới"
+                          message:@"Đặt tên kịch bản:"
                      defaultValue:[NSString stringWithFormat:@"Macro %lu", (unsigned long)self.store.macros.count + 1]
-                      placeholder:@"Ví dụ: Tự nhận thưởng"
+                      placeholder:@"Ví dụ: Tự nhận quà"
                          keyboard:UIKeyboardTypeDefault
-                       completion:^(NSString *value) {
-            if (!value.length) return;
-            NSMutableDictionary *m = [LCMacroStore newDefaultMacroWithName:value];
+                       completion:^(NSString *val) {
+            if (!val.length) return;
+            NSMutableDictionary *m = [LCMacroStore newDefaultMacroWithName:val];
             [self.store.macros addObject:m];
             [self.store saveMacros:nil];
             self.selectedMacroId = m[@"id"];
-            self.tabControl.selectedSegmentIndex = 1;
+            self.selectedTab = 1;
             [self refreshPanelUI];
         }];
     } else if (self.selectedTab == 1) {
@@ -907,45 +1565,510 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
             [self.store saveMacros:nil];
             self.selectedMacroId = m[@"id"];
         }
-        [self showAddStepMenu];
+        [self showActionGridModal];
     } else if (self.selectedTab == 2) {
         [self quickCaptureTemplate];
-    } else if (self.selectedTab == 3) {
-        UIPasteboard.generalPasteboard.string = self.logTextView.text ?: @"";
-        [self showMessage:@"Đã sao chép" body:@"Đã sao chép nhật ký chạy vào bộ nhớ tạm."];
     }
 }
 
-- (void)handleSecondaryPanelAction {
-    if (self.selectedTab == 0) {
-        NSString *clip = UIPasteboard.generalPasteboard.string ?: @"";
-        if (!clip.length) {
-            [self showMessage:@"Bộ nhớ tạm trống" body:@"Hãy sao chép chuỗi JSON macro trước rồi bấm Nhập JSON."];
-            return;
+- (void)handleImportJSON {
+    NSString *clip = UIPasteboard.generalPasteboard.string ?: @"";
+    if (!clip.length) {
+        [self showMessage:@"Bộ nhớ tạm trống" body:@"Hãy sao chép JSON kịch bản trước rồi bấm nút Nhập."];
+        return;
+    }
+    NSError *err = nil;
+    NSMutableDictionary *imported = [self.store importMacroFromJSONString:clip error:&err];
+    if (!imported) {
+        [self showMessage:@"Nhập thất bại" body:err.localizedDescription ?: @"JSON không hợp lệ."];
+        return;
+    }
+    self.selectedMacroId = imported[@"id"];
+    [self refreshPanelUI];
+    [self showMessage:@"Đã nhập Macro" body:[NSString stringWithFormat:@"Đã thêm \"%@\".", imported[@"name"]]];
+}
+
+- (void)runActiveFromPanel {
+    [self closePanel];
+    [self startExecution];
+}
+
+- (void)copyLogs {
+    UIPasteboard.generalPasteboard.string = self.logTextView.text ?: @"";
+    [self showMessage:@"Đã sao chép" body:@"Đã sao chép nhật ký vào bộ nhớ tạm."];
+}
+
+- (void)clearLogs {
+    [self.logLines removeAllObjects];
+    [self refreshLogView];
+}
+
+- (void)dismissSubModals {
+    [self.actionGridModal removeFromSuperview];
+    self.actionGridModal = nil;
+    [self.templateEditorModal removeFromSuperview];
+    self.templateEditorModal = nil;
+}
+
+#pragma mark - "Thêm hành động" 4-Column Visual Grid Modal (Screenshot 2)
+
+- (void)showActionGridModal {
+    [self dismissSubModals];
+    UIView *modal = [[UIView alloc] initWithFrame:self.panelCard.bounds];
+    modal.backgroundColor = LCMColorHex(0x131524, 1.0);
+    modal.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+    UIButton *backBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    backBtn.frame = CGRectMake(10, 10, 36, 36);
+    backBtn.tintColor = UIColor.whiteColor;
+    [backBtn setImage:[UIImage systemImageNamed:@"arrow.left"] forState:UIControlStateNormal];
+    [backBtn addTarget:self action:@selector(dismissSubModals) forControlEvents:UIControlEventTouchUpInside];
+    [modal addSubview:backBtn];
+
+    UILabel *hdr = [[UILabel alloc] initWithFrame:CGRectMake(50, 10, modal.bounds.size.width - 96, 36)];
+    hdr.text = @"Thêm hành động";
+    hdr.textColor = UIColor.whiteColor;
+    hdr.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+    [modal addSubview:hdr];
+
+    UIButton *xBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    xBtn.frame = CGRectMake(modal.bounds.size.width - 44, 10, 36, 36);
+    xBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    xBtn.tintColor = LCMColorHex(0x94A3B8, 1.0);
+    [xBtn setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
+    [xBtn addTarget:self action:@selector(dismissSubModals) forControlEvents:UIControlEventTouchUpInside];
+    [modal addSubview:xBtn];
+
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 52, modal.bounds.size.width, modal.bounds.size.height - 52)];
+    scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [modal addSubview:scroll];
+
+    NSArray *sections = @[
+        @{@"title": @"👆 Chạm & Nhận diện", @"color": @(0x38BDF8), @"items": @[
+            @{@"type": @"tapTemplate",  @"label": @"Mẫu",        @"icon": @"photo.fill",               @"hex": @(0x3B82F6)},
+            @{@"type": @"findTemplate", @"label": @"Tìm mẫu",    @"icon": @"magnifyingglass",          @"hex": @(0x6366F1)},
+            @{@"type": @"tapText",      @"label": @"Chạm chữ",   @"icon": @"character.textbox",        @"hex": @(0x0EA5E9)},
+            @{@"type": @"findText",     @"label": @"Tìm chữ",    @"icon": @"doc.text.magnifyingglass", @"hex": @(0x06B6D4)},
+            @{@"type": @"tap",          @"label": @"Chạm",       @"icon": @"hand.tap.fill",            @"hex": @(0x10B981)},
+            @{@"type": @"swipe",        @"label": @"Vuốt",       @"icon": @"hand.draw.fill",           @"hex": @(0xF59E0B)}
+        ]},
+        @{@"title": @"🎛 Điều khiển", @"color": @(0xA78BFA), @"items": @[
+            @{@"type": @"wait",         @"label": @"Đợi",        @"icon": @"hourglass",                @"hex": @(0xD97706)},
+            @{@"type": @"runMacro",     @"label": @"Chạy Macro", @"icon": @"play.fill",                @"hex": @(0x14B8A6)},
+            @{@"type": @"httpRequest",  @"label": @"HTTP",       @"icon": @"network",                  @"hex": @(0x2563EB)},
+            @{@"type": @"endMacro",     @"label": @"Kết thúc",   @"icon": @"rectangle.portrait.and.arrow.right", @"hex": @(0xEF4444)}
+        ]},
+        @{@"title": @"✏️ Biến & Lặp", @"color": @(0xF472B6), @"items": @[
+            @{@"type": @"setVariable",  @"label": @"Gán biến",   @"icon": @"pencil",                   @"hex": @(0xEC4899)},
+            @{@"type": @"readText",     @"label": @"Đọc chữ",    @"icon": @"text.viewfinder",          @"hex": @(0x8B5CF6)},
+            @{@"type": @"loopStart",    @"label": @"Bắt đầu lặp",@"icon": @"repeat",                   @"hex": @(0x7C3AED)},
+            @{@"type": @"loopEnd",      @"label": @"Kết thúc lặp",@"icon": @"checkmark.circle",        @"hex": @(0x6366F1)}
+        ]}
+    ];
+
+    CGFloat W = modal.bounds.size.width;
+    CGFloat pad = 12.0;
+    CGFloat gap = 8.0;
+    NSInteger cols = (W >= 340.0) ? 4 : 3;
+    CGFloat tileW = (W - pad * 2 - gap * (cols - 1)) / (CGFloat)cols;
+    CGFloat tileH = 84.0;
+    CGFloat curY = 8.0;
+
+    for (NSDictionary *sec in sections) {
+        UILabel *secLbl = [[UILabel alloc] initWithFrame:CGRectMake(pad, curY, W - pad * 2, 22)];
+        secLbl.text = sec[@"title"];
+        secLbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
+        secLbl.textColor = LCMColorHex([sec[@"color"] unsignedIntValue], 1.0);
+        [scroll addSubview:secLbl];
+        curY += 28.0;
+
+        NSArray *items = sec[@"items"];
+        for (NSUInteger i = 0; i < items.count; i++) {
+            NSDictionary *it = items[i];
+            NSInteger r = (NSInteger)(i / (NSUInteger)cols);
+            NSInteger c = (NSInteger)(i % (NSUInteger)cols);
+            uint32_t hex = [it[@"hex"] unsignedIntValue];
+
+            UIControl *tile = [[UIControl alloc] initWithFrame:CGRectMake(pad + c * (tileW + gap), curY + r * (tileH + gap), tileW, tileH)];
+            tile.backgroundColor = LCMColorHex(hex, 0.13);
+            tile.layer.cornerRadius = 14.0;
+            tile.layer.borderWidth = 1.0;
+            tile.layer.borderColor = LCMColorHex(hex, 0.42).CGColor;
+            tile.accessibilityIdentifier = it[@"type"];
+            [tile addTarget:self action:@selector(handleActionTileTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+            UIView *badge = [[UIView alloc] initWithFrame:CGRectMake((tileW - 34) * 0.5, 11, 34, 34)];
+            badge.backgroundColor = LCMColorHex(hex, 0.25);
+            badge.layer.cornerRadius = 10.0;
+            badge.userInteractionEnabled = NO;
+            [tile addSubview:badge];
+
+            UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(7, 7, 20, 20)];
+            iv.image = [UIImage systemImageNamed:it[@"icon"]];
+            iv.tintColor = LCMColorHex(hex, 1.0);
+            iv.contentMode = UIViewContentModeScaleAspectFit;
+            [badge addSubview:iv];
+
+            UILabel *tl = [[UILabel alloc] initWithFrame:CGRectMake(4, 49, tileW - 8, 30)];
+            tl.text = it[@"label"];
+            tl.textColor = LCMColorHex(0xE2E8F0, 1.0);
+            tl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+            tl.textAlignment = NSTextAlignmentCenter;
+            tl.numberOfLines = 2;
+            [tile addSubview:tl];
+
+            [scroll addSubview:tile];
         }
-        NSError *err = nil;
-        NSMutableDictionary *imported = [self.store importMacroFromJSONString:clip error:&err];
-        if (!imported) {
-            [self showMessage:@"Nhập thất bại" body:err.localizedDescription ?: @"JSON không hợp lệ."];
-            return;
+        NSInteger rows = ((NSInteger)items.count + cols - 1) / cols;
+        curY += rows * (tileH + gap) + 12.0;
+    }
+    scroll.contentSize = CGSizeMake(W, curY + 20.0);
+
+    [self.panelCard addSubview:modal];
+    self.actionGridModal = modal;
+}
+
+- (void)handleActionTileTapped:(UIControl *)sender {
+    NSString *type = sender.accessibilityIdentifier ?: @"";
+    [self dismissSubModals];
+    if (type.length) [self createStepOfType:type];
+}
+
+#pragma mark - "Sửa mẫu" Template Editor Modal + Re-Crop (Screenshot 4)
+
+- (void)openTemplateEditorForId:(nullable NSString *)templateId
+                   croppedImage:(UIImage *)croppedImage
+                      fullImage:(nullable UIImage *)fullImage
+                       cropRect:(CGRect)cropRect
+                   captureWidth:(NSInteger)capW
+                  captureHeight:(NSInteger)capH
+                          isNew:(BOOL)isNew {
+    [self dismissSubModals];
+    self.panelBackdrop.hidden = NO;
+
+    self.editingTemplateId = templateId;
+    self.editingCroppedImage = croppedImage;
+    self.editingFullImage = fullImage;
+    self.editingCropRect = cropRect;
+    self.editingCapW = capW;
+    self.editingCapH = capH;
+    self.editingIsNew = isNew;
+
+    NSDictionary *meta = templateId.length ? self.store.templates[templateId] : nil;
+    NSString *initialName = meta[@"name"] ?: [NSString stringWithFormat:@"Mẫu %lu", (unsigned long)self.store.templates.count + 1];
+    float initialThreshold = meta ? [meta[@"threshold"] floatValue] : 0.80f;
+    if (initialThreshold <= 0.1f) initialThreshold = 0.80f;
+
+    UIView *modal = [[UIView alloc] initWithFrame:self.panelCard.bounds];
+    modal.backgroundColor = UIColor.whiteColor;
+    modal.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+    UILabel *hdr = [[UILabel alloc] initWithFrame:CGRectZero];
+    hdr.tag = 701;
+    hdr.text = isNew ? @"Lưu mẫu mới" : @"Sửa mẫu";
+    hdr.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
+    hdr.textColor = LCMColorHex(0x0F172A, 1.0);
+    [modal addSubview:hdr];
+
+    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    closeBtn.tag = 702;
+    closeBtn.tintColor = LCMColorHex(0x475569, 1.0);
+    [closeBtn setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
+    [closeBtn addTarget:self action:@selector(closeTemplateEditor) forControlEvents:UIControlEventTouchUpInside];
+    [modal addSubview:closeBtn];
+
+    UIView *previewBox = [[UIView alloc] initWithFrame:CGRectZero];
+    previewBox.tag = 703;
+    previewBox.backgroundColor = LCMColorHex(0xEEF2F7, 1.0);
+    previewBox.layer.cornerRadius = 14.0;
+    previewBox.layer.borderWidth = 1.0;
+    previewBox.layer.borderColor = LCMColorHex(0xCBD5E1, 1.0).CGColor;
+    [modal addSubview:previewBox];
+
+    self.editorPreviewImageView = [[UIImageView alloc] initWithImage:croppedImage];
+    self.editorPreviewImageView.contentMode = UIViewContentModeScaleAspectFit;
+    [previewBox addSubview:self.editorPreviewImageView];
+
+    UIButton *recropBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    recropBtn.tag = 704;
+    recropBtn.backgroundColor = LCMColorHex(0xCCFBF1, 1.0);
+    recropBtn.tintColor = LCMColorHex(0x0F766E, 1.0);
+    recropBtn.layer.cornerRadius = 14.0;
+    recropBtn.layer.shadowColor = UIColor.blackColor.CGColor;
+    recropBtn.layer.shadowOpacity = 0.18;
+    recropBtn.layer.shadowOffset = CGSizeMake(0, 2);
+    recropBtn.layer.shadowRadius = 4;
+    [recropBtn setImage:[UIImage systemImageNamed:@"crop"] forState:UIControlStateNormal];
+    [recropBtn addTarget:self action:@selector(handleEditorRecropTapped) forControlEvents:UIControlEventTouchUpInside];
+    [previewBox addSubview:recropBtn];
+
+    UILabel *nameCap = [[UILabel alloc] initWithFrame:CGRectZero];
+    nameCap.tag = 705;
+    nameCap.text = @"Tên mẫu";
+    nameCap.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    nameCap.textColor = LCMColorHex(0x475569, 1.0);
+    [modal addSubview:nameCap];
+
+    self.editorNameField = [[UITextField alloc] initWithFrame:CGRectZero];
+    self.editorNameField.text = initialName;
+    self.editorNameField.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    self.editorNameField.textColor = LCMColorHex(0x0F172A, 1.0);
+    self.editorNameField.layer.cornerRadius = 10.0;
+    self.editorNameField.layer.borderWidth = 1.0;
+    self.editorNameField.layer.borderColor = LCMColorHex(0xCBD5E1, 1.0).CGColor;
+    self.editorNameField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 12, 10)];
+    self.editorNameField.leftViewMode = UITextFieldViewModeAlways;
+    self.editorNameField.returnKeyType = UIReturnKeyDone;
+    self.editorNameField.delegate = self;
+    [modal addSubview:self.editorNameField];
+
+    self.editorThresholdLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.editorThresholdLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+    self.editorThresholdLabel.textColor = LCMColorHex(0x1E293B, 1.0);
+    self.editorThresholdLabel.text = [NSString stringWithFormat:@"Ngưỡng khớp: %.0f%%", initialThreshold * 100.0f];
+    [modal addSubview:self.editorThresholdLabel];
+
+    UIButton *testBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    testBtn.tag = 706;
+    testBtn.backgroundColor = LCMColorHex(0xEFF6FF, 1.0);
+    testBtn.layer.cornerRadius = 8.0;
+    [testBtn setTitle:@"🎯 Test thử" forState:UIControlStateNormal];
+    [testBtn setTitleColor:LCMColorHex(0x2563EB, 1.0) forState:UIControlStateNormal];
+    testBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    testBtn.hidden = isNew;
+    [testBtn addTarget:self action:@selector(handleEditorTestTapped) forControlEvents:UIControlEventTouchUpInside];
+    [modal addSubview:testBtn];
+
+    self.editorThresholdSlider = [[UISlider alloc] initWithFrame:CGRectZero];
+    self.editorThresholdSlider.minimumValue = 55.0f;
+    self.editorThresholdSlider.maximumValue = 99.0f;
+    self.editorThresholdSlider.value = roundf(initialThreshold * 100.0f);
+    self.editorThresholdSlider.minimumTrackTintColor = LCMColorHex(0x2563EB, 1.0);
+    [self.editorThresholdSlider addTarget:self action:@selector(handleEditorSliderChanged) forControlEvents:UIControlEventValueChanged];
+    [modal addSubview:self.editorThresholdSlider];
+
+    UIButton *delBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    delBtn.tag = 707;
+    delBtn.backgroundColor = UIColor.whiteColor;
+    delBtn.layer.cornerRadius = 21.0;
+    delBtn.layer.borderWidth = 1.2;
+    delBtn.layer.borderColor = LCMColorHex(0xFCA5A5, 1.0).CGColor;
+    [delBtn setTitle:isNew ? @"Hủy" : @"🗑 Xóa" forState:UIControlStateNormal];
+    [delBtn setTitleColor:LCMColorHex(0xDC2626, 1.0) forState:UIControlStateNormal];
+    delBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    [delBtn addTarget:self action:@selector(handleEditorDeleteTapped) forControlEvents:UIControlEventTouchUpInside];
+    [modal addSubview:delBtn];
+
+    UIButton *saveBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    saveBtn.tag = 708;
+    saveBtn.backgroundColor = LCMColorHex(0x2563EB, 1.0);
+    saveBtn.layer.cornerRadius = 21.0;
+    [saveBtn setTitle:@"💾 Lưu" forState:UIControlStateNormal];
+    [saveBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    saveBtn.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    [saveBtn addTarget:self action:@selector(handleEditorSaveTapped) forControlEvents:UIControlEventTouchUpInside];
+    [modal addSubview:saveBtn];
+
+    [self.panelCard addSubview:modal];
+    self.templateEditorModal = modal;
+    [self layoutTemplateEditorModal];
+}
+
+- (void)layoutTemplateEditorModal {
+    UIView *m = self.templateEditorModal;
+    if (!m) return;
+    m.frame = self.panelCard.bounds;
+    CGFloat w = m.bounds.size.width;
+    CGFloat h = m.bounds.size.height;
+    CGFloat pad = 16.0;
+
+    [m viewWithTag:701].frame = CGRectMake(pad, 12, w - 70, 30);
+    [m viewWithTag:702].frame = CGRectMake(w - 46, 10, 34, 34);
+
+    CGFloat botSectionH = 200.0;
+    CGFloat previewH = MAX(120.0, h - 54.0 - botSectionH);
+    UIView *previewBox = [m viewWithTag:703];
+    previewBox.frame = CGRectMake(pad, 50, w - pad * 2, previewH);
+    self.editorPreviewImageView.frame = CGRectInset(previewBox.bounds, 12, 12);
+    [previewBox viewWithTag:704].frame = CGRectMake(previewBox.bounds.size.width - 56, previewBox.bounds.size.height - 56, 46, 46);
+
+    CGFloat y = CGRectGetMaxY(previewBox.frame) + 12.0;
+    [m viewWithTag:705].frame = CGRectMake(pad, y, w - pad * 2, 16);
+    y += 18.0;
+    self.editorNameField.frame = CGRectMake(pad, y, w - pad * 2, 40);
+    y += 50.0;
+    self.editorThresholdLabel.frame = CGRectMake(pad, y, w - pad * 2 - 96, 26);
+    [m viewWithTag:706].frame = CGRectMake(w - pad - 90, y, 90, 28);
+    y += 30.0;
+    self.editorThresholdSlider.frame = CGRectMake(pad, y, w - pad * 2, 32);
+
+    CGFloat btnW = (w - pad * 3) * 0.5;
+    CGFloat btnY = h - 56.0;
+    [m viewWithTag:707].frame = CGRectMake(pad, btnY, btnW, 42);
+    [m viewWithTag:708].frame = CGRectMake(pad * 2 + btnW, btnY, btnW, 42);
+}
+
+- (void)handleEditorSliderChanged {
+    int pct = (int)roundf(self.editorThresholdSlider.value);
+    self.editorThresholdLabel.text = [NSString stringWithFormat:@"Ngưỡng khớp: %d%%", pct];
+}
+
+- (void)closeTemplateEditor {
+    [self.editorNameField resignFirstResponder];
+    [self releaseKeyboardFocus];
+    [self.templateEditorModal removeFromSuperview];
+    self.templateEditorModal = nil;
+}
+
+- (void)handleEditorRecropTapped {
+    [self.editorNameField resignFirstResponder];
+    [self releaseKeyboardFocus];
+
+    UIImage *sourceFull = self.editingFullImage;
+    if (!sourceFull && self.editingTemplateId.length) {
+        sourceFull = [self.store fullImageForTemplateId:self.editingTemplateId];
+    }
+
+    if (sourceFull) {
+        NSInteger pxW = self.editingCapW > 0 ? self.editingCapW : (NSInteger)CGImageGetWidth(sourceFull.CGImage);
+        NSInteger pxH = self.editingCapH > 0 ? self.editingCapH : (NSInteger)CGImageGetHeight(sourceFull.CGImage);
+        self.panelBackdrop.hidden = YES;
+        self.pillBar.hidden = YES;
+
+        UIView *root = self.overlayWindow.rootViewController.view;
+        LCMacroVisualPickerView *picker = [[LCMacroVisualPickerView alloc] initWithFrame:root.bounds
+                                                                                   image:sourceFull
+                                                                              pixelWidth:pxW
+                                                                             pixelHeight:pxH
+                                                                                    mode:LCMacroPickerBox
+                                                                              initialBox:self.editingCropRect
+                                                                                   title:@"Kéo 4 góc hoặc kéo khung để cắt lại"
+                                                                         allowFullScreen:NO
+                                                                             allowRetake:YES];
+        __weak typeof(self) weakSelf = self;
+        picker.onComplete = ^(BOOL confirmed, CGPoint pA, CGPoint pB, CGRect box) {
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            s.pillBar.hidden = NO;
+            s.panelBackdrop.hidden = NO;
+            if (!confirmed || CGRectIsEmpty(box)) return;
+            UIImage *reCropped = [LCMacroVision cropImage:sourceFull normalizedRect:box];
+            if (reCropped) {
+                s.editingFullImage = sourceFull;
+                s.editingCroppedImage = reCropped;
+                s.editingCropRect = box;
+                s.editingCapW = pxW;
+                s.editingCapH = pxH;
+                s.editorPreviewImageView.image = reCropped;
+            }
+        };
+        picker.onRetakeRequested = ^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            [s recropFromFreshScreenshot];
+        };
+        [root addSubview:picker];
+    } else {
+        [self recropFromFreshScreenshot];
+    }
+}
+
+- (void)recropFromFreshScreenshot {
+    [self captureScreenForVisualPickerWithMode:LCMacroPickerBox
+                                    initialBox:self.editingCropRect
+                                         title:@"Chụp mới: kéo khung chọn lại vùng mẫu"
+                               allowFullScreen:NO
+                                    completion:^(LCMacroFrame *frame, BOOL confirmed, CGPoint pA, CGPoint pB, CGRect box) {
+        self.panelBackdrop.hidden = NO;
+        if (!confirmed || !frame || CGRectIsEmpty(box)) return;
+        UIImage *reCropped = [LCMacroVision cropImage:frame.image normalizedRect:box];
+        if (reCropped) {
+            self.editingFullImage = frame.image;
+            self.editingCroppedImage = reCropped;
+            self.editingCropRect = box;
+            self.editingCapW = frame.width;
+            self.editingCapH = frame.height;
+            self.editorPreviewImageView.image = reCropped;
         }
-        self.selectedMacroId = imported[@"id"];
-        [self rebuildSortedTemplateIds];
+    }];
+}
+
+- (void)handleEditorTestTapped {
+    if (!self.editingTemplateId.length) return;
+    // Persist current slider/crop before testing live so test uses latest edits.
+    [self persistTemplateEditorDismissing:NO];
+    [self testTemplateLive:self.editingTemplateId];
+}
+
+- (void)handleEditorDeleteTapped {
+    if (self.editingIsNew) {
+        [self closeTemplateEditor];
+        return;
+    }
+    NSString *tid = self.editingTemplateId;
+    [self closeTemplateEditor];
+    if (tid.length) {
+        [self.store deleteTemplateWithId:tid];
         [self refreshPanelUI];
-        [self showMessage:@"Nhập thành công" body:[NSString stringWithFormat:@"Đã nhập kịch bản \"%@\".", imported[@"name"]]];
-    } else if (self.selectedTab == 1) {
-        [self editActiveMacroLoopConfig];
-    } else if (self.selectedTab == 2) {
-        [self testLiveOCR];
-    } else if (self.selectedTab == 3) {
-        [self.logLines removeAllObjects];
-        [self refreshLogView];
     }
 }
 
-#pragma mark - Visual Capture & Pickers
+- (void)handleEditorSaveTapped {
+    [self persistTemplateEditorDismissing:YES];
+}
+
+- (void)persistTemplateEditorDismissing:(BOOL)dismiss {
+    [self.editorNameField resignFirstResponder];
+    [self releaseKeyboardFocus];
+    UIImage *croppedImg = self.editingCroppedImage;
+    if (!croppedImg) return;
+
+    NSString *name = [self.editorNameField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!name.length) name = @"Ảnh mẫu";
+    float threshold = roundf(self.editorThresholdSlider.value) / 100.0f;
+
+    NSError *err = nil;
+    if (self.editingIsNew || !self.editingTemplateId.length) {
+        NSMutableDictionary *meta = [self.store saveTemplateImage:croppedImg
+                                                        fullImage:self.editingFullImage
+                                                         cropRect:self.editingCropRect
+                                                             name:name
+                                                        threshold:threshold
+                                                     captureWidth:self.editingCapW
+                                                    captureHeight:self.editingCapH
+                                                            error:&err];
+        if (!meta) {
+            [self showMessage:@"Lưu thất bại" body:err.localizedDescription ?: @"Không lưu được PNG."];
+            return;
+        }
+        self.editingTemplateId = meta[@"id"];
+        self.editingIsNew = NO;
+    } else {
+        NSMutableDictionary *meta = self.store.templates[self.editingTemplateId];
+        if (meta) {
+            meta[@"name"] = name;
+            meta[@"threshold"] = @(threshold);
+        }
+        [self.store updateTemplateId:self.editingTemplateId
+                        croppedImage:croppedImg
+                           fullImage:self.editingFullImage
+                            cropRect:self.editingCropRect
+                        captureWidth:self.editingCapW
+                       captureHeight:self.editingCapH
+                               error:&err];
+    }
+
+    if (dismiss) {
+        [self closeTemplateEditor];
+        self.selectedTab = 2;
+        [self refreshPanelUI];
+    }
+}
+
+#pragma mark - Screen Capture & Visual Pickers
 
 - (void)captureScreenForVisualPickerWithMode:(LCMacroPickerMode)mode
+                                  initialBox:(CGRect)initialBox
                                        title:(NSString *)title
                              allowFullScreen:(BOOL)allowFullScreen
                                   completion:(void (^)(LCMacroFrame * _Nullable frame, BOOL confirmed, CGPoint pA, CGPoint pB, CGRect box))completion {
@@ -966,10 +2089,14 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
             }
             UIView *root = self.overlayWindow.rootViewController.view;
             LCMacroVisualPickerView *picker = [[LCMacroVisualPickerView alloc] initWithFrame:root.bounds
-                                                                                   frameData:frame
+                                                                                       image:frame.image
+                                                                                  pixelWidth:frame.width
+                                                                                 pixelHeight:frame.height
                                                                                         mode:mode
+                                                                                  initialBox:initialBox
                                                                                        title:title
-                                                                             allowFullScreen:allowFullScreen];
+                                                                             allowFullScreen:allowFullScreen
+                                                                                 allowRetake:NO];
             picker.onComplete = ^(BOOL confirmed, CGPoint pA, CGPoint pB, CGRect box) {
                 self.pillBar.hidden = NO;
                 self.panelBackdrop.hidden = !panelWasOpen;
@@ -982,39 +2109,23 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 
 - (void)quickCaptureTemplate {
     [self captureScreenForVisualPickerWithMode:LCMacroPickerBox
+                                    initialBox:CGRectZero
                                          title:@"Kéo vẽ khung quanh nút/biểu tượng cần nhận diện"
                                allowFullScreen:NO
                                     completion:^(LCMacroFrame *frame, BOOL confirmed, CGPoint pA, CGPoint pB, CGRect box) {
         if (!confirmed || !frame || CGRectIsEmpty(box)) return;
         UIImage *cropped = [LCMacroVision cropImage:frame.image normalizedRect:box];
         if (!cropped) {
-            [self showMessage:@"Lỗi cắt ảnh" body:@"Vùng chọn quá nhỏ."];
+            [self showMessage:@"Vùng chọn quá nhỏ" body:@"Hãy kéo khung lớn hơn một chút."];
             return;
         }
-        [self promptTextWithTitle:@"Lưu ảnh mẫu"
-                          message:[NSString stringWithFormat:@"Cỡ ảnh cắt: %ld×%ld px. Đặt tên mẫu:",
-                                   (long)CGImageGetWidth(cropped.CGImage), (long)CGImageGetHeight(cropped.CGImage)]
-                     defaultValue:[NSString stringWithFormat:@"Mẫu %lu", (unsigned long)self.store.templates.count + 1]
-                      placeholder:@"Ví dụ: Nút Nhận"
-                         keyboard:UIKeyboardTypeDefault
-                       completion:^(NSString *name) {
-            if (!name.length) return;
-            NSError *err = nil;
-            NSMutableDictionary *meta = [self.store saveTemplateImage:cropped
-                                                                 name:name
-                                                            threshold:0.84f
-                                                         captureWidth:frame.width
-                                                        captureHeight:frame.height
-                                                                error:&err];
-            if (!meta) {
-                [self showMessage:@"Lưu mẫu thất bại" body:err.localizedDescription ?: @"Không ghi được tệp PNG."];
-                return;
-            }
-            [self rebuildSortedTemplateIds];
-            [self appendLog:[NSString stringWithFormat:@"Đã lưu ảnh mẫu [%@] (%ld×%ld)", name,
-                             (long)[meta[@"width"] integerValue], (long)[meta[@"height"] integerValue]]];
-            if (!self.panelBackdrop.hidden) [self refreshPanelUI];
-        }];
+        [self openTemplateEditorForId:nil
+                         croppedImage:cropped
+                            fullImage:frame.image
+                             cropRect:box
+                         captureWidth:frame.width
+                        captureHeight:frame.height
+                                isNew:YES];
     }];
 }
 
@@ -1023,10 +2134,8 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     if (!meta) return;
     NSInteger tw = 0, th = 0;
     NSData *tmplRGBA = [self.store rgbaDataForTemplateId:templateId outWidth:&tw outHeight:&th];
-    if (!tmplRGBA) {
-        [self showMessage:@"Thiếu ảnh PNG" body:@"Không đọc được file ảnh của mẫu này."];
-        return;
-    }
+    if (!tmplRGBA) return;
+
     BOOL panelWasOpen = !self.panelBackdrop.hidden;
     self.panelBackdrop.hidden = YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
@@ -1038,7 +2147,7 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
                 return;
             }
             float threshold = [meta[@"threshold"] floatValue];
-            if (threshold <= 0.1f) threshold = 0.84f;
+            if (threshold <= 0.1f) threshold = 0.80f;
             NSInteger capW = [meta[@"captureWidth"] integerValue];
             NSInteger capH = [meta[@"captureHeight"] integerValue];
             dispatch_async(self.visionQueue, ^{
@@ -1051,51 +2160,23 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
                                                                              maxResults:5
                                                                               sortOrder:LCMSortByScore];
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    if (hits.count > 0) {
+                    if (hits.firstObject) {
                         LCMacroTemplateMatch *best = hits.firstObject;
-                        [self appendLog:[NSString stringWithFormat:@"Test [%@]: thấy %lu vị trí, cao nhất %.0f%% tại (%.0f%%,%.0f%%)",
-                                         meta[@"name"], (unsigned long)hits.count, best.score * 100.0,
+                        [self appendLog:[NSString stringWithFormat:@"Test [%@]: %.0f%% tại (%.0f%%,%.0f%%)",
+                                         meta[@"name"], best.score * 100.0,
                                          CGRectGetMidX(best.normalizedRect) * 100.0, CGRectGetMidY(best.normalizedRect) * 100.0]];
                         [self flashNormalizedRect:best.normalizedRect
                                             label:[NSString stringWithFormat:@"%@ %.0f%%", meta[@"name"], best.score * 100.0]
-                                       completion:^{
-                            self.panelBackdrop.hidden = !panelWasOpen;
-                        }];
+                                       completion:^{ self.panelBackdrop.hidden = !panelWasOpen; }];
                     } else {
                         self.panelBackdrop.hidden = !panelWasOpen;
-                        [self appendLog:[NSString stringWithFormat:@"Test [%@]: không tìm thấy (ngưỡng %.0f%%)", meta[@"name"], threshold * 100.0]];
-                        [self showMessage:@"Không tìm thấy" body:[NSString stringWithFormat:@"Không thấy \"%@\" ở ngưỡng %.0f%%. Thử hạ ngưỡng xuống 75-80%% nếu giao diện có hiệu ứng.", meta[@"name"], threshold * 100.0]];
+                        [self showMessage:@"Chưa khớp trên màn hình"
+                                     body:[NSString stringWithFormat:@"Không thấy \"%@\" ở ngưỡng %.0f%%.", meta[@"name"], threshold * 100.0]];
                     }
                 });
             });
         }];
     });
-}
-
-- (void)testLiveOCR {
-    [self captureScreenForVisualPickerWithMode:LCMacroPickerBox
-                                         title:@"Kéo chọn vùng đọc chữ OCR (hoặc bấm Toàn màn hình)"
-                               allowFullScreen:YES
-                                    completion:^(LCMacroFrame *frame, BOOL confirmed, CGPoint pA, CGPoint pB, CGRect box) {
-        if (!confirmed || !frame) return;
-        dispatch_async(self.visionQueue, ^{
-            NSError *err = nil;
-            NSArray<LCMacroOCRHit *> *hits = [LCMacroVision recognizeTextInFrame:frame normalizedRegion:box error:&err];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!hits) {
-                    [self showMessage:@"OCR lỗi" body:err.localizedDescription ?: @"Không đọc được chữ."];
-                    return;
-                }
-                NSMutableArray<NSString *> *texts = [NSMutableArray array];
-                for (LCMacroOCRHit *h in hits) {
-                    [texts addObject:[NSString stringWithFormat:@"• %@ (%.0f%%)", h.text, h.confidence * 100.0]];
-                }
-                NSString *joined = texts.count ? [texts componentsJoinedByString:@"\n"] : @"(Không thấy chữ nào)";
-                [self appendLog:[NSString stringWithFormat:@"OCR test: %lu dòng", (unsigned long)hits.count]];
-                [self showMessage:@"Kết quả đọc chữ (Vision OCR)" body:joined];
-            });
-        });
-    }];
 }
 
 - (void)flashNormalizedRect:(CGRect)normRect label:(NSString *)label completion:(nullable void (^)(void))completion {
@@ -1106,21 +2187,21 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     CGRect rect = CGRectMake(
         baseBounds.origin.x + normRect.origin.x * baseBounds.size.width,
         baseBounds.origin.y + normRect.origin.y * baseBounds.size.height,
-        MAX(20.0, normRect.size.width * baseBounds.size.width),
-        MAX(20.0, normRect.size.height * baseBounds.size.height)
+        MAX(22.0, normRect.size.width * baseBounds.size.width),
+        MAX(22.0, normRect.size.height * baseBounds.size.height)
     );
     UIView *box = [[UIView alloc] initWithFrame:rect];
     box.userInteractionEnabled = NO;
-    box.layer.borderColor = [UIColor colorWithRed:0.15 green:0.95 blue:0.45 alpha:1.0].CGColor;
+    box.layer.borderColor = LCMColorHex(0x10B981, 1.0).CGColor;
     box.layer.borderWidth = 3.0;
-    box.backgroundColor = [UIColor colorWithRed:0.15 green:0.95 blue:0.45 alpha:0.20];
+    box.backgroundColor = LCMColorHex(0x10B981, 0.22);
 
-    UILabel *tag = [[UILabel alloc] initWithFrame:CGRectMake(0, -22, MAX(110, rect.size.width), 20)];
-    tag.backgroundColor = [UIColor colorWithRed:0.05 green:0.45 blue:0.20 alpha:0.92];
+    UILabel *tag = [[UILabel alloc] initWithFrame:CGRectMake(0, -22, MAX(120, rect.size.width), 20)];
+    tag.backgroundColor = LCMColorHex(0x065F46, 0.94);
     tag.textColor = UIColor.whiteColor;
     tag.font = [UIFont boldSystemFontOfSize:11];
     tag.text = [NSString stringWithFormat:@" %@ ", label];
-    tag.layer.cornerRadius = 4.0;
+    tag.layer.cornerRadius = 5.0;
     tag.clipsToBounds = YES;
     [box addSubview:tag];
 
@@ -1136,33 +2217,6 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 }
 
 #pragma mark - Step Creation & Editing
-
-- (void)showAddStepMenu {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Thêm bước mới"
-                                                                   message:@"Chọn loại hành động:"
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    __weak typeof(self) weakSelf = self;
-    void (^add)(NSString *, NSString *) = ^(NSString *title, NSString *type) {
-        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [weakSelf createStepOfType:type];
-        }]];
-    };
-    add(@"👆 Chạm tọa độ (chọn trên màn hình)", @"tap");
-    add(@"👉 Vuốt A → B (chọn trên màn hình)", @"swipe");
-    add(@"🖼 Tìm ảnh mẫu & Chạm", @"tapTemplate");
-    add(@"🔎 Tìm ảnh mẫu → lưu tọa độ", @"findTemplate");
-    add(@"🔤 Tìm chữ OCR & Chạm", @"tapText");
-    add(@"📖 Đọc chữ OCR → lưu biến", @"readText");
-    add(@"⏱ Chờ (Wait ms)", @"wait");
-    add(@"🧮 Đặt / tính biến (SetVariable)", @"setVariable");
-    add(@"🔁 Bắt đầu vòng lặp (LoopStart)", @"loopStart");
-    add(@"🔚 Kết thúc vòng lặp (LoopEnd)", @"loopEnd");
-    add(@"🌐 Gọi HTTP / Webhook (Telegram...)", @"httpRequest");
-    add(@"📂 Gọi kịch bản con (RunMacro)", @"runMacro");
-    add(@"🛑 Dừng kịch bản (EndMacro)", @"endMacro");
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentAlert:sheet];
-}
 
 - (void)appendStep:(NSMutableDictionary *)step {
     NSMutableDictionary *macro = [self activeMacro];
@@ -1181,35 +2235,32 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     NSMutableDictionary *step = [LCMacroStore newStepWithType:type];
 
     if ([type isEqualToString:@"tap"]) {
-        [self captureScreenForVisualPickerWithMode:LCMacroPickerPoint
+        [self captureScreenForVisualPickerWithMode:LCMacroPickerPoint initialBox:CGRectZero
                                              title:@"Chạm vào vị trí muốn click trên màn hình game"
                                    allowFullScreen:NO
-                                        completion:^(LCMacroFrame *frame, BOOL confirmed, CGPoint pA, CGPoint pB, CGRect box) {
-            if (!confirmed) return;
-            step[@"x"] = @(pA.x);
-            step[@"y"] = @(pA.y);
+                                        completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
+            if (!ok) return;
+            step[@"x"] = @(pA.x); step[@"y"] = @(pA.y);
             [self appendStep:step];
         }];
         return;
     }
 
     if ([type isEqualToString:@"swipe"]) {
-        [self captureScreenForVisualPickerWithMode:LCMacroPickerSwipe
+        [self captureScreenForVisualPickerWithMode:LCMacroPickerSwipe initialBox:CGRectZero
                                              title:@"Chạm điểm ĐẦU rồi chạm điểm CUỐI đường vuốt"
                                    allowFullScreen:NO
-                                        completion:^(LCMacroFrame *frame, BOOL confirmed, CGPoint pA, CGPoint pB, CGRect box) {
-            if (!confirmed) return;
-            step[@"fromX"] = @(pA.x);
-            step[@"fromY"] = @(pA.y);
-            step[@"toX"] = @(pB.x);
-            step[@"toY"] = @(pB.y);
+                                        completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
+            if (!ok) return;
+            step[@"fromX"] = @(pA.x); step[@"fromY"] = @(pA.y);
+            step[@"toX"] = @(pB.x); step[@"toY"] = @(pB.y);
             [self appendStep:step];
         }];
         return;
     }
 
     if ([type isEqualToString:@"tapTemplate"] || [type isEqualToString:@"findTemplate"]) {
-        [self pickTemplateWithTitle:@"Chọn ảnh mẫu cần tìm" completion:^(NSString *tid) {
+        [self pickTemplateWithTitle:@"Chọn mẫu ảnh" completion:^(NSString *tid) {
             if (!tid.length) return;
             step[@"templateId"] = tid;
             [self appendStep:step];
@@ -1217,13 +2268,11 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         return;
     }
 
-    if ([type isEqualToString:@"tapText"]) {
-        [self promptTextWithTitle:@"Tìm chữ OCR & Chạm"
-                          message:@"Nhập chữ cần tìm (tự bỏ dấu tiếng Việt):"
-                     defaultValue:@""
-                      placeholder:@"Ví dụ: Nhận thưởng"
-                         keyboard:UIKeyboardTypeDefault
-                       completion:^(NSString *val) {
+    if ([type isEqualToString:@"tapText"] || [type isEqualToString:@"findText"]) {
+        [self promptTextWithTitle:[type isEqualToString:@"tapText"] ? @"Chạm chữ OCR" : @"Tìm chữ lưu biến"
+                          message:@"Nhập nội dung chữ cần tìm (không phân biệt dấu):"
+                     defaultValue:@"" placeholder:@"Ví dụ: Nhận thưởng"
+                         keyboard:UIKeyboardTypeDefault completion:^(NSString *val) {
             if (!val.length) return;
             step[@"text"] = val;
             [self appendStep:step];
@@ -1232,20 +2281,16 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     }
 
     if ([type isEqualToString:@"readText"]) {
-        [self captureScreenForVisualPickerWithMode:LCMacroPickerBox
+        [self captureScreenForVisualPickerWithMode:LCMacroPickerBox initialBox:CGRectZero
                                              title:@"Kéo chọn vùng đọc chữ OCR (hoặc Toàn màn hình)"
                                    allowFullScreen:YES
-                                        completion:^(LCMacroFrame *frame, BOOL confirmed, CGPoint pA, CGPoint pB, CGRect box) {
-            if (!confirmed) return;
+                                        completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
+            if (!ok) return;
             step[@"region"] = [LCMacroStore dictionaryFromRect:box];
-            [self promptTextWithTitle:@"Tên biến lưu chữ đọc được"
-                              message:nil
-                         defaultValue:@"ocr"
-                          placeholder:@"ocr"
-                             keyboard:UIKeyboardTypeDefault
-                           completion:^(NSString *varName) {
-                if (!varName.length) return;
-                step[@"variableName"] = varName;
+            [self promptTextWithTitle:@"Tên biến lưu chữ" message:nil defaultValue:@"ocr" placeholder:@"ocr"
+                             keyboard:UIKeyboardTypeDefault completion:^(NSString *vn) {
+                if (!vn.length) return;
+                step[@"variableName"] = vn;
                 [self appendStep:step];
             }];
         }];
@@ -1253,12 +2298,8 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     }
 
     if ([type isEqualToString:@"wait"]) {
-        [self promptTextWithTitle:@"Thời gian chờ (ms)"
-                          message:@"1000 ms = 1 giây:"
-                     defaultValue:@"1000"
-                      placeholder:@"1000"
-                         keyboard:UIKeyboardTypeNumberPad
-                       completion:^(NSString *val) {
+        [self promptTextWithTitle:@"Thời gian đợi (ms)" message:@"1000 ms = 1 giây:"
+                     defaultValue:@"1000" placeholder:@"1000" keyboard:UIKeyboardTypeNumberPad completion:^(NSString *val) {
             if (!val.length) return;
             step[@"durationMs"] = @(MAX(10, val.integerValue));
             [self appendStep:step];
@@ -1272,12 +2313,8 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     }
 
     if ([type isEqualToString:@"loopStart"]) {
-        [self promptTextWithTitle:@"Số lần lặp (0 = vô hạn)"
-                          message:@"Nhớ thêm bước LoopEnd sau nhóm bước cần lặp:"
-                     defaultValue:@"5"
-                      placeholder:@"5"
-                         keyboard:UIKeyboardTypeNumberPad
-                       completion:^(NSString *val) {
+        [self promptTextWithTitle:@"Số vòng lặp (0 = vô hạn)" message:@"Thêm bước 'Kết thúc lặp' ở cuối cụm cần lặp:"
+                     defaultValue:@"5" placeholder:@"5" keyboard:UIKeyboardTypeNumberPad completion:^(NSString *val) {
             if (!val.length) return;
             step[@"maxCount"] = @(MAX(0, val.integerValue));
             [self appendStep:step];
@@ -1286,7 +2323,7 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     }
 
     if ([type isEqualToString:@"runMacro"]) {
-        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Chọn kịch bản con" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Chọn Macro cần gọi" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
         for (NSDictionary *m in self.store.macros) {
             if ([m[@"id"] isEqualToString:self.selectedMacroId]) continue;
             [sheet addAction:[UIAlertAction actionWithTitle:m[@"name"] ?: @"Macro" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
@@ -1300,12 +2337,8 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     }
 
     if ([type isEqualToString:@"httpRequest"]) {
-        [self promptTextWithTitle:@"URL HTTP Request"
-                          message:@"Hỗ trợ chèn biến ${tenBien} trong URL:"
-                     defaultValue:@"https://"
-                      placeholder:@"https://api.telegram.org/..."
-                         keyboard:UIKeyboardTypeURL
-                       completion:^(NSString *val) {
+        [self promptTextWithTitle:@"URL HTTP Request" message:@"Hỗ trợ chèn biến ${tenBien}:"
+                     defaultValue:@"https://" placeholder:@"https://..." keyboard:UIKeyboardTypeURL completion:^(NSString *val) {
             if (!val.length) return;
             step[@"url"] = val;
             [self appendStep:step];
@@ -1313,22 +2346,22 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         return;
     }
 
-    // loopEnd / endMacro
     [self appendStep:step];
 }
 
 - (void)pickTemplateWithTitle:(NSString *)title completion:(void (^)(NSString * _Nullable templateId))completion {
-    [self rebuildSortedTemplateIds];
-    if (self.sortedTemplateIds.count == 0) {
-        [self showMessage:@"Chưa có ảnh mẫu" body:@"Vào tab Ảnh mẫu (hoặc bấm nút 📷) để chụp ít nhất 1 ảnh mẫu trước."];
+    [self rebuildFilteredData];
+    NSArray<NSString *> *allIds = self.store.templates.allKeys;
+    if (allIds.count == 0) {
+        [self showMessage:@"Chưa có ảnh mẫu" body:@"Chuyển sang tab 'Mẫu' bấm nút máy ảnh để chụp mẫu trước."];
         if (completion) completion(nil);
         return;
     }
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    for (NSString *tid in self.sortedTemplateIds) {
+    for (NSString *tid in allIds) {
         NSDictionary *meta = self.store.templates[tid];
-        NSString *label = [NSString stringWithFormat:@"%@ (%.0f%%)", meta[@"name"] ?: tid, [meta[@"threshold"] floatValue] * 100.0];
-        [sheet addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *lbl = [NSString stringWithFormat:@"%@ (%.0f%%)", meta[@"name"] ?: tid, [meta[@"threshold"] floatValue] * 100.0];
+        [sheet addAction:[UIAlertAction actionWithTitle:lbl style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             if (completion) completion(tid);
         }]];
     }
@@ -1339,37 +2372,25 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 }
 
 - (void)editSetVariableStep:(NSMutableDictionary *)step isNew:(BOOL)isNew {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Đặt / Tính toán biến"
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Gán / Tính toán biến"
                                                                    message:@"Phép toán: set, append, add, sub, mul, div"
                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Tên biến (vd: count)";
-        tf.text = step[@"variableName"] ?: @"count";
-    }];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Phép toán (set / add / sub / append)";
-        tf.text = step[@"operation"] ?: @"set";
-    }];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Giá trị (vd: 1 hoặc ${ocr})";
-        tf.text = step[@"value"] ?: @"0";
-    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Tên biến"; tf.text = step[@"variableName"] ?: @"count"; }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Phép toán (set/add/sub/append)"; tf.text = step[@"operation"] ?: @"set"; }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Giá trị (vd: 1 hoặc ${ocr})"; tf.text = step[@"value"] ?: @"0"; }];
     __weak UIAlertController *weakAlert = alert;
     [alert addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        NSArray<UITextField *> *tfs = weakAlert.textFields;
-        NSString *vName = tfs.count > 0 ? (tfs[0].text ?: @"") : @"";
-        NSString *op = tfs.count > 1 ? (tfs[1].text.lowercaseString ?: @"set") : @"set";
-        NSString *val = tfs.count > 2 ? (tfs[2].text ?: @"") : @"";
-        [self endInputForAlert:weakAlert];
-        if (!vName.length) return;
-        step[@"variableName"] = vName;
-        step[@"operation"] = op.length ? op : @"set";
-        step[@"value"] = val;
+        NSString *vn = weakAlert.textFields[0].text ?: @"";
+        NSString *op = weakAlert.textFields[1].text.lowercaseString ?: @"set";
+        NSString *val = weakAlert.textFields[2].text ?: @"";
+        [self releaseKeyboardFocus];
+        if (!vn.length) return;
+        step[@"variableName"] = vn; step[@"operation"] = op.length ? op : @"set"; step[@"value"] = val;
         if (isNew) [self appendStep:step];
         else { [self.store saveMacros:nil]; [self refreshPanelUI]; }
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
-        [self endInputForAlert:weakAlert];
+        [self releaseKeyboardFocus];
     }]];
     [self presentAlert:alert];
 }
@@ -1378,7 +2399,7 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     NSMutableDictionary *macro = [self activeMacro];
     NSMutableArray *actions = macro[@"actions"];
     if (index < 0 || index >= (NSInteger)actions.count) return;
-    NSMutableDictionary *step = actions[index];
+    NSMutableDictionary *step = actions[(NSUInteger)index];
     NSString *type = step[@"type"] ?: @"";
 
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Bước %ld", (long)index + 1]
@@ -1387,24 +2408,23 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 
     if ([type isEqualToString:@"tap"]) {
         [sheet addAction:[UIAlertAction actionWithTitle:@"📍 Chọn lại điểm chạm" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self captureScreenForVisualPickerWithMode:LCMacroPickerPoint title:@"Chạm vị trí mới" allowFullScreen:NO
+            [self captureScreenForVisualPickerWithMode:LCMacroPickerPoint initialBox:CGRectZero title:@"Chạm vị trí mới" allowFullScreen:NO
                                             completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
                 if (!ok) return;
                 step[@"x"] = @(pA.x); step[@"y"] = @(pA.y); step[@"coordVar"] = @"";
                 [self.store saveMacros:nil]; [self refreshPanelUI];
             }];
         }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"🎯 Chạm theo biến tọa độ (coordVar)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self promptTextWithTitle:@"Tên biến tọa độ" message:@"Để trống để dùng tọa độ cố định:"
+        [sheet addAction:[UIAlertAction actionWithTitle:@"🎯 Chạm theo biến tọa độ" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [self promptTextWithTitle:@"Tên biến tọa độ" message:@"Để trống nếu dùng điểm cố định:"
                          defaultValue:step[@"coordVar"] ?: @"" placeholder:@"pos" keyboard:UIKeyboardTypeDefault completion:^(NSString *v) {
                 if (!v) return;
-                step[@"coordVar"] = v;
-                [self.store saveMacros:nil]; [self refreshPanelUI];
+                step[@"coordVar"] = v; [self.store saveMacros:nil]; [self refreshPanelUI];
             }];
         }]];
     } else if ([type isEqualToString:@"swipe"]) {
         [sheet addAction:[UIAlertAction actionWithTitle:@"👉 Chọn lại đường vuốt" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self captureScreenForVisualPickerWithMode:LCMacroPickerSwipe title:@"Chạm điểm đầu → điểm cuối" allowFullScreen:NO
+            [self captureScreenForVisualPickerWithMode:LCMacroPickerSwipe initialBox:CGRectZero title:@"Chạm điểm đầu → điểm cuối" allowFullScreen:NO
                                             completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
                 if (!ok) return;
                 step[@"fromX"] = @(pA.x); step[@"fromY"] = @(pA.y); step[@"toX"] = @(pB.x); step[@"toY"] = @(pB.y);
@@ -1415,12 +2435,12 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         [sheet addAction:[UIAlertAction actionWithTitle:@"🖼 Đổi ảnh mẫu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             [self pickTemplateWithTitle:@"Chọn ảnh mẫu" completion:^(NSString *tid) {
                 if (!tid.length) return;
-                step[@"templateId"] = tid;
-                [self.store saveMacros:nil]; [self refreshPanelUI];
+                step[@"templateId"] = tid; [self.store saveMacros:nil]; [self refreshPanelUI];
             }];
         }]];
         [sheet addAction:[UIAlertAction actionWithTitle:@"📐 Giới hạn vùng tìm (ROI)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self captureScreenForVisualPickerWithMode:LCMacroPickerBox title:@"Kéo chọn vùng tìm ảnh (hoặc Toàn màn hình)" allowFullScreen:YES
+            CGRect cur = [LCMacroStore rectFromDictionary:step[@"region"]];
+            [self captureScreenForVisualPickerWithMode:LCMacroPickerBox initialBox:cur title:@"Kéo chọn vùng tìm ảnh (hoặc Toàn màn hình)" allowFullScreen:YES
                                             completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
                 if (!ok) return;
                 step[@"region"] = [LCMacroStore dictionaryFromRect:box];
@@ -1433,21 +2453,20 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
                          defaultValue:[NSString stringWithFormat:@"%ld", (long)[step[@"timeoutMs"] integerValue]]
                           placeholder:@"3000" keyboard:UIKeyboardTypeNumberPad completion:^(NSString *v) {
                 if (!v.length) return;
-                step[@"timeoutMs"] = @(MAX(0, v.integerValue));
-                [self.store saveMacros:nil]; [self refreshPanelUI];
+                step[@"timeoutMs"] = @(MAX(0, v.integerValue)); [self.store saveMacros:nil]; [self refreshPanelUI];
             }];
         }]];
-    } else if ([type isEqualToString:@"tapText"]) {
+    } else if ([type isEqualToString:@"tapText"] || [type isEqualToString:@"findText"]) {
         [sheet addAction:[UIAlertAction actionWithTitle:@"✏️ Đổi chữ cần tìm" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             [self promptTextWithTitle:@"Chữ cần tìm" message:nil defaultValue:step[@"text"] ?: @"" placeholder:@"Chữ"
                              keyboard:UIKeyboardTypeDefault completion:^(NSString *v) {
                 if (!v.length) return;
-                step[@"text"] = v;
-                [self.store saveMacros:nil]; [self refreshPanelUI];
+                step[@"text"] = v; [self.store saveMacros:nil]; [self refreshPanelUI];
             }];
         }]];
         [sheet addAction:[UIAlertAction actionWithTitle:@"📐 Giới hạn vùng tìm OCR" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self captureScreenForVisualPickerWithMode:LCMacroPickerBox title:@"Kéo chọn vùng tìm chữ (hoặc Toàn màn hình)" allowFullScreen:YES
+            CGRect cur = [LCMacroStore rectFromDictionary:step[@"region"]];
+            [self captureScreenForVisualPickerWithMode:LCMacroPickerBox initialBox:cur title:@"Kéo chọn vùng OCR (hoặc Toàn màn hình)" allowFullScreen:YES
                                             completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
                 if (!ok) return;
                 step[@"region"] = [LCMacroStore dictionaryFromRect:box];
@@ -1455,12 +2474,11 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
             }];
         }]];
     } else if ([type isEqualToString:@"wait"]) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"⏱ Sửa thời gian chờ (ms)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self promptTextWithTitle:@"Chờ (ms)" message:nil defaultValue:[NSString stringWithFormat:@"%ld", (long)[step[@"durationMs"] integerValue]]
+        [sheet addAction:[UIAlertAction actionWithTitle:@"⏱ Sửa thời gian đợi (ms)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [self promptTextWithTitle:@"Đợi (ms)" message:nil defaultValue:[NSString stringWithFormat:@"%ld", (long)[step[@"durationMs"] integerValue]]
                           placeholder:@"1000" keyboard:UIKeyboardTypeNumberPad completion:^(NSString *v) {
                 if (!v.length) return;
-                step[@"durationMs"] = @(MAX(10, v.integerValue));
-                [self.store saveMacros:nil]; [self refreshPanelUI];
+                step[@"durationMs"] = @(MAX(10, v.integerValue)); [self.store saveMacros:nil]; [self refreshPanelUI];
             }];
         }]];
     } else if ([type isEqualToString:@"setVariable"]) {
@@ -1469,29 +2487,26 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         }]];
     }
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"🔀 Gán / sửa điều kiện (IF)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [sheet addAction:[UIAlertAction actionWithTitle:@"🔀 Điều kiện thực thi (IF)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self editConditionForStep:step];
     }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"⏲ Delay sau bước (%ld ms)", (long)[step[@"postDelayMs"] integerValue]]
+    [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"⏲ Nghỉ sau bước (%ld ms)", (long)[step[@"postDelayMs"] integerValue]]
                                               style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self promptTextWithTitle:@"Delay sau bước (ms)" message:nil
+        [self promptTextWithTitle:@"Nghỉ sau bước (ms)" message:nil
                      defaultValue:[NSString stringWithFormat:@"%ld", (long)[step[@"postDelayMs"] integerValue]]
                       placeholder:@"250" keyboard:UIKeyboardTypeNumberPad completion:^(NSString *v) {
             if (!v.length) return;
-            step[@"postDelayMs"] = @(MAX(0, v.integerValue));
-            [self.store saveMacros:nil]; [self refreshPanelUI];
+            step[@"postDelayMs"] = @(MAX(0, v.integerValue)); [self.store saveMacros:nil]; [self refreshPanelUI];
         }];
     }]];
-
     if (index > 0) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"⬆️ Di chuyển lên" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"⬆️ Đưa lên trên" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             [actions exchangeObjectAtIndex:(NSUInteger)index withObjectAtIndex:(NSUInteger)(index - 1)];
             [self.store saveMacros:nil]; [self refreshPanelUI];
         }]];
     }
     if (index + 1 < (NSInteger)actions.count) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"⬇️ Di chuyển xuống" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"⬇️ Đưa xuống dưới" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             [actions exchangeObjectAtIndex:(NSUInteger)index withObjectAtIndex:(NSUInteger)(index + 1)];
             [self.store saveMacros:nil]; [self refreshPanelUI];
         }]];
@@ -1505,29 +2520,28 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 }
 
 - (void)editConditionForStep:(NSMutableDictionary *)step {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Điều kiện thực thi bước"
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Điều kiện (IF)"
                                                                    message:[LCMacroStore summaryForCondition:step[@"condition"] templates:self.store.templates]
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Không có điều kiện (luôn chạy)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [step removeObjectForKey:@"condition"];
-        [self.store saveMacros:nil]; [self refreshPanelUI];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Luôn chạy (bỏ điều kiện)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [step removeObjectForKey:@"condition"]; [self.store saveMacros:nil]; [self refreshPanelUI];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Nếu THẤY ảnh mẫu → chạy" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self pickTemplateWithTitle:@"Chọn ảnh mẫu điều kiện" completion:^(NSString *tid) {
+        [self pickTemplateWithTitle:@"Chọn ảnh mẫu" completion:^(NSString *tid) {
             if (!tid.length) return;
             step[@"condition"] = [@{@"type": @"templateVisible", @"templateId": tid, @"invert": @NO, @"onFalse": @"skip"} mutableCopy];
             [self.store saveMacros:nil]; [self refreshPanelUI];
         }];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Nếu KHÔNG thấy ảnh mẫu → chạy" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self pickTemplateWithTitle:@"Chọn ảnh mẫu điều kiện" completion:^(NSString *tid) {
+        [self pickTemplateWithTitle:@"Chọn ảnh mẫu" completion:^(NSString *tid) {
             if (!tid.length) return;
             step[@"condition"] = [@{@"type": @"templateVisible", @"templateId": tid, @"invert": @YES, @"onFalse": @"skip"} mutableCopy];
             [self.store saveMacros:nil]; [self refreshPanelUI];
         }];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Nếu THẤY chữ OCR → chạy" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self promptTextWithTitle:@"Chữ điều kiện" message:nil defaultValue:@"" placeholder:@"Ví dụ: Hoàn thành"
+        [self promptTextWithTitle:@"Chữ điều kiện" message:nil defaultValue:@"" placeholder:@"Ví dụ: Bắt đầu"
                          keyboard:UIKeyboardTypeDefault completion:^(NSString *v) {
             if (!v.length) return;
             step[@"condition"] = [@{@"type": @"textVisible", @"text": v, @"ignoreDiacritics": @YES, @"invert": @NO, @"onFalse": @"skip"} mutableCopy];
@@ -1540,26 +2554,26 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
                                                              preferredStyle:UIAlertControllerStyleAlert];
         NSDictionary *cur = [step[@"condition"] isKindOfClass:NSDictionary.class] ? step[@"condition"] : @{};
         [al addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Tên biến"; tf.text = cur[@"variableName"] ?: @"count"; }];
-        [al addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Toán tử (==, !=, <, >)"; tf.text = cur[@"operator"] ?: @"=="; }];
-        [al addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Giá trị đích"; tf.text = cur[@"targetValue"] ?: @"0"; }];
+        [al addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Toán tử"; tf.text = cur[@"operator"] ?: @"=="; }];
+        [al addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Giá trị"; tf.text = cur[@"targetValue"] ?: @"0"; }];
         __weak UIAlertController *weakAl = al;
         [al addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
             NSString *vn = weakAl.textFields[0].text ?: @"";
             NSString *op = weakAl.textFields[1].text ?: @"==";
             NSString *tv = weakAl.textFields[2].text ?: @"";
-            [self endInputForAlert:weakAl];
+            [self releaseKeyboardFocus];
             if (!vn.length) return;
             step[@"condition"] = [@{@"type": @"checkVariable", @"variableName": vn, @"operator": op, @"targetValue": tv, @"invert": @NO, @"onFalse": @"skip"} mutableCopy];
             [self.store saveMacros:nil]; [self refreshPanelUI];
         }]];
         [al addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:^(UIAlertAction *act) {
-            [self endInputForAlert:weakAl];
+            [self releaseKeyboardFocus];
         }]];
         [self presentAlert:al];
     }]];
     if ([step[@"condition"] isKindOfClass:NSMutableDictionary.class]) {
         NSMutableDictionary *cond = step[@"condition"];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"Khi SAI: Bỏ qua bước / Thoát lặp / Dừng" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [sheet addAction:[UIAlertAction actionWithTitle:@"Đổi hành động khi SAI (Bỏ qua / Thoát lặp / Dừng)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             NSString *cur = cond[@"onFalse"] ?: @"skip";
             cond[@"onFalse"] = [cur isEqualToString:@"skip"] ? @"breakLoop" : ([cur isEqualToString:@"breakLoop"] ? @"stop" : @"skip");
             [self.store saveMacros:nil]; [self refreshPanelUI];
@@ -1572,8 +2586,8 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 - (void)editActiveMacroLoopConfig {
     NSMutableDictionary *macro = [self activeMacro];
     if (!macro) return;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Cấu hình vòng lặp kịch bản"
-                                                                   message:@"Số vòng = 0 nghĩa là lặp vô hạn đến khi bấm Dừng."
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Vòng lặp kịch bản"
+                                                                   message:@"0 = lặp vô hạn đến khi bấm Dừng."
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"Số vòng (0 = vô hạn)";
@@ -1589,169 +2603,178 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     [alert addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         NSInteger lc = MAX(0, weakAlert.textFields[0].text.integerValue);
         NSInteger ld = MAX(0, weakAlert.textFields[1].text.integerValue);
-        [self endInputForAlert:weakAlert];
+        [self releaseKeyboardFocus];
         macro[@"loopCount"] = @(lc);
         macro[@"loopDelayMs"] = @(ld);
-        [self.store saveMacros:nil];
-        [self refreshPanelUI];
+        [self.store saveMacros:nil]; [self refreshPanelUI];
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
-        [self endInputForAlert:weakAlert];
+        [self releaseKeyboardFocus];
     }]];
     [self presentAlert:alert];
 }
 
-#pragma mark - UITableViewDataSource / Delegate
+- (void)showMacroMoreSheet:(NSMutableDictionary *)m {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:m[@"name"] ?: @"Macro" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"✏️ Đổi tên Macro" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self promptTextWithTitle:@"Đổi tên" message:nil defaultValue:m[@"name"] ?: @"" placeholder:@"Tên"
+                         keyboard:UIKeyboardTypeDefault completion:^(NSString *v) {
+            if (!v.length) return;
+            m[@"name"] = v; [self.store saveMacros:nil]; [self refreshPanelUI];
+        }];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"📋 Nhân bản Macro" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSData *d = [NSJSONSerialization dataWithJSONObject:m options:0 error:nil];
+        NSMutableDictionary *copy = d ? [NSJSONSerialization JSONObjectWithData:d options:NSJSONReadingMutableContainers error:nil] : nil;
+        if ([copy isKindOfClass:NSMutableDictionary.class]) {
+            copy[@"id"] = [LCMacroStore newIdentifier];
+            copy[@"name"] = [NSString stringWithFormat:@"%@ (bản sao)", m[@"name"] ?: @"Macro"];
+            [self.store.macros addObject:copy];
+            [self.store saveMacros:nil];
+            [self refreshPanelUI];
+        }
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"📤 Xuất JSON (Copy kèm ảnh mẫu)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSError *err = nil;
+        NSString *json = [self.store exportMacroAsJSON:m error:&err];
+        if (!json) { [self showMessage:@"Xuất lỗi" body:err.localizedDescription ?: @"Lỗi xuất JSON."]; return; }
+        UIPasteboard.generalPasteboard.string = json;
+        [self showMessage:@"Đã sao chép JSON" body:@"Đã copy kịch bản kèm ảnh mẫu vào bộ nhớ tạm."];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"🗑 Xóa Macro" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        [self.store.macros removeObject:m];
+        [self.store saveMacros:nil];
+        if ([self.selectedMacroId isEqualToString:m[@"id"]]) self.selectedMacroId = self.store.macros.firstObject[@"id"];
+        [self refreshPanelUI];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentAlert:sheet];
+}
+
+#pragma mark - UITableView & UICollectionView Delegates
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return (self.selectedTab == 0) ? 76.0 : 66.0;
+}
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (self.selectedTab == 0) return (NSInteger)self.store.macros.count;
+    if (self.selectedTab == 0) return (NSInteger)self.filteredMacros.count;
     if (self.selectedTab == 1) {
         NSArray *acts = [self activeMacro][@"actions"];
         return [acts isKindOfClass:NSArray.class] ? (NSInteger)acts.count : 0;
     }
-    if (self.selectedTab == 2) return (NSInteger)self.sortedTemplateIds.count;
     return 0;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    static NSString *reuse = @"LCMacroCell";
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:reuse];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:reuse];
-        cell.backgroundColor = UIColor.clearColor;
-        cell.textLabel.textColor = UIColor.whiteColor;
-        cell.textLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-        cell.detailTextLabel.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
-        cell.detailTextLabel.font = [UIFont systemFontOfSize:11];
-    }
-    cell.imageView.image = nil;
-    cell.accessoryType = UITableViewCellAccessoryNone;
-
     if (self.selectedTab == 0) {
-        NSDictionary *m = self.store.macros[(NSUInteger)indexPath.row];
+        LCMacroCardCell *cell = [tableView dequeueReusableCellWithIdentifier:@"LCMacroCardCell"];
+        if (!cell) cell = [[LCMacroCardCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"LCMacroCardCell"];
+        NSMutableDictionary *m = self.filteredMacros[(NSUInteger)indexPath.row];
         BOOL active = [m[@"id"] isEqualToString:self.selectedMacroId];
-        cell.textLabel.text = [NSString stringWithFormat:@"%@%@", active ? @"✓ " : @"", m[@"name"] ?: @"Macro"];
         NSArray *acts = [m[@"actions"] isKindOfClass:NSArray.class] ? m[@"actions"] : @[];
         NSInteger lc = [m[@"loopCount"] integerValue];
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu bước · %@",
-                                     (unsigned long)acts.count, lc > 0 ? [NSString stringWithFormat:@"%ld vòng", (long)lc] : @"vô hạn"];
-        cell.accessoryType = active ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryDisclosureIndicator;
-    } else if (self.selectedTab == 1) {
-        NSArray *acts = [self activeMacro][@"actions"];
-        NSDictionary *step = acts[(NSUInteger)indexPath.row];
-        cell.textLabel.text = [NSString stringWithFormat:@"%ld. %@", (long)indexPath.row + 1,
-                               [LCMacroStore summaryForStep:step templates:self.store.templates]];
-        NSString *cond = [LCMacroStore summaryForCondition:step[@"condition"] templates:self.store.templates];
-        NSInteger postMs = [step[@"postDelayMs"] integerValue];
-        if (cond.length) {
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · nghỉ %ldms", cond, (long)postMs];
-        } else {
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"Nghỉ sau bước: %ld ms", (long)postMs];
-        }
-    } else if (self.selectedTab == 2) {
-        NSString *tid = self.sortedTemplateIds[(NSUInteger)indexPath.row];
-        NSDictionary *meta = self.store.templates[tid];
-        cell.textLabel.text = meta[@"name"] ?: tid;
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld×%ld px · Ngưỡng %.0f%%",
-                                     (long)[meta[@"width"] integerValue], (long)[meta[@"height"] integerValue],
-                                     [meta[@"threshold"] floatValue] * 100.0];
-        cell.imageView.image = [self.store imageForTemplateId:tid];
-        cell.imageView.contentMode = UIViewContentModeScaleAspectFit;
+        NSString *firstType = [acts.firstObject isKindOfClass:NSDictionary.class] ? acts.firstObject[@"type"] : @"tap";
+        NSString *sym = nil; UIColor *col = nil;
+        [LCMacroEngine iconForStepType:firstType ?: @"tap" outSymbol:&sym outColor:&col];
+
+        cell.iconCircle.backgroundColor = col;
+        cell.iconView.image = [UIImage systemImageNamed:sym];
+        cell.nameLabel.text = m[@"name"] ?: @"Macro";
+        cell.metaLabel.text = [NSString stringWithFormat:@"%lu bước · %@",
+                               (unsigned long)acts.count, lc > 0 ? [NSString stringWithFormat:@"%ld vòng", (long)lc] : @"Vô hạn"];
+        cell.badgeLabel.text = active ? @"Đang chọn" : @"Ready";
+        cell.badgeLabel.backgroundColor = active ? LCMColorHex(0xDBEAFE, 1.0) : LCMColorHex(0xDCFCE7, 1.0);
+        cell.badgeLabel.textColor = active ? LCMColorHex(0x1D4ED8, 1.0) : LCMColorHex(0x15803D, 1.0);
+        cell.cardView.layer.borderColor = active ? LCMColorHex(0x3B82F6, 1.0).CGColor : LCMColorHex(0xE2E8F0, 1.0).CGColor;
+
+        __weak typeof(self) weakSelf = self;
+        cell.onPlayTapped = ^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            s.selectedMacroId = m[@"id"];
+            [s closePanel];
+            [s startExecution];
+        };
+        cell.onMoreTapped = ^{
+            [weakSelf showMacroMoreSheet:m];
+        };
+        return cell;
     }
+
+    LCStepCardCell *cell = [tableView dequeueReusableCellWithIdentifier:@"LCStepCardCell"];
+    if (!cell) cell = [[LCStepCardCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"LCStepCardCell"];
+    NSArray *acts = [self activeMacro][@"actions"];
+    NSDictionary *step = acts[(NSUInteger)indexPath.row];
+    NSString *sym = nil; UIColor *col = nil;
+    [LCMacroEngine iconForStepType:(step[@"type"] ?: @"") outSymbol:&sym outColor:&col];
+
+    cell.iconBox.backgroundColor = [col colorWithAlphaComponent:0.15];
+    cell.iconView.image = [UIImage systemImageNamed:sym];
+    cell.iconView.tintColor = col;
+    cell.titleLabel.text = [NSString stringWithFormat:@"%ld. %@", (long)indexPath.row + 1,
+                            [LCMacroStore summaryForStep:step templates:self.store.templates]];
+    NSString *cond = [LCMacroStore summaryForCondition:step[@"condition"] templates:self.store.templates];
+    NSInteger postMs = [step[@"postDelayMs"] integerValue];
+    cell.subLabel.text = cond.length
+        ? [NSString stringWithFormat:@"%@ · nghỉ %ldms", cond, (long)postMs]
+        : [NSString stringWithFormat:@"Nghỉ sau bước: %ld ms · Chạm để sửa", (long)postMs];
     return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (self.selectedTab == 0) {
-        NSMutableDictionary *m = self.store.macros[(NSUInteger)indexPath.row];
-        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:m[@"name"] ?: @"Macro"
-                                                                       message:nil
-                                                                preferredStyle:UIAlertControllerStyleActionSheet];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"✓ Chọn & sửa các bước" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            self.selectedMacroId = m[@"id"];
-            self.tabControl.selectedSegmentIndex = 1;
-            [self refreshPanelUI];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"▶ Chạy ngay kịch bản này" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            self.selectedMacroId = m[@"id"];
-            [self closePanel];
-            [self startExecution];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"✏️ Đổi tên" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self promptTextWithTitle:@"Đổi tên kịch bản" message:nil defaultValue:m[@"name"] ?: @"" placeholder:@"Tên"
-                             keyboard:UIKeyboardTypeDefault completion:^(NSString *v) {
-                if (!v.length) return;
-                m[@"name"] = v;
-                [self.store saveMacros:nil]; [self refreshPanelUI];
-            }];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"📤 Xuất JSON (Copy kèm ảnh mẫu)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            NSError *err = nil;
-            NSString *json = [self.store exportMacroAsJSON:m error:&err];
-            if (!json) {
-                [self showMessage:@"Xuất lỗi" body:err.localizedDescription ?: @"Không xuất được JSON."];
-                return;
-            }
-            UIPasteboard.generalPasteboard.string = json;
-            [self showMessage:@"Đã sao chép JSON" body:@"Đã copy kịch bản kèm ảnh mẫu base64 vào bộ nhớ tạm."];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"🗑 Xóa kịch bản" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-            [self.store.macros removeObjectAtIndex:(NSUInteger)indexPath.row];
-            [self.store saveMacros:nil];
-            if ([self.selectedMacroId isEqualToString:m[@"id"]]) self.selectedMacroId = self.store.macros.firstObject[@"id"];
-            [self refreshPanelUI];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
-        [self presentAlert:sheet];
+        NSMutableDictionary *m = self.filteredMacros[(NSUInteger)indexPath.row];
+        self.selectedMacroId = m[@"id"];
+        self.selectedTab = 1;
+        [self refreshPanelUI];
     } else if (self.selectedTab == 1) {
         [self showStepOptionsAtIndex:indexPath.row];
-    } else if (self.selectedTab == 2) {
-        NSString *tid = self.sortedTemplateIds[(NSUInteger)indexPath.row];
-        NSMutableDictionary *meta = self.store.templates[tid];
-        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:meta[@"name"] ?: tid
-                                                                       message:nil
-                                                                preferredStyle:UIAlertControllerStyleActionSheet];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"🎯 Thử nhận diện trên màn hình" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self testTemplateLive:tid];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"🎚 Đổi ngưỡng khớp (%.0f%%)", [meta[@"threshold"] floatValue] * 100.0]
-                                                  style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self promptTextWithTitle:@"Ngưỡng khớp (%)" message:@"Nhập từ 55 đến 99 (mặc định 84):"
-                         defaultValue:[NSString stringWithFormat:@"%.0f", [meta[@"threshold"] floatValue] * 100.0]
-                          placeholder:@"84" keyboard:UIKeyboardTypeNumberPad completion:^(NSString *v) {
-                if (!v.length) return;
-                float pct = MAX(55.0f, MIN(99.0f, v.floatValue));
-                meta[@"threshold"] = @(pct / 100.0f);
-                [self.store saveTemplates:nil]; [self refreshPanelUI];
-            }];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"✏️ Đổi tên ảnh mẫu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self promptTextWithTitle:@"Đổi tên mẫu" message:nil defaultValue:meta[@"name"] ?: @"" placeholder:@"Tên"
-                             keyboard:UIKeyboardTypeDefault completion:^(NSString *v) {
-                if (!v.length) return;
-                meta[@"name"] = v;
-                [self.store saveTemplates:nil]; [self rebuildSortedTemplateIds]; [self refreshPanelUI];
-            }];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"🗑 Xóa ảnh mẫu" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-            [self.store deleteTemplateWithId:tid];
-            [self rebuildSortedTemplateIds];
-            [self refreshPanelUI];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
-        [self presentAlert:sheet];
     }
+}
+
+- (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section {
+    return (NSInteger)self.filteredTemplateIds.count;
+}
+
+- (__kindof UICollectionViewCell *)collectionView:(UICollectionView *)collectionView cellForItemAtIndexPath:(NSIndexPath *)indexPath {
+    LCTemplateGridCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"LCTemplateGridCell" forIndexPath:indexPath];
+    NSString *tid = self.filteredTemplateIds[(NSUInteger)indexPath.item];
+    NSDictionary *meta = self.store.templates[tid];
+    cell.thumbView.image = [self.store imageForTemplateId:tid];
+    cell.nameLabel.text = meta[@"name"] ?: tid;
+    cell.badgeLabel.text = [NSString stringWithFormat:@"%.0f%%", [meta[@"threshold"] floatValue] * 100.0];
+    return cell;
+}
+
+- (CGSize)collectionView:(UICollectionView *)collectionView layout:(UICollectionViewLayout *)collectionViewLayout sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
+    CGFloat w = collectionView.bounds.size.width;
+    NSInteger cols = (w >= 340.0) ? 3 : 2;
+    CGFloat itemW = floor((w - 24.0 - (cols - 1) * 10.0) / (CGFloat)cols);
+    return CGSizeMake(itemW, itemW + 28.0);
+}
+
+- (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
+    NSString *tid = self.filteredTemplateIds[(NSUInteger)indexPath.item];
+    NSDictionary *meta = self.store.templates[tid];
+    UIImage *cropped = [self.store imageForTemplateId:tid];
+    if (!meta || !cropped) return;
+    UIImage *full = [self.store fullImageForTemplateId:tid];
+    CGRect cropRect = [LCMacroStore rectFromDictionary:meta[@"cropRect"]];
+    [self openTemplateEditorForId:tid
+                     croppedImage:cropped
+                        fullImage:full
+                         cropRect:cropRect
+                     captureWidth:[meta[@"captureWidth"] integerValue]
+                    captureHeight:[meta[@"captureHeight"] integerValue]
+                            isNew:NO];
 }
 
 #pragma mark - Execution Engine
 
 - (void)toggleRun {
-    if (self.running) {
-        [self stopExecutionWithReason:@"Người dùng bấm dừng."];
-    } else {
-        [self startExecution];
-    }
+    if (self.running) [self stopExecutionWithReason:@"Người dùng bấm dừng."];
+    else [self startExecution];
 }
 
 - (void)startExecution {
@@ -1759,11 +2782,11 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     NSArray *actions = [macro[@"actions"] isKindOfClass:NSArray.class] ? macro[@"actions"] : nil;
     if (!macro || actions.count == 0) {
         [self openPanel];
-        [self showMessage:@"Chưa có bước nào" body:@"Hãy tạo kịch bản và thêm ít nhất 1 bước trước khi chạy."];
+        [self showMessage:@"Chưa có bước nào" body:@"Hãy thêm ít nhất 1 hành động vào kịch bản trước khi chạy."];
         return;
     }
 
-    self.panelBackdrop.hidden = YES;
+    [self closePanel];
     self.runGeneration++;
     self.running = YES;
     [self.runtimeVars removeAllObjects];
@@ -1775,21 +2798,18 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     [self updatePillStatus];
 
     NSUInteger gen = self.runGeneration;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self runNextStepForGeneration:gen];
-    });
+    dispatch_async(dispatch_get_main_queue(), ^{ [self runNextStepForGeneration:gen]; });
 }
 
 - (void)pushExecutionFrameForMacro:(NSDictionary *)macro {
     NSArray *actions = [macro[@"actions"] isKindOfClass:NSArray.class] ? macro[@"actions"] : @[];
-    NSMutableDictionary *frame = [@{
+    [self.execStack addObject:[@{
         @"macro": macro,
         @"actions": actions,
         @"stepIndex": @0,
         @"loopIteration": @1,
         @"loopStack": [NSMutableArray array]
-    } mutableCopy];
-    [self.execStack addObject:frame];
+    } mutableCopy]];
 }
 
 - (void)stopExecutionWithReason:(NSString *)reason {
@@ -1817,7 +2837,6 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         NSInteger idx = [frame[@"stepIndex"] integerValue];
         if (idx < (NSInteger)actions.count) break;
 
-        // Reached end of this macro's actions; check macro-level loopCount.
         NSDictionary *macro = frame[@"macro"];
         NSInteger loopCount = [macro[@"loopCount"] integerValue];
         NSInteger iter = [frame[@"loopIteration"] integerValue];
@@ -1863,11 +2882,8 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
                     [self stopExecutionWithReason:@"Dừng theo điều kiện."];
                     return;
                 }
-                if ([onFalse isEqualToString:@"breakLoop"]) {
-                    [self breakEnclosingLoopInFrame:frame fromIndex:idx];
-                } else {
-                    frame[@"stepIndex"] = @(idx + 1);
-                }
+                if ([onFalse isEqualToString:@"breakLoop"]) [self breakEnclosingLoopInFrame:frame fromIndex:idx];
+                else frame[@"stepIndex"] = @(idx + 1);
                 dispatch_async(dispatch_get_main_queue(), ^{ [self runNextStepForGeneration:gen]; });
                 return;
             }
@@ -1875,11 +2891,8 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         }];
     };
 
-    if (preDelay > 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(preDelay * NSEC_PER_MSEC)), dispatch_get_main_queue(), beginStep);
-    } else {
-        beginStep();
-    }
+    if (preDelay > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(preDelay * NSEC_PER_MSEC)), dispatch_get_main_queue(), beginStep);
+    else beginStep();
 }
 
 - (void)breakEnclosingLoopInFrame:(NSMutableDictionary *)frame fromIndex:(NSInteger)idx {
@@ -1891,10 +2904,7 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         NSString *t = actions[(NSUInteger)i][@"type"];
         if ([t isEqualToString:@"loopStart"]) depth++;
         else if ([t isEqualToString:@"loopEnd"]) {
-            if (depth == 0) {
-                frame[@"stepIndex"] = @(i + 1);
-                return;
-            }
+            if (depth == 0) { frame[@"stepIndex"] = @(i + 1); return; }
             depth--;
         }
     }
@@ -1910,9 +2920,7 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
             [self runNextStepForGeneration:gen];
         });
     } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self runNextStepForGeneration:gen];
-        });
+        dispatch_async(dispatch_get_main_queue(), ^{ [self runNextStepForGeneration:gen]; });
     }
 }
 
@@ -1930,30 +2938,25 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         completion(invert ? !ok : ok);
         return;
     }
-
     if ([type isEqualToString:@"templateVisible"]) {
         NSString *tid = cond[@"templateId"] ?: @"";
         CGRect roi = [LCMacroStore rectFromDictionary:cond[@"region"]];
         float th = [cond[@"threshold"] floatValue];
-        [self findTemplateId:tid threshold:th region:roi timeoutMs:0 generation:gen completion:^(LCMacroTemplateMatch *match) {
-            BOOL ok = (match != nil);
-            completion(invert ? !ok : ok);
+        [self findTemplateId:tid threshold:th region:roi timeoutMs:0 generation:gen completion:^(LCMacroTemplateMatch *m) {
+            completion(invert ? (m == nil) : (m != nil));
         }];
         return;
     }
-
     if ([type isEqualToString:@"textVisible"]) {
         NSString *target = [LCMacroStore interpolateString:(cond[@"text"] ?: @"") variables:self.runtimeVars];
         CGRect roi = [LCMacroStore rectFromDictionary:cond[@"region"]];
         BOOL ign = cond[@"ignoreDiacritics"] ? [cond[@"ignoreDiacritics"] boolValue] : YES;
         BOOL cs = [cond[@"caseSensitive"] boolValue];
-        [self findText:target region:roi ignoreDiacritics:ign caseSensitive:cs timeoutMs:0 generation:gen completion:^(LCMacroOCRHit *hit) {
-            BOOL ok = (hit != nil);
-            completion(invert ? !ok : ok);
+        [self findText:target region:roi ignoreDiacritics:ign caseSensitive:cs timeoutMs:0 generation:gen completion:^(LCMacroOCRHit *h) {
+            completion(invert ? (h == nil) : (h != nil));
         }];
         return;
     }
-
     completion(YES);
 }
 
@@ -1974,10 +2977,9 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         NSString *coordVar = [step[@"coordVar"] isKindOfClass:NSString.class] ? step[@"coordVar"] : @"";
         if (coordVar.length) {
             NSArray<NSString *> *parts = [(self.runtimeVars[coordVar] ?: @"") componentsSeparatedByString:@","];
-            if (parts.count == 2) {
-                norm = CGPointMake(parts[0].doubleValue, parts[1].doubleValue);
-            } else {
-                [self appendLog:[NSString stringWithFormat:@"B%ld bỏ qua: biến tọa độ $%@ trống", (long)idx + 1, coordVar]];
+            if (parts.count == 2) norm = CGPointMake(parts[0].doubleValue, parts[1].doubleValue);
+            else {
+                [self appendLog:[NSString stringWithFormat:@"B%ld bỏ qua: biến $%@ trống", (long)idx + 1, coordVar]];
                 [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen];
                 return;
             }
@@ -1990,11 +2992,7 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     }
 
     if ([type isEqualToString:@"swipe"]) {
-        if (!targetWindow) {
-            [self appendLog:[NSString stringWithFormat:@"B%ld không tìm thấy cửa sổ game.", (long)idx + 1]];
-            [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen];
-            return;
-        }
+        if (!targetWindow) { [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen]; return; }
         CGRect b = targetWindow.bounds;
         CGPoint p0 = CGPointMake(b.origin.x + [step[@"fromX"] doubleValue] * b.size.width,
                                  b.origin.y + [step[@"fromY"] doubleValue] * b.size.height);
@@ -2021,7 +3019,7 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
             NSString *saveVar = isTap ? (step[@"saveVar"] ?: @"") : (step[@"variableName"] ?: @"");
             if (!match) {
                 if (saveVar.length) self.runtimeVars[saveVar] = @"";
-                [self appendLog:[NSString stringWithFormat:@"B%ld không thấy mẫu [%@]", (long)idx + 1, self.store.templates[tid][@"name"] ?: tid]];
+                [self appendLog:[NSString stringWithFormat:@"B%ld không thấy [%@]", (long)idx + 1, self.store.templates[tid][@"name"] ?: tid]];
                 [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen];
                 return;
             }
@@ -2029,33 +3027,26 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
                 MAX(0.0, MIN(1.0, CGRectGetMidX(match.normalizedRect) + [step[@"offsetX"] doubleValue])),
                 MAX(0.0, MIN(1.0, CGRectGetMidY(match.normalizedRect) + [step[@"offsetY"] doubleValue]))
             );
-            if (saveVar.length) {
-                self.runtimeVars[saveVar] = [NSString stringWithFormat:@"%.4f,%.4f", pt.x, pt.y];
-            }
-            [self appendLog:[NSString stringWithFormat:@"B%ld thấy [%@] %.0f%% tại (%.0f%%,%.0f%%)",
-                             (long)idx + 1, self.store.templates[tid][@"name"] ?: tid, match.score * 100.0, pt.x * 100.0, pt.y * 100.0]];
-            if (!isTap) {
-                [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen];
-                return;
-            }
-            UIWindow *win = [LCAutoClicker.shared automationTargetWindow];
-            [self tapNormalizedPoint:pt inWindow:win generation:gen completion:^(NSError *err) {
-                if (err) [self appendLog:[NSString stringWithFormat:@"B%ld tap mẫu lỗi: %@", (long)idx + 1, err.localizedDescription]];
+            if (saveVar.length) self.runtimeVars[saveVar] = [NSString stringWithFormat:@"%.4f,%.4f", pt.x, pt.y];
+            [self appendLog:[NSString stringWithFormat:@"B%ld thấy [%@] %.0f%%", (long)idx + 1, self.store.templates[tid][@"name"] ?: tid, match.score * 100.0]];
+            if (!isTap) { [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen]; return; }
+            [self tapNormalizedPoint:pt inWindow:[LCAutoClicker.shared automationTargetWindow] generation:gen completion:^(NSError *err) {
                 [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen];
             }];
         }];
         return;
     }
 
-    if ([type isEqualToString:@"tapText"]) {
+    if ([type isEqualToString:@"tapText"] || [type isEqualToString:@"findText"]) {
         NSString *needle = [LCMacroStore interpolateString:(step[@"text"] ?: @"") variables:self.runtimeVars];
         CGRect roi = [LCMacroStore rectFromDictionary:step[@"region"]];
         NSInteger timeout = MAX(0, [step[@"timeoutMs"] integerValue]);
         BOOL ign = step[@"ignoreDiacritics"] ? [step[@"ignoreDiacritics"] boolValue] : YES;
         BOOL cs = [step[@"caseSensitive"] boolValue];
+        BOOL isTap = [type isEqualToString:@"tapText"];
         [self findText:needle region:roi ignoreDiacritics:ign caseSensitive:cs timeoutMs:timeout generation:gen completion:^(LCMacroOCRHit *hit) {
             if (![self isAliveForGeneration:gen]) return;
-            NSString *saveVar = step[@"saveVar"] ?: @"";
+            NSString *saveVar = isTap ? (step[@"saveVar"] ?: @"") : (step[@"variableName"] ?: @"");
             if (!hit) {
                 if (saveVar.length) self.runtimeVars[saveVar] = @"";
                 [self appendLog:[NSString stringWithFormat:@"B%ld không thấy chữ \"%@\"", (long)idx + 1, needle]];
@@ -2064,10 +3055,9 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
             }
             CGPoint pt = CGPointMake(CGRectGetMidX(hit.normalizedRect), CGRectGetMidY(hit.normalizedRect));
             if (saveVar.length) self.runtimeVars[saveVar] = [NSString stringWithFormat:@"%.4f,%.4f", pt.x, pt.y];
-            [self appendLog:[NSString stringWithFormat:@"B%ld thấy chữ \"%@\" tại (%.0f%%,%.0f%%)",
-                             (long)idx + 1, hit.text, pt.x * 100.0, pt.y * 100.0]];
-            UIWindow *win = [LCAutoClicker.shared automationTargetWindow];
-            [self tapNormalizedPoint:pt inWindow:win generation:gen completion:^(NSError *err) {
+            [self appendLog:[NSString stringWithFormat:@"B%ld thấy chữ \"%@\"", (long)idx + 1, hit.text]];
+            if (!isTap) { [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen]; return; }
+            [self tapNormalizedPoint:pt inWindow:[LCAutoClicker.shared automationTargetWindow] generation:gen completion:^(NSError *err) {
                 [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen];
             }];
         }];
@@ -2079,21 +3069,16 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         NSString *varName = step[@"variableName"] ?: @"ocr";
         [self.captureSession captureFrameFromWindow:targetWindow completion:^(LCMacroFrame *captured, NSString *errMsg) {
             if (![self isAliveForGeneration:gen]) return;
-            if (!captured) {
-                [self appendLog:[NSString stringWithFormat:@"B%ld chụp OCR lỗi: %@", (long)idx + 1, errMsg ?: @""]];
-                [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen];
-                return;
-            }
+            if (!captured) { [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen]; return; }
             dispatch_async(self.visionQueue, ^{
-                NSError *ocrErr = nil;
-                NSArray<LCMacroOCRHit *> *hits = [LCMacroVision recognizeTextInFrame:captured normalizedRegion:roi error:&ocrErr];
+                NSArray<LCMacroOCRHit *> *hits = [LCMacroVision recognizeTextInFrame:captured normalizedRegion:roi error:nil];
                 NSMutableArray<NSString *> *parts = [NSMutableArray array];
                 for (LCMacroOCRHit *h in hits ?: @[]) [parts addObject:h.text];
                 NSString *joined = [parts componentsJoinedByString:@" "];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     if (![self isAliveForGeneration:gen]) return;
                     self.runtimeVars[varName] = joined;
-                    [self appendLog:[NSString stringWithFormat:@"B%ld OCR $%@ = \"%@\"", (long)idx + 1, varName, joined]];
+                    [self appendLog:[NSString stringWithFormat:@"B%ld $%@ = \"%@\"", (long)idx + 1, varName, joined]];
                     [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen];
                 });
             });
@@ -2107,12 +3092,9 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         NSString *rawVal = [LCMacroStore interpolateString:(step[@"value"] ?: @"") variables:self.runtimeVars];
         if (vn.length) {
             NSString *cur = self.runtimeVars[vn] ?: @"";
-            if ([op isEqualToString:@"append"]) {
-                self.runtimeVars[vn] = [cur stringByAppendingString:rawVal];
-            } else if ([op isEqualToString:@"add"] || [op isEqualToString:@"sub"] || [op isEqualToString:@"mul"] || [op isEqualToString:@"div"]) {
-                double a = cur.doubleValue;
-                double b = rawVal.doubleValue;
-                double res = a;
+            if ([op isEqualToString:@"append"]) self.runtimeVars[vn] = [cur stringByAppendingString:rawVal];
+            else if ([op isEqualToString:@"add"] || [op isEqualToString:@"sub"] || [op isEqualToString:@"mul"] || [op isEqualToString:@"div"]) {
+                double a = cur.doubleValue, b = rawVal.doubleValue, res = a;
                 if ([op isEqualToString:@"add"]) res = a + b;
                 else if ([op isEqualToString:@"sub"]) res = a - b;
                 else if ([op isEqualToString:@"mul"]) res = a * b;
@@ -2131,8 +3113,7 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 
     if ([type isEqualToString:@"loopStart"]) {
         NSInteger maxC = MAX(0, [step[@"maxCount"] integerValue]);
-        NSMutableArray *loopStack = frame[@"loopStack"];
-        [loopStack addObject:[@{@"startIndex": @(idx), @"remaining": @(maxC == 0 ? -1 : maxC - 1)} mutableCopy]];
+        [frame[@"loopStack"] addObject:[@{@"startIndex": @(idx), @"remaining": @(maxC == 0 ? -1 : maxC - 1)} mutableCopy]];
         [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen];
         return;
     }
@@ -2144,8 +3125,7 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
             NSInteger rem = [topLoop[@"remaining"] integerValue];
             if (rem == -1 || rem > 0) {
                 if (rem > 0) topLoop[@"remaining"] = @(rem - 1);
-                NSInteger startIdx = [topLoop[@"startIndex"] integerValue];
-                [self finishStepInFrame:frame nextIndex:startIdx + 1 step:step generation:gen];
+                [self finishStepInFrame:frame nextIndex:[topLoop[@"startIndex"] integerValue] + 1 step:step generation:gen];
                 return;
             }
             [loopStack removeLastObject];
@@ -2155,15 +3135,9 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     }
 
     if ([type isEqualToString:@"runMacro"]) {
-        NSString *subId = step[@"macroId"] ?: @"";
-        NSDictionary *sub = [self macroById:subId];
+        NSDictionary *sub = [self macroById:(step[@"macroId"] ?: @"")];
         frame[@"stepIndex"] = @(idx + 1);
-        if (sub && self.execStack.count < 8) {
-            [self appendLog:[NSString stringWithFormat:@"B%ld gọi [%@]", (long)idx + 1, sub[@"name"] ?: subId]];
-            [self pushExecutionFrameForMacro:sub];
-        } else {
-            [self appendLog:[NSString stringWithFormat:@"B%ld bỏ qua RunMacro (không thấy hoặc lồng quá sâu)", (long)idx + 1]];
-        }
+        if (sub && self.execStack.count < 8) [self pushExecutionFrameForMacro:sub];
         dispatch_async(dispatch_get_main_queue(), ^{ [self runNextStepForGeneration:gen]; });
         return;
     }
@@ -2171,11 +3145,7 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     if ([type isEqualToString:@"httpRequest"]) {
         NSString *urlStr = [LCMacroStore interpolateString:(step[@"url"] ?: @"") variables:self.runtimeVars];
         NSURL *url = [NSURL URLWithString:urlStr];
-        if (!url || !url.scheme.length) {
-            [self appendLog:[NSString stringWithFormat:@"B%ld URL không hợp lệ: %@", (long)idx + 1, urlStr]];
-            [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen];
-            return;
-        }
+        if (!url || !url.scheme.length) { [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen]; return; }
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:10.0];
         NSString *methodStr = [step[@"method"] isKindOfClass:NSString.class] ? (NSString *)step[@"method"] : nil;
         req.HTTPMethod = methodStr.length ? methodStr : @"GET";
@@ -2188,13 +3158,8 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
         [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (![self isAliveForGeneration:gen]) return;
-                if (err) {
-                    [self appendLog:[NSString stringWithFormat:@"B%ld HTTP lỗi: %@", (long)idx + 1, err.localizedDescription]];
-                } else {
-                    NSString *respText = data ? ([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"") : @"";
-                    if (saveVar.length) self.runtimeVars[saveVar] = respText;
-                    NSInteger code = [resp isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
-                    [self appendLog:[NSString stringWithFormat:@"B%ld HTTP %ld (%lu bytes)", (long)idx + 1, (long)code, (unsigned long)data.length]];
+                if (!err && saveVar.length) {
+                    self.runtimeVars[saveVar] = data ? ([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"") : @"";
                 }
                 [self finishStepInFrame:frame nextIndex:idx + 1 step:step generation:gen];
             });
@@ -2204,11 +3169,8 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
 
     if ([type isEqualToString:@"endMacro"]) {
         [self.execStack removeLastObject];
-        if (self.execStack.count == 0) {
-            [self stopExecutionWithReason:@"Gặp bước EndMacro."];
-        } else {
-            dispatch_async(dispatch_get_main_queue(), ^{ [self runNextStepForGeneration:gen]; });
-        }
+        if (self.execStack.count == 0) [self stopExecutionWithReason:@"Gặp bước Kết thúc."];
+        else dispatch_async(dispatch_get_main_queue(), ^{ [self runNextStepForGeneration:gen]; });
         return;
     }
 
@@ -2244,16 +3206,12 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
     NSDictionary *meta = self.store.templates[templateId];
     NSInteger tw = 0, th = 0;
     NSData *tmplRGBA = meta ? [self.store rgbaDataForTemplateId:templateId outWidth:&tw outHeight:&th] : nil;
-    if (!tmplRGBA) {
-        completion(nil);
-        return;
-    }
+    if (!tmplRGBA) { completion(nil); return; }
     float threshold = overrideThreshold > 0.1f ? overrideThreshold : [meta[@"threshold"] floatValue];
-    if (threshold <= 0.1f) threshold = 0.84f;
+    if (threshold <= 0.1f) threshold = 0.80f;
     NSInteger capW = [meta[@"captureWidth"] integerValue];
     NSInteger capH = [meta[@"captureHeight"] integerValue];
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + MAX(0.0, (double)timeoutMs / 1000.0);
-
     [self pollTemplateRGBA:tmplRGBA width:tw height:th captureW:capW captureH:capH
                  threshold:threshold region:region deadline:deadline generation:gen completion:completion];
 }
@@ -2291,12 +3249,8 @@ typedef NS_ENUM(NSInteger, LCMacroPickerMode) {
                                                                           sortOrder:LCMSortByScore];
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (![self isAliveForGeneration:gen]) { completion(nil); return; }
-                if (hits.firstObject) {
+                if (hits.firstObject || NSProcessInfo.processInfo.systemUptime >= deadline) {
                     completion(hits.firstObject);
-                    return;
-                }
-                if (NSProcessInfo.processInfo.systemUptime >= deadline) {
-                    completion(nil);
                     return;
                 }
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(220 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
@@ -2346,15 +3300,11 @@ ignoreDiacritics:(BOOL)ignoreDiacritics
             LCMacroOCRHit *matched = nil;
             for (LCMacroOCRHit *h in hits ?: @[]) {
                 NSString *hay = [LCMacroVision foldText:h.text ignoreDiacritics:ignoreDiacritics caseSensitive:caseSensitive];
-                if ([hay rangeOfString:foldedNeedle].location != NSNotFound) {
-                    matched = h;
-                    break;
-                }
+                if ([hay rangeOfString:foldedNeedle].location != NSNotFound) { matched = h; break; }
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (![self isAliveForGeneration:gen]) { completion(nil); return; }
-                if (matched) { completion(matched); return; }
-                if (NSProcessInfo.processInfo.systemUptime >= deadline) { completion(nil); return; }
+                if (matched || NSProcessInfo.processInfo.systemUptime >= deadline) { completion(matched); return; }
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(280 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                     [self pollTextNeedle:foldedNeedle region:region ignoreDiacritics:ignoreDiacritics
                            caseSensitive:caseSensitive deadline:deadline generation:gen completion:completion];
