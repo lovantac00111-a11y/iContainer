@@ -75,6 +75,39 @@ static UIWindow *LCContentWindow(NSArray<UIWindow *> *windows, UIWindow *overlay
     return fallback;
 }
 
+@interface LCSyntheticTouch : UITouch
+@property (nonatomic, strong) UIWindow *lcWindow;
+@property (nonatomic, strong) UIView *lcView;
+@property (nonatomic, assign) CGPoint lcLocation;
+@property (nonatomic, assign) CGPoint lcPreviousLocation;
+@property (nonatomic, assign) UITouchPhase lcPhase;
+@property (nonatomic, assign) NSTimeInterval lcTimestamp;
+@property (nonatomic, assign) NSUInteger lcTapCount;
+@end
+
+@implementation LCSyntheticTouch
+- (UIWindow *)window { return self.lcWindow; }
+- (UIView *)view { return self.lcView; }
+- (UITouchPhase)phase { return self.lcPhase; }
+- (NSTimeInterval)timestamp { return self.lcTimestamp; }
+- (NSUInteger)tapCount { return self.lcTapCount; }
+- (UITouchType)type { return UITouchTypeDirect; }
+- (CGPoint)locationInView:(UIView *)view {
+    if (!view) return self.lcLocation;
+    return self.lcWindow ? [self.lcWindow convertPoint:self.lcLocation toView:view] : self.lcLocation;
+}
+- (CGPoint)previousLocationInView:(UIView *)view {
+    if (!view) return self.lcPreviousLocation;
+    return self.lcWindow ? [self.lcWindow convertPoint:self.lcPreviousLocation toView:view] : self.lcPreviousLocation;
+}
+- (CGPoint)preciseLocationInView:(UIView *)view {
+    return [self locationInView:view];
+}
+- (CGPoint)precisePreviousLocationInView:(UIView *)view {
+    return [self previousLocationInView:view];
+}
+@end
+
 #pragma mark - Target Marker
 
 @interface LCTargetMarker : UIView
@@ -737,6 +770,25 @@ static BOOL LCIvarHasNSIntegerEncoding(Ivar ivar) {
     return size == sizeof(NSInteger);
 }
 
+static UIView *LCFindRawTouchView(UIView *startView) {
+    IMP baseBegan = [UIResponder instanceMethodForSelector:@selector(touchesBegan:withEvent:)];
+    IMP baseMoved = [UIResponder instanceMethodForSelector:@selector(touchesMoved:withEvent:)];
+    IMP baseEnded = [UIResponder instanceMethodForSelector:@selector(touchesEnded:withEvent:)];
+    UIView *cur = startView;
+    while (cur && ![cur isKindOfClass:UIWindow.class]) {
+        if (![cur isKindOfClass:UIControl.class] && ![cur isKindOfClass:UIScrollView.class]) {
+            BOOL hasBegan = [cur methodForSelector:@selector(touchesBegan:withEvent:)] != baseBegan;
+            BOOL hasMoved = [cur methodForSelector:@selector(touchesMoved:withEvent:)] != baseMoved;
+            BOOL hasEnded = [cur methodForSelector:@selector(touchesEnded:withEvent:)] != baseEnded;
+            if (hasBegan && hasMoved && hasEnded) {
+                return cur;
+            }
+        }
+        cur = cur.superview;
+    }
+    return nil;
+}
+
 static uint32_t LCNextSyntheticTouchIdentifier(void) {
     static uint32_t nextId = 0x1000;
     nextId++;
@@ -1071,7 +1123,100 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         completion([NSError errorWithDomain:@"XepGach" code:1 userInfo:@{NSLocalizedDescriptionKey:@"Điểm kéo nằm ngoài cửa sổ game."}]);
         return;
     }
-    UIView *target = [window hitTest:start withEvent:nil] ?: window;
+    UIView *hitView = [window hitTest:start withEvent:nil] ?: window;
+    UIView *rawTarget = LCFindRawTouchView(hitView);
+    UIView *target = rawTarget ?: hitView;
+
+    if (rawTarget) {
+        // Game engine view (Cocos2d CCEAGLView / Unity / Metal) handles raw UIResponder touches.
+        // Deliver directly via LCSyntheticTouch so public locationInView: always advances cleanly
+        // and private iOS UIKit UITouchesEvent move filtering can never drop touchesMoved:.
+        LCSyntheticTouch *touch = [[LCSyntheticTouch alloc] init];
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        touch.lcWindow = window;
+        touch.lcView = rawTarget;
+        touch.lcLocation = start;
+        touch.lcPreviousLocation = start;
+        touch.lcPhase = UITouchPhaseBegan;
+        touch.lcTimestamp = now;
+        touch.lcTapCount = 1;
+        LCSetTouchLocation(touch, start, window, rawTarget);
+        LCSetTouchPhase(touch, UITouchPhaseBegan);
+
+        UIEvent *beganEvent = nil;
+        @try {
+            @try { beganEvent = LCPrepareTouchesEvent(touch, YES); } @catch (NSException *ignored) { beganEvent = nil; }
+            [rawTarget touchesBegan:[NSSet setWithObject:touch] withEvent:beganEvent];
+        } @catch (NSException *exception) {
+            @try {
+                touch.lcPhase = UITouchPhaseCancelled;
+                touch.lcTimestamp = NSProcessInfo.processInfo.systemUptime;
+                [rawTarget touchesCancelled:[NSSet setWithObject:touch] withEvent:beganEvent];
+                LCRemoveTouchFromEvent(beganEvent, touch);
+            } @catch (NSException *ignored) {}
+            completion([NSError errorWithDomain:@"XepGach" code:2 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"Không gửi được thao tác kéo."}]);
+            return;
+        }
+
+        CGRect originalBounds = window.bounds;
+        NSTimeInterval began = NSProcessInfo.processInfo.systemUptime;
+        NSTimeInterval pickupHold = 0.05;
+        NSTimeInterval moveDuration = MAX(.2, duration);
+        NSTimeInterval settleDuration = 0.09;
+        __block BOOL arrivedAtEnd = NO;
+        NSTimer *dragTimer = [NSTimer timerWithTimeInterval:1.0/60.0 repeats:YES block:^(NSTimer *timer) {
+            BOOL cancelled = shouldCancel() || window.hidden || !CGRectEqualToRect(window.bounds, originalBounds);
+            NSTimeInterval ts = NSProcessInfo.processInfo.systemUptime;
+            NSTimeInterval elapsed = ts - began;
+            if (!cancelled && elapsed < pickupHold) return;
+            double rawT = MIN(1.0, MAX(0.0, (elapsed - pickupHold) / moveDuration));
+            double t = 1.0 - (1.0 - rawT) * (1.0 - rawT);
+            BOOL finished = elapsed >= (pickupHold + moveDuration + settleDuration);
+            if (!cancelled && !finished && rawT >= 1.0 && arrivedAtEnd) return;
+            CGPoint point = (rawT >= 1.0) ? end : CGPointMake(start.x+(end.x-start.x)*t, start.y+(end.y-start.y)*t);
+            if (rawT >= 1.0) arrivedAtEnd = YES;
+            @try {
+                touch.lcPreviousLocation = touch.lcLocation;
+                touch.lcLocation = point;
+                touch.lcPhase = cancelled ? UITouchPhaseCancelled : (finished ? UITouchPhaseEnded : UITouchPhaseMoved);
+                touch.lcTimestamp = ts;
+                SEL locSel = NSSelectorFromString(@"_setLocationInWindow:resetPrevious:");
+                if ([touch respondsToSelector:locSel]) {
+                    ((void (*)(id, SEL, CGPoint, BOOL))[touch methodForSelector:locSel])(touch, locSel, point, NO);
+                }
+                LCSetTouchPhase(touch, touch.lcPhase);
+                UIEvent *ev = nil;
+                @try { ev = LCPrepareTouchesEvent(touch, NO); } @catch (NSException *ignored) { ev = nil; }
+                NSSet<UITouch *> *set = [NSSet setWithObject:touch];
+                if (cancelled) {
+                    [rawTarget touchesCancelled:set withEvent:ev];
+                } else if (finished) {
+                    [rawTarget touchesEnded:set withEvent:ev];
+                } else {
+                    [rawTarget touchesMoved:set withEvent:ev];
+                }
+                if (cancelled || finished) {
+                    LCRemoveTouchFromEvent(ev, touch);
+                    [timer invalidate];
+                    completion(cancelled ? [NSError errorWithDomain:@"XepGach" code:3 userInfo:@{NSLocalizedDescriptionKey:@"Đã dừng kéo hoặc cửa sổ game thay đổi."}] : nil);
+                }
+            } @catch (NSException *exception) {
+                [timer invalidate];
+                @try {
+                    touch.lcPhase = UITouchPhaseCancelled;
+                    touch.lcTimestamp = NSProcessInfo.processInfo.systemUptime;
+                    UIEvent *cancelEvent = nil;
+                    @try { cancelEvent = LCPrepareTouchesEvent(touch, NO); } @catch (NSException *ignored) { cancelEvent = nil; }
+                    [rawTarget touchesCancelled:[NSSet setWithObject:touch] withEvent:cancelEvent];
+                    LCRemoveTouchFromEvent(cancelEvent, touch);
+                } @catch (NSException *ignored) {}
+                completion([NSError errorWithDomain:@"XepGach" code:4 userInfo:@{NSLocalizedDescriptionKey:exception.reason ?: @"Kéo thất bại."}]);
+            }
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:dragTimer forMode:NSRunLoopCommonModes];
+        return;
+    }
+
     UITouch *touch = [UITouch new];
     @try {
         LCSetTouchLocation(touch, start, window, target);
