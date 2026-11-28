@@ -185,19 +185,43 @@ static void autoDetectTests(void) {
     assert(ar==0 && ac==8);
     free(pixels);
 
-    // Windowed-mode tests: 2:3 (320x480) and landscape (480x320) with bright bottom buttons
-    // to ensure board-relative tray bounds never bleed into bottom UI controls.
+    // Windowed-mode tests: 2:3 (320x480), landscape (480x320), AND subtle dark-green
+    // 9:20 windowed board (364x816) with high-contrast top reward icons/text distractors
+    // matching real Wisdom of Ants windowed screenshots.
     const int winCases[][5] = {
         // W, H, bx, by, cell (bw = 9*cell)
         {320, 480, 56, 100, 23},
         {480, 320, 170, 66, 16},
+        {364, 816, 11, 146, 38},
     };
-    for(int t=0;t<2;t++) {
+    for(int t=0;t<3;t++) {
         int wW=winCases[t][0], wH=winCases[t][1], wBx=winCases[t][2], wBy=winCases[t][3], wCell=winCases[t][4];
         int wBw=wCell*9;
         uint8_t *wp=calloc((size_t)wW*wH,4); assert(wp);
         for(int y=0;y<wH;y++) for(int x=0;x<wW;x++) {
-            int p=(y*wW+x)*4; wp[p]=18; wp[p+1]=24; wp[p+2]=36; wp[p+3]=255;
+            int p=(y*wW+x)*4; wp[p]=18; wp[p+1]=24; wp[p+2]=22; wp[p+3]=255;
+        }
+        // High-contrast top reward chest / score UI distractors above the board!
+        if(t==2) {
+            for(int i=0;i<5;i++) {
+                int rx=20+i*72, ry=34;
+                for(int dy=0;dy<34;dy++) for(int dx=0;dx<34;dx++) {
+                    int p=((ry+dy)*wW+(rx+dx))*4;
+                    bool edge=(dx<2 || dy<2 || dx>=32 || dy>=32);
+                    wp[p]=edge?230:190; wp[p+1]=edge?210:150; wp[p+2]=edge?120:60; wp[p+3]=255;
+                }
+            }
+            for(int x=120;x<244;x++) for(int y=104;y<122;y++) {
+                int p=(y*wW+x)*4;
+                wp[p]=wp[p+1]=wp[p+2]=((x/6)%2)?220:30; wp[p+3]=255;
+            }
+        }
+        // Outer green frame around the 9x9 board
+        for(int y=wBy-4;y<wBy+wBw+4;y++) for(int x=wBx-4;x<wBx+wBw+4;x++) {
+            if(x<0 || y<0 || x>=wW || y>=wH) continue;
+            if(x<wBx || x>=wBx+wBw || y<wBy || y>=wBy+wBw) {
+                int p=(y*wW+x)*4; wp[p]=48; wp[p+1]=60; wp[p+2]=46; wp[p+3]=255;
+            }
         }
         for(int r=0;r<9;r++) for(int c=0;c<9;c++) {
             int x0=wBx+c*wCell, y0=wBy+r*wCell;
@@ -205,9 +229,16 @@ static void autoDetectTests(void) {
             for(int dy=0;dy<wCell;dy++) for(int dx=0;dx<wCell;dx++) {
                 int p=((y0+dy)*wW+(x0+dx))*4;
                 bool seam=(dx==0 || dy==0 || dx==wCell-1 || dy==wCell-1);
-                if(seam) { wp[p]=10; wp[p+1]=12; wp[p+2]=18; }
-                else if(darkBox) { wp[p]=38; wp[p+1]=44; wp[p+2]=58; }
-                else { wp[p]=46; wp[p+1]=54; wp[p+2]=70; }
+                if(t==2) {
+                    // Subtle real-game dark-green contrast (~3..6 luma interior seams!)
+                    if(seam) { wp[p]=26; wp[p+1]=32; wp[p+2]=26; }
+                    else if(darkBox) { wp[p]=32; wp[p+1]=39; wp[p+2]=32; }
+                    else { wp[p]=42; wp[p+1]=52; wp[p+2]=42; }
+                } else {
+                    if(seam) { wp[p]=10; wp[p+1]=12; wp[p+2]=18; }
+                    else if(darkBox) { wp[p]=38; wp[p+1]=44; wp[p+2]=58; }
+                    else { wp[p]=46; wp[p+1]=54; wp[p+2]=70; }
+                }
                 wp[p+3]=255;
             }
         }

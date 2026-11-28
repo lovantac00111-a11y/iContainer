@@ -248,37 +248,55 @@ static double xg_line_hgrad(XGImage img, int y, int x0, int x1, int step) {
     return n > 0 ? sum / (double)n : 0.0;
 }
 
+static double xg_clamp(double v, double lo, double hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
 static double xg_score_board_square(XGImage img, int bx, int by, int bw, int step) {
     if (bx < 2 || by < 2 || bx + bw >= img.width - 2 || by + bw >= img.height - 2 || bw < 54) {
         return -1e9;
     }
-    double seamSum = 0.0;
-    double midSum = 0.0;
-    int lineCount = 0;
+    double vgs[10], hgs[10];
     for (int k = 0; k <= 9; k++) {
         int gx = bx + (k * bw + 4) / 9;
         int gy = by + (k * bw + 4) / 9;
-        double vg = xg_line_vgrad(img, gx, by + 2, by + bw - 2, step);
-        double hg = xg_line_hgrad(img, gy, bx + 2, bx + bw - 2, step);
-        // Weight outer border slightly higher than interior seams.
-        double weight = (k == 0 || k == 9) ? 1.45 : ((k == 3 || k == 6) ? 1.15 : 1.0);
-        seamSum += (vg + hg) * weight;
-        lineCount++;
+        vgs[k] = xg_line_vgrad(img, gx, by + 2, by + bw - 2, step);
+        hgs[k] = xg_line_hgrad(img, gy, bx + 2, bx + bw - 2, step);
     }
+    double midV = 0.0, midH = 0.0;
     for (int k = 0; k < 9; k++) {
         int mx = bx + ((2 * k + 1) * bw + 9) / 18;
         int my = by + ((2 * k + 1) * bw + 9) / 18;
-        midSum += xg_line_vgrad(img, mx, by + 2, by + bw - 2, step);
-        midSum += xg_line_hgrad(img, my, bx + 2, bx + bw - 2, step);
+        midV += xg_line_vgrad(img, mx, by + 2, by + bw - 2, step);
+        midH += xg_line_hgrad(img, my, bx + 2, bx + bw - 2, step);
     }
-    double avgSeam = seamSum / (double)(lineCount * 2);
-    double avgMid = midSum / 18.0;
-    // Strong grid lines relative to smooth cell interiors.
-    return avgSeam - 1.35 * avgMid;
+    midV /= 9.0;
+    midH /= 9.0;
+
+    // A real 9x9 board has a closed 4-sided frame plus consistent subtle interior grid seams.
+    // Clamping each line prevents 1-2 bright UI icons/text bars from overpowering 20 grid lines.
+    double bL = fmin(vgs[0], 26.0);
+    double bR = fmin(vgs[9], 26.0);
+    double bT = fmin(hgs[0], 26.0);
+    double bB = fmin(hgs[9], 26.0);
+    double minBorder = fmin(fmin(bL, bR), fmin(bT, bB));
+    double avgBorder = 0.25 * (bL + bR + bT + bB);
+
+    double inner = 0.0;
+    int innerHits = 0;
+    for (int k = 1; k <= 8; k++) {
+        double wt = (k == 3 || k == 6) ? 1.5 : 1.0;
+        double dv = vgs[k] - midV;
+        double dh = hgs[k] - midH;
+        if (dv > 0.25) innerHits++;
+        if (dh > 0.25) innerHits++;
+        inner += (xg_clamp(dv, -4.0, 12.0) + xg_clamp(dh, -4.0, 12.0)) * wt;
+    }
+    return minBorder * 2.2 + avgBorder * 0.6 + (inner / 16.0) * 3.0 + (double)innerHits * 0.45 - 0.6 * (midV + midH);
 }
 
 static double xg_score_ds_square(const int *vPref, const int *hPref, int w, int h, int bx, int by, int bw) {
-    if (bx < 2 || by < 2 || bx + bw >= w - 2 || by + bw >= h - 2 || bw < 45) {
+    if (bx < 1 || by < 1 || bx + bw >= w - 1 || by + bw >= h - 1 || bw < 45) {
         return -1e9;
     }
     int y0 = by + 2, y1 = by + bw - 2;
@@ -288,179 +306,69 @@ static double xg_score_ds_square(const int *vPref, const int *hPref, int w, int 
     double inv = 1.0 / (double)span;
     int hp1 = h + 1;
     int wp1 = w + 1;
-    double seamSum = 0.0;
+
+    double vgs[10], hgs[10];
     for (int k = 0; k <= 9; k++) {
         int gx = bx + (k * bw + 4) / 9;
         int gy = by + (k * bw + 4) / 9;
-        double weight = (k == 0 || k == 9) ? 1.45 : ((k == 3 || k == 6) ? 1.15 : 1.0);
-        double vg = (double)(vPref[gx * hp1 + y1] - vPref[gx * hp1 + y0]) * inv;
-        double hg = (double)(hPref[gy * wp1 + x1] - hPref[gy * wp1 + x0]) * inv;
-        seamSum += (vg + hg) * weight;
+        if (k == 0 || k == 9) {
+            double bestV = 0.0, bestH = 0.0;
+            for (int d = -1; d <= 1; d++) {
+                int rx = gx + d;
+                if (rx >= 1 && rx < w - 1) {
+                    double v = (double)(vPref[rx * hp1 + y1] - vPref[rx * hp1 + y0]) * inv;
+                    if (v > bestV) bestV = v;
+                }
+                int ry = gy + d;
+                if (ry >= 1 && ry < h - 1) {
+                    double u = (double)(hPref[ry * wp1 + x1] - hPref[ry * wp1 + x0]) * inv;
+                    if (u > bestH) bestH = u;
+                }
+            }
+            vgs[k] = bestV;
+            hgs[k] = bestH;
+        } else {
+            vgs[k] = (double)(vPref[gx * hp1 + y1] - vPref[gx * hp1 + y0]) * inv;
+            hgs[k] = (double)(hPref[gy * wp1 + x1] - hPref[gy * wp1 + x0]) * inv;
+        }
     }
-    double midSum = 0.0;
+    double midV = 0.0, midH = 0.0;
     for (int k = 0; k < 9; k++) {
         int mx = bx + ((2 * k + 1) * bw + 9) / 18;
         int my = by + ((2 * k + 1) * bw + 9) / 18;
-        double vg = (double)(vPref[mx * hp1 + y1] - vPref[mx * hp1 + y0]) * inv;
-        double hg = (double)(hPref[my * wp1 + x1] - hPref[my * wp1 + x0]) * inv;
-        midSum += vg + hg;
+        midV += (double)(vPref[mx * hp1 + y1] - vPref[mx * hp1 + y0]) * inv;
+        midH += (double)(hPref[my * wp1 + x1] - hPref[my * wp1 + x0]) * inv;
     }
-    return (seamSum / 20.0) - 1.35 * (midSum / 18.0);
+    midV /= 9.0;
+    midH /= 9.0;
+
+    double bL = fmin(vgs[0], 26.0);
+    double bR = fmin(vgs[9], 26.0);
+    double bT = fmin(hgs[0], 26.0);
+    double bB = fmin(hgs[9], 26.0);
+    double minBorder = fmin(fmin(bL, bR), fmin(bT, bB));
+    double avgBorder = 0.25 * (bL + bR + bT + bB);
+
+    double inner = 0.0;
+    int innerHits = 0;
+    for (int k = 1; k <= 8; k++) {
+        double wt = (k == 3 || k == 6) ? 1.5 : 1.0;
+        double dv = vgs[k] - midV;
+        double dh = hgs[k] - midH;
+        if (dv > 0.25) innerHits++;
+        if (dh > 0.25) innerHits++;
+        inner += (xg_clamp(dv, -4.0, 12.0) + xg_clamp(dh, -4.0, 12.0)) * wt;
+    }
+    return minBorder * 2.2 + avgBorder * 0.6 + (inner / 16.0) * 3.0 + (double)innerHits * 0.45 - 0.6 * (midV + midH);
 }
 
-bool XGDetectLayout(XGImage image, XGLayout *layout) {
-    if (!layout || !image.rgba || image.width < 90 || image.height < 120 || image.stride < image.width * 4) {
-        return false;
-    }
-    memset(layout, 0, sizeof(*layout));
+typedef struct {
+    double score;
+    int bx, by, bw;
+} XGBoardCand;
 
-    int W = image.width;
-    int H = image.height;
-    int maxDim = maximum(W, H);
-    int ds = maximum(1, (maxDim + 399) / 400);
-    int w = W / ds;
-    int h = H / ds;
-    if (w < 60 || h < 80) {
-        ds = 1;
-        w = W;
-        h = H;
-    }
-
-    size_t lumaCount = (size_t)w * (size_t)h;
-    int hp1 = h + 1;
-    int wp1 = w + 1;
-    uint8_t *luma = malloc(lumaCount);
-    int *vPref = calloc((size_t)w * (size_t)hp1, sizeof(int));
-    int *hPref = calloc((size_t)h * (size_t)wp1, sizeof(int));
-    if (!luma || !vPref || !hPref) {
-        free(luma);
-        free(vPref);
-        free(hPref);
-        return false;
-    }
-
-    for (int y = 0; y < h; y++) {
-        int sy = y * ds;
-        for (int x = 0; x < w; x++) {
-            luma[(size_t)y * (size_t)w + (size_t)x] = (uint8_t)xg_luma(image, x * ds, sy);
-        }
-    }
-    for (int y = 0; y < h; y++) {
-        int yOff = y * w;
-        int hOff = y * wp1;
-        int sH = 0;
-        for (int x = 0; x < w; x++) {
-            int c = luma[yOff + x];
-            int vg = 0;
-            if (x > 0 && x < w - 1) {
-                int d1 = abs(c - (int)luma[yOff + x - 1]);
-                int d2 = abs((int)luma[yOff + x + 1] - c);
-                vg = d1 > d2 ? d1 : d2;
-            }
-            vPref[x * hp1 + y + 1] = vPref[x * hp1 + y] + vg;
-
-            int hg = 0;
-            if (y > 0 && y < h - 1) {
-                int d1 = abs(c - (int)luma[(y - 1) * w + x]);
-                int d2 = abs((int)luma[(y + 1) * w + x] - c);
-                hg = d1 > d2 ? d1 : d2;
-            }
-            sH += hg;
-            hPref[hOff + x + 1] = sH;
-        }
-    }
-
-    // Wide multi-aspect search supports fullscreen, 2:3 / 1:1 / landscape windowed mode,
-    // and small resized floating windows where the 9x9 board occupies 34%..98% of min(W,H).
-    int minDim = minimum(w, h);
-    int minBw = maximum(45, (int)(minDim * 0.34));
-    int maxBw = minimum((int)(w * 0.98), (int)(h * 0.74));
-    if (minBw > maxBw) minBw = maximum(45, (int)(maxBw * 0.75));
-    if (maxBw < 45) {
-        free(luma);
-        free(vPref);
-        free(hPref);
-        return false;
-    }
-
-    int bestBx = 0, bestBy = 0, bestBw = 0;
-    double bestScore = -1e9;
-    int yMin = maximum(2, (int)(h * 0.04));
-    int yMaxBase = (int)(h * 0.52);
-
-    for (int bw = minBw; bw <= maxBw; bw += 2) {
-        int maxY = minimum(yMaxBase, h - bw - maximum(4, (int)(bw * 0.16)));
-        if (maxY < yMin) continue;
-        int centerBx = (w - bw) / 2;
-        int xSpan = maximum(4, w / 8);
-        int xStart = maximum(2, centerBx - xSpan);
-        int xEnd = minimum(w - bw - 2, centerBx + xSpan);
-        for (int by = yMin; by <= maxY; by += 2) {
-            for (int bx = xStart; bx <= xEnd; bx += 2) {
-                double sc = xg_score_ds_square(vPref, hPref, w, h, bx, by, bw);
-                if (sc > bestScore) {
-                    bestScore = sc;
-                    bestBx = bx;
-                    bestBy = by;
-                    bestBw = bw;
-                }
-            }
-        }
-    }
-
-    // 1px refinement in downscaled space.
-    if (bestBw >= 45) {
-        int b0x = bestBx, b0y = bestBy, b0w = bestBw;
-        for (int bw = maximum(45, b0w - 3); bw <= minimum(maxBw, b0w + 3); bw++) {
-            for (int by = maximum(2, b0y - 3); by <= minimum(h - bw - 2, b0y + 3); by++) {
-                for (int bx = maximum(2, b0x - 3); bx <= minimum(w - bw - 2, b0x + 3); bx++) {
-                    double sc = xg_score_ds_square(vPref, hPref, w, h, bx, by, bw);
-                    if (sc > bestScore) {
-                        bestScore = sc;
-                        bestBx = bx;
-                        bestBy = by;
-                        bestBw = bw;
-                    }
-                }
-            }
-        }
-    }
-
-    free(luma);
-    free(vPref);
-    free(hPref);
-
-    if (bestBw < 45 || bestScore < 3.2) {
-        return false;
-    }
-
-    // Map winner back to full-resolution pixels and refine to exact 1px.
-    int fBx = bestBx * ds;
-    int fBy = bestBy * ds;
-    int fBw = bestBw * ds;
-    int fullMaxBw = minimum((int)(W * 0.98), (int)(H * 0.76));
-    int fineR = ds + 1;
-    int fineSample = maximum(1, fBw / 90);
-    int baseBx = fBx, baseBy = fBy, baseBw = fBw;
-    double fScore = -1e9;
-    for (int bw = maximum(54, baseBw - fineR); bw <= minimum(fullMaxBw, baseBw + fineR); bw++) {
-        for (int by = maximum(2, baseBy - fineR); by <= minimum(H - bw - 2, baseBy + fineR); by++) {
-            for (int bx = maximum(2, baseBx - fineR); bx <= minimum(W - bw - 2, baseBx + fineR); bx++) {
-                double sc = xg_score_board_square(image, bx, by, bw, fineSample);
-                if (sc > fScore) {
-                    fScore = sc;
-                    fBx = bx;
-                    fBy = by;
-                    fBw = bw;
-                }
-            }
-        }
-    }
-
-    if (fBw < 54 || fScore < 3.0) {
-        return false;
-    }
-
+static bool xg_try_build_layout(XGImage image, int fBx, int fBy, int fBw, XGLayout *out) {
+    int W = image.width, H = image.height;
     XGRect boardRect = {
         (double)fBx / (double)W,
         (double)fBy / (double)H,
@@ -468,8 +376,7 @@ bool XGDetectLayout(XGImage image, XGLayout *layout) {
         (double)fBw / (double)H
     };
     XGBoard scannedBoard = {{0}};
-    int ambiguous = XGScanBoard(image, boardRect, &scannedBoard);
-    if (ambiguous > 2) {
+    if (XGScanBoard(image, boardRect, &scannedBoard) > 2) {
         return false;
     }
 
@@ -554,7 +461,6 @@ bool XGDetectLayout(XGImage image, XGLayout *layout) {
             if (cells > 0) {
                 nonEmpty++;
                 int rows = maxR + 1, cols = maxC + 1;
-                // Measure exact bbox fit error and internal seam darkness for this tray piece.
                 int left = W, top = H, right = -1, bottom = -1;
                 int x0 = (int)ceil(slots[i].x * W), y0 = (int)ceil(slots[i].y * H);
                 int x1 = (int)((slots[i].x + slots[i].width) * W), y1 = (int)((slots[i].y + slots[i].height) * H);
@@ -620,14 +526,203 @@ bool XGDetectLayout(XGImage image, XGLayout *layout) {
         return false;
     }
 
-    layout->board = boardRect;
-    memcpy(layout->slots, slots, sizeof(slots));
-    layout->cellWidth = (boardCellPx * bestRatio) / (double)W;
-    layout->cellHeight = (boardCellPx * bestRatio) / (double)H;
-    layout->scannedBoard = scannedBoard;
-    memcpy(layout->pieces, bestPieces, sizeof(bestPieces));
-    memcpy(layout->touchX, bestTX, sizeof(bestTX));
-    memcpy(layout->touchY, bestTY, sizeof(bestTY));
-    layout->pieceCount = bestPieceCount;
+    memset(out, 0, sizeof(*out));
+    out->board = boardRect;
+    memcpy(out->slots, slots, sizeof(slots));
+    out->cellWidth = (boardCellPx * bestRatio) / (double)W;
+    out->cellHeight = (boardCellPx * bestRatio) / (double)H;
+    out->scannedBoard = scannedBoard;
+    memcpy(out->pieces, bestPieces, sizeof(bestPieces));
+    memcpy(out->touchX, bestTX, sizeof(bestTX));
+    memcpy(out->touchY, bestTY, sizeof(bestTY));
+    out->pieceCount = bestPieceCount;
+    return true;
+}
+
+bool XGDetectLayout(XGImage image, XGLayout *layout) {
+    if (!layout || !image.rgba || image.width < 90 || image.height < 120 || image.stride < image.width * 4) {
+        return false;
+    }
+    memset(layout, 0, sizeof(*layout));
+
+    int W = image.width;
+    int H = image.height;
+    int maxDim = maximum(W, H);
+    int ds = maximum(1, (maxDim + 399) / 400);
+    int w = W / ds;
+    int h = H / ds;
+    if (w < 60 || h < 80) {
+        ds = 1;
+        w = W;
+        h = H;
+    }
+
+    size_t lumaCount = (size_t)w * (size_t)h;
+    int hp1 = h + 1;
+    int wp1 = w + 1;
+    uint8_t *luma = malloc(lumaCount);
+    int *vPref = calloc((size_t)w * (size_t)hp1, sizeof(int));
+    int *hPref = calloc((size_t)h * (size_t)wp1, sizeof(int));
+    if (!luma || !vPref || !hPref) {
+        free(luma);
+        free(vPref);
+        free(hPref);
+        return false;
+    }
+
+    for (int y = 0; y < h; y++) {
+        int sy = y * ds;
+        for (int x = 0; x < w; x++) {
+            luma[(size_t)y * (size_t)w + (size_t)x] = (uint8_t)xg_luma(image, x * ds, sy);
+        }
+    }
+    for (int y = 0; y < h; y++) {
+        int yOff = y * w;
+        int hOff = y * wp1;
+        int sH = 0;
+        for (int x = 0; x < w; x++) {
+            int c = luma[yOff + x];
+            int vg = 0;
+            if (x > 0 && x < w - 1) {
+                int d1 = abs(c - (int)luma[yOff + x - 1]);
+                int d2 = abs((int)luma[yOff + x + 1] - c);
+                vg = d1 > d2 ? d1 : d2;
+            }
+            vPref[x * hp1 + y + 1] = vPref[x * hp1 + y] + vg;
+
+            int hg = 0;
+            if (y > 0 && y < h - 1) {
+                int d1 = abs(c - (int)luma[(y - 1) * w + x]);
+                int d2 = abs((int)luma[(y + 1) * w + x] - c);
+                hg = d1 > d2 ? d1 : d2;
+            }
+            sH += hg;
+            hPref[hOff + x + 1] = sH;
+        }
+    }
+
+    // Wide multi-aspect search supports fullscreen, 2:3 / 1:1 / landscape windowed mode,
+    // and small resized floating windows where the 9x9 board occupies 34%..98% of min(W,H).
+    int minDim = minimum(w, h);
+    int minBw = maximum(45, (int)(minDim * 0.34));
+    int maxBw = minimum((int)(w * 0.98), (int)(h * 0.74));
+    if (minBw > maxBw) minBw = maximum(45, (int)(maxBw * 0.75));
+    if (maxBw < 45) {
+        free(luma);
+        free(vPref);
+        free(hPref);
+        return false;
+    }
+
+    // Collect top distinct board candidates so tray-piece validation breaks any UI-clutter ambiguity.
+    XGBoardCand top[8];
+    int topCount = 0;
+    int yMin = maximum(1, (int)(h * 0.04));
+    int yMaxBase = (int)(h * 0.52);
+
+    for (int bw = minBw; bw <= maxBw; bw += 2) {
+        int maxY = minimum(yMaxBase, h - bw - maximum(4, (int)(bw * 0.16)));
+        if (maxY < yMin) continue;
+        int centerBx = (w - bw) / 2;
+        int xSpan = maximum(4, w / 8);
+        int xStart = maximum(1, centerBx - xSpan);
+        int xEnd = minimum(w - bw - 1, centerBx + xSpan);
+        for (int by = yMin; by <= maxY; by += 2) {
+            for (int bx = xStart; bx <= xEnd; bx += 2) {
+                double sc = xg_score_ds_square(vPref, hPref, w, h, bx, by, bw);
+                if (sc < 12.0) continue;
+                int overlapIdx = -1;
+                for (int i = 0; i < topCount; i++) {
+                    int tol = maximum(6, bw / 7);
+                    if (abs(bx - top[i].bx) <= tol && abs(by - top[i].by) <= tol && abs(bw - top[i].bw) <= tol) {
+                        overlapIdx = i;
+                        break;
+                    }
+                }
+                if (overlapIdx >= 0) {
+                    if (sc > top[overlapIdx].score) {
+                        top[overlapIdx] = (XGBoardCand){ sc, bx, by, bw };
+                    }
+                } else if (topCount < 8) {
+                    top[topCount++] = (XGBoardCand){ sc, bx, by, bw };
+                } else {
+                    int worst = 0;
+                    for (int i = 1; i < 8; i++) {
+                        if (top[i].score < top[worst].score) worst = i;
+                    }
+                    if (sc > top[worst].score) {
+                        top[worst] = (XGBoardCand){ sc, bx, by, bw };
+                    }
+                }
+            }
+        }
+    }
+
+    // Refine each candidate to 1px in downscaled space.
+    for (int i = 0; i < topCount; i++) {
+        int b0x = top[i].bx, b0y = top[i].by, b0w = top[i].bw;
+        for (int bw = maximum(45, b0w - 3); bw <= minimum(maxBw, b0w + 3); bw++) {
+            for (int by = maximum(1, b0y - 3); by <= minimum(h - bw - 1, b0y + 3); by++) {
+                for (int bx = maximum(1, b0x - 3); bx <= minimum(w - bw - 1, b0x + 3); bx++) {
+                    double sc = xg_score_ds_square(vPref, hPref, w, h, bx, by, bw);
+                    if (sc > top[i].score) {
+                        top[i] = (XGBoardCand){ sc, bx, by, bw };
+                    }
+                }
+            }
+        }
+    }
+
+    free(luma);
+    free(vPref);
+    free(hPref);
+
+    if (topCount == 0) {
+        return false;
+    }
+
+    // Evaluate each distinct candidate at full resolution with board + 3-tray validation.
+    int fullMaxBw = minimum((int)(W * 0.98), (int)(H * 0.76));
+    double bestTotal = -1e9;
+    bool foundAny = false;
+    XGLayout bestLayout = {0};
+
+    for (int i = 0; i < topCount; i++) {
+        int baseBx = top[i].bx * ds;
+        int baseBy = top[i].by * ds;
+        int baseBw = top[i].bw * ds;
+        int fBx = baseBx, fBy = baseBy, fBw = baseBw;
+        int fineR = ds + 1;
+        int fineSample = maximum(1, fBw / 90);
+        double fScore = -1e9;
+        for (int bw = maximum(54, baseBw - fineR); bw <= minimum(fullMaxBw, baseBw + fineR); bw++) {
+            for (int by = maximum(2, baseBy - fineR); by <= minimum(H - bw - 2, baseBy + fineR); by++) {
+                for (int bx = maximum(2, baseBx - fineR); bx <= minimum(W - bw - 2, baseBx + fineR); bx++) {
+                    double sc = xg_score_board_square(image, bx, by, bw, fineSample);
+                    if (sc > fScore) {
+                        fScore = sc;
+                        fBx = bx;
+                        fBy = by;
+                        fBw = bw;
+                    }
+                }
+            }
+        }
+        if (fBw < 54 || fScore < 10.0) continue;
+        XGLayout cand = {0};
+        if (!xg_try_build_layout(image, fBx, fBy, fBw, &cand)) continue;
+        // Strongly reward candidates that actually have playable pieces in the 3 trays below.
+        double total = fScore + (cand.pieceCount > 0 ? 45.0 + (double)cand.pieceCount * 10.0 : 0.0);
+        if (!foundAny || total > bestTotal) {
+            foundAny = true;
+            bestTotal = total;
+            bestLayout = cand;
+        }
+    }
+
+    if (!foundAny) {
+        return false;
+    }
+    *layout = bestLayout;
     return true;
 }
