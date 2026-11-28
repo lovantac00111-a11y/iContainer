@@ -1126,27 +1126,21 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
             [self nextBlocksTurn:generation attempts:8];
             return;
         }
-        // Compute piece bounding-box center so tall/wide shapes (e.g. 4x1, 3x3, L) all share
-        // the exact same dragOffset regardless of where the top-left reference cell sits.
-        int refRow=-1, refCol=-1, maxR=-1, maxC=-1;
-        for(int r=0;r<5;r++) for(int c=0;c<5;c++) if(expected.cells[r*5+c]) {
-            if(refRow<0) { refRow=r; refCol=c; }
-            if(r>maxR) maxR=r;
-            if(c>maxC) maxC=c;
-        }
-        if(refRow<0) { [self nextBlocksTurn:generation attempts:8]; return; }
-        double centerCol=(maxC+1)*0.5;
-        double centerRow=(maxR+1)*0.5;
-        double trayCenterX=liveTX+(centerCol-(refCol+0.5))*self.cellWidth;
-        double trayCenterY=liveTY+(centerRow-(refRow+0.5))*self.cellHeight;
+        // The scanner returns the center of the first occupied cell. Use that cell
+        // at both ends, since the bounding-box center can be empty on an L shape.
+        int reference=0;
+        while(reference<25 && !livePiece.cells[reference]) reference++;
+        if(reference==25) { [self nextBlocksTurn:generation attempts:8]; return; }
+        double anchorCol=reference%5+0.5;
+        double anchorRow=reference/5+0.5;
         CGRect gameArea=self.gameWindow.bounds;
         CGRect safeArea=CGRectInset(gameArea,2,2);
         CGPoint start=CGPointMake(
-            MAX(CGRectGetMinX(safeArea),MIN(CGRectGetMaxX(safeArea),gameArea.origin.x+trayCenterX*gameArea.size.width)),
-            MAX(CGRectGetMinY(safeArea),MIN(CGRectGetMaxY(safeArea),gameArea.origin.y+trayCenterY*gameArea.size.height)));
+            MAX(CGRectGetMinX(safeArea),MIN(CGRectGetMaxX(safeArea),gameArea.origin.x+liveTX*gameArea.size.width)),
+            MAX(CGRectGetMinY(safeArea),MIN(CGRectGetMaxY(safeArea),gameArea.origin.y+liveTY*gameArea.size.height)));
         CGPoint end=CGPointMake(
-            MAX(CGRectGetMinX(safeArea),MIN(CGRectGetMaxX(safeArea),gameArea.origin.x+(self->_boardArea.x+self->_boardArea.width*(move.col+centerCol)/9.0)*gameArea.size.width)),
-            MAX(CGRectGetMinY(safeArea),MIN(CGRectGetMaxY(safeArea),gameArea.origin.y+(self->_boardArea.y+self->_boardArea.height*(move.row+centerRow+self.dragOffset)/9.0)*gameArea.size.height)));
+            MAX(CGRectGetMinX(safeArea),MIN(CGRectGetMaxX(safeArea),gameArea.origin.x+(self->_boardArea.x+self->_boardArea.width*(move.col+anchorCol)/9.0)*gameArea.size.width)),
+            MAX(CGRectGetMinY(safeArea),MIN(CGRectGetMaxY(safeArea),gameArea.origin.y+(self->_boardArea.y+self->_boardArea.height*(move.row+anchorRow+self.dragOffset)/9.0)*gameArea.size.height)));
         self.status.text=[NSString stringWithFormat:@"Xếp Gạch · Đang đặt khay %d (lệch %.1f)…",move.slot+1,self.dragOffset];
         [LCAutoClicker.shared dragInWindow:self.gameWindow from:start to:end duration:.50 shouldCancel:^BOOL {
             return ![self canRun:generation];
