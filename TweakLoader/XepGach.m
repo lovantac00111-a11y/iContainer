@@ -80,6 +80,8 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
     TMCatalogue _tripleCatalogue;
     TMScan _tripleScan;
     BOOL _tripleHasScan;
+    BOOL _blocksHasScan;
+    int _blocksPieceCount;
 }
 @property(nonatomic,strong) XGOverlayWindow *overlay;
 @property(nonatomic,weak) UIWindow *gameWindow;
@@ -124,7 +126,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
 @property(nonatomic,strong) XGSnapshot *cardDialogFrame;
 @property(nonatomic) BOOL cardWindowRecoveryPending;
 @property(nonatomic,copy) NSString *cardStopMessage;
-@property(nonatomic,readonly) BOOL symbolSortMode,tripleMatchMode;
+@property(nonatomic,readonly) BOOL blocksMode,symbolSortMode,tripleMatchMode;
 @property(nonatomic) XGToolMode toolMode;
 @property(nonatomic,strong) UIAlertController *inputAlert;
 @property(nonatomic,weak) UIWindow *windowBeforeInput;
@@ -174,7 +176,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
     self.running=NO;self.busy=YES;self.cardWindowRecoveryPending=YES;
     TPWindowRecoveryBegin(&_cardWindowRecovery);
     self.cardRestartPending=NO;self.advancingCardLevel=NO;
-    self.cardScan=nil;self.cardDialogFrame=nil;[self renderCardFrames];
+    self.cardScan=nil;self.cardDialogFrame=nil;_blocksHasScan=NO;[self renderCardFrames];
     self.status.text=@"Đang chờ cửa sổ và ảnh game ổn định để tiếp tục auto…";
     [self waitForCardWindow:generation attempts:40];
 }
@@ -209,7 +211,8 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         [self stopWithMessage:@"Cửa sổ game chưa ổn định. Bấm Bắt đầu auto để thử lại."];
     });
 }
-- (BOOL)cardMode { return self.toolMode!=XGToolBlocks; }
+- (BOOL)blocksMode { return self.toolMode==XGToolBlocks; }
+- (BOOL)cardMode { return YES; }
 - (BOOL)symbolSortMode { return self.toolMode==XGToolSymbolSort; }
 - (BOOL)tripleMatchMode { return self.toolMode==XGToolTripleMatch; }
 - (void)toggle { [self toggleTool:XGToolBlocks]; }
@@ -225,6 +228,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         self.panel=nil; self.bubble=nil;
     }
     self.toolMode=mode;
+    if(self.blocksMode) { _blocksHasScan=NO; _blocksPieceCount=0; }
     if(self.symbolSortMode) {_symbolCatalogue=(SSCatalogue){0};_symbolScan=(SSScan){0};_symbolHasScan=NO;SSMemoryReset(&_symbolMemory);}
     if(self.tripleMatchMode) { _tripleCatalogue=(TMCatalogue){0}; _tripleHasScan=NO; }
     self.cardStopMessage=nil;
@@ -286,11 +290,17 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         self.startButton.frame=CGRectMake(5,3,135,38); [self.panel addSubview:self.startButton];
         self.cardStopButton=[self button:@"■ Dừng" action:@selector(stop)];
         self.cardStopButton.frame=CGRectMake(140,3,75,38); [self.panel addSubview:self.cardStopButton];
-        self.cardStopButton.accessibilityLabel=self.symbolSortMode ? @"Dừng xếp ống tự động" : @"Dừng giải bài tự động";
+        self.cardStopButton.accessibilityLabel=self.blocksMode ? @"Dừng Xếp Gạch" :
+            (self.symbolSortMode ? @"Dừng xếp ống tự động" : @"Dừng giải bài tự động");
         if(self.tripleMatchMode) self.cardStopButton.accessibilityLabel=@"Dừng Gom 3";
         self.status=[UILabel new]; self.status.font=[UIFont systemFontOfSize:10]; self.status.numberOfLines=2;
         self.status.frame=CGRectMake(8,42,204,32); [self.panel addSubview:self.status];
-        self.status.text=self.symbolSortMode ? @"Đang tự tìm ống và nhận diện hình…" : @"Đang tự lấy ảnh và nhận diện vùng bài…";
+        self.status.userInteractionEnabled=self.blocksMode;
+        if(self.blocksMode) {
+            [self.status addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(editBlocksDragOffset)]];
+        }
+        self.status.text=self.blocksMode ? @"Xếp Gạch · Đang tự nhận diện bàn 9×9 và 3 khay…" :
+            (self.symbolSortMode ? @"Đang tự tìm ống và nhận diện hình…" : @"Đang tự lấy ảnh và nhận diện vùng bài…");
         if(self.tripleMatchMode) self.status.text=@"Gom 3 · Đang quét bàn và khay…";
         UIPanGestureRecognizer *pan=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(movePanel:)];
         [self.panel addGestureRecognizer:pan];
@@ -971,41 +981,214 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         }
     }];
 }
-- (BOOL)saveConfiguration {
-    if(self.cardMode) return [self saveCardConfiguration];
-    NSMutableArray *areas=[NSMutableArray new];
-    for(int i=0;i<4;i++) {
-        XGRect a=i==0 ? _boardArea : _slotAreas[i-1];
-        [areas addObject:@[@(a.x),@(a.y),@(a.width),@(a.height)]];
+- (void)editBlocksDragOffset {
+    if(!self.blocksMode || self.running || self.busy) return;
+    if(self.overlay.rootViewController.presentedViewController) return;
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"Độ lệch khi kéo (Xếp Gạch)" message:@"Số ô ngón tay nằm dưới ô gạch đang giữ (mặc định 1.0). Nếu thả bị lệch, chỉnh giá trị từ -4 đến 4." preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *text) { text.keyboardType=UIKeyboardTypeNumbersAndPunctuation; text.text=[NSString stringWithFormat:@"%.2f",self.dragOffset]; }];
+    __weak UIAlertController *weakAlert=alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        UIAlertController *current=weakAlert;
+        NSString *raw=current.textFields.firstObject.text ?: @"";
+        [self endOffsetInputForAlert:current];
+        NSScanner *scanner=[NSScanner scannerWithString:raw]; double value;
+        if([scanner scanDouble:&value] && scanner.isAtEnd && isfinite(value) && fabs(value)<=4) {
+            self.dragOffset=value;
+            [self saveConfiguration];
+            self.status.text=[NSString stringWithFormat:@"Xếp Gạch · Đã lưu độ lệch kéo %.2f.",value];
+        } else {
+            self.status.text=@"Nhập số từ -4 đến 4.";
+        }
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        [self endOffsetInputForAlert:weakAlert];
+    }]];
+    self.windowBeforeInput=self.gameWindow;
+    self.inputAlert=alert;
+    self.overlay.allowsTextInput=YES;
+    [self.overlay makeKeyWindow];
+    UITextField *input=alert.textFields.firstObject;
+    [self.overlay.rootViewController presentViewController:alert animated:YES completion:^{
+        if(self.inputAlert==alert && !self.overlay.hidden && input.window==self.overlay) {
+            if(!self.overlay.isKeyWindow) [self.overlay makeKeyWindow];
+            [input becomeFirstResponder];
+        }
+    }];
+}
+- (void)readBlocksFrame:(XGSnapshot *)frame generation:(NSUInteger)generation completion:(void (^)(BOOL valid,int pieceCount))completion {
+    if(!frame || ![self frameMatchesWindow:frame]) { completion(NO,0); return; }
+    dispatch_async(self.imageProcessingQueue,^{
+        XGImage img={frame.pixels.bytes,(int)frame.width,(int)frame.height,(int)frame.width*4};
+        XGLayout detected={0};
+        BOOL ok=XGDetectLayout(img,&detected);
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(generation!=self.generation) return;
+            if(!self.blocksMode || self.overlay.hidden) { completion(NO,0); return; }
+            if(ok) {
+                self->_boardArea=detected.board;
+                for(int i=0;i<3;i++) {
+                    self->_slotAreas[i]=detected.slots[i];
+                    self->_pieces[i]=detected.pieces[i];
+                    self->_sourceX[i]=detected.touchX[i];
+                    self->_sourceY[i]=detected.touchY[i];
+                }
+                self.cellWidth=detected.cellWidth;
+                self.cellHeight=detected.cellHeight;
+                self->_board=detected.scannedBoard;
+                self->_blocksHasScan=YES;
+                self->_blocksPieceCount=detected.pieceCount;
+                self.calibrated=YES;
+            } else {
+                self->_blocksHasScan=NO;
+                self->_blocksPieceCount=0;
+            }
+            [self renderCardFrames];
+            completion(ok,detected.pieceCount);
+        });
+    });
+}
+- (void)nextBlocksTurn:(NSUInteger)generation attempts:(int)attempts {
+    if(![self canRun:generation]) return;
+    self.status.text=@"Xếp Gạch · Đang tự quét bàn 9×9 và tìm nước đi…";
+    [self snapshot:^(XGSnapshot *frame) {
+        if(![self canRun:generation]) return;
+        [self readBlocksFrame:frame generation:generation completion:^(BOOL valid,int pieceCount) {
+            if(![self canRun:generation]) return;
+            if(!valid || pieceCount<=0) {
+                if(attempts>0) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,350*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                        [self nextBlocksTurn:generation attempts:attempts-1];
+                    });
+                    return;
+                }
+                [self finishCardAuto:@"Chưa tự nhận diện được bàn 9×9 và 3 khay. Mở ván Xếp Gạch rồi thử lại."];
+                return;
+            }
+            XGBoard first=self->_board;
+            NSData *firstPieces=[NSData dataWithBytes:self->_pieces length:sizeof(self->_pieces)];
+            [self snapshot:^(XGSnapshot *second) {
+                if(![self canRun:generation]) return;
+                [self readBlocksFrame:second generation:generation completion:^(BOOL valid2,int pieceCount2) {
+                    if(![self canRun:generation]) return;
+                    if(!valid2 || pieceCount2<=0 || memcmp(&first,&self->_board,sizeof(first)) || memcmp(firstPieces.bytes,self->_pieces,sizeof(self->_pieces))) {
+                        if(attempts>0) {
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,350*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                                [self nextBlocksTurn:generation attempts:attempts-1];
+                            });
+                            return;
+                        }
+                        [self finishCardAuto:@"Ảnh game chưa ổn định. Chờ hiệu ứng xong rồi Bắt đầu auto lại."];
+                        return;
+                    }
+                    XGBoard board=self->_board;
+                    NSData *pieces=[NSData dataWithBytes:self->_pieces length:sizeof(self->_pieces)];
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                        XGPlan plan=XGSolve(board,pieces.bytes,120000);
+                        dispatch_async(dispatch_get_main_queue(),^{
+                            if(![self canRun:generation]) return;
+                            if(!plan.count) {
+                                [self finishCardAuto:@"Không tìm được cách đặt hết gạch (hết nước hoặc ván đã kết thúc)."];
+                                return;
+                            }
+                            self->_plan=plan;
+                            [self executeBlocksMove:0 generation:generation];
+                        });
+                    });
+                }];
+            }];
+        }];
+    }];
+}
+- (void)executeBlocksMove:(int)index generation:(NSUInteger)generation {
+    if(![self canRun:generation]) return;
+    if(index>=_plan.count) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,650*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+            [self nextBlocksTurn:generation attempts:12];
+        });
+        return;
     }
-    NSDictionary *data=@{@"version":@2,@"areas":areas,@"cellWidth":@(self.cellWidth),@"cellHeight":@(self.cellHeight),@"dragOffset":@(self.dragOffset),@"aspect":@(self.calibrationAspect)};
-    NSError *error=nil;
-    [NSFileManager.defaultManager createDirectoryAtURL:self.configurationURL.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:&error];
-    if(!error && ![data writeToURL:self.configurationURL atomically:YES])
-        error=[NSError errorWithDomain:@"XepGach" code:5 userInfo:@{NSLocalizedDescriptionKey:@"Không lưu được cấu hình."}];
-    if(error) self.status.text=error.localizedDescription;
-    return error==nil;
+    XGMove move=_plan.moves[index];
+    [self snapshot:^(XGSnapshot *frame) {
+        if(![self canRun:generation]) return;
+        if(!frame || ![self frameMatchesWindow:frame]) { [self finishCardAuto:@"Ảnh cửa sổ game thay đổi."]; return; }
+        XGImage img={frame.pixels.bytes,(int)frame.width,(int)frame.height,(int)frame.width*4};
+        XGBoard liveBoard={{0}};
+        XGPiece livePiece={{0}};
+        double liveTX=0,liveTY=0;
+        XGPiece expected=self->_pieces[move.slot];
+        if(XGScanBoard(img,self->_boardArea,&liveBoard)>2 ||
+           !XGScanPiece(img,self->_slotAreas[move.slot],self.cellWidth,self.cellHeight,&livePiece,&liveTX,&liveTY) ||
+           memcmp(&liveBoard,&move.before,sizeof(liveBoard)) ||
+           memcmp(&livePiece,&expected,sizeof(expected))) {
+            // Re-scan cleanly from next turn instead of dragging stale geometry.
+            [self nextBlocksTurn:generation attempts:8];
+            return;
+        }
+        int reference=0; while(reference<25 && !expected.cells[reference]) reference++;
+        CGRect gameArea=self.gameWindow.bounds;
+        CGPoint start=CGPointMake(gameArea.origin.x+liveTX*gameArea.size.width,
+            gameArea.origin.y+liveTY*gameArea.size.height);
+        CGPoint end=CGPointMake(gameArea.origin.x+(self->_boardArea.x+self->_boardArea.width*(move.col+reference%5+.5)/9)*gameArea.size.width,
+            gameArea.origin.y+(self->_boardArea.y+self->_boardArea.height*(move.row+reference/5+.5+self.dragOffset)/9)*gameArea.size.height);
+        self.status.text=[NSString stringWithFormat:@"Xếp Gạch · Đang đặt khay %d…",move.slot+1];
+        [LCAutoClicker.shared dragInWindow:self.gameWindow from:start to:end duration:.60 shouldCancel:^BOOL {
+            return ![self canRun:generation];
+        } completion:^(NSError *error) {
+            if(![self canRun:generation]) return;
+            if(error) { [self finishCardAuto:error.localizedDescription]; return; }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,600*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                [self verifyBlocksMove:move index:index generation:generation attempts:6];
+            });
+        }];
+    }];
+}
+- (void)verifyBlocksMove:(XGMove)move index:(int)index generation:(NSUInteger)generation attempts:(int)attempts {
+    if(![self canRun:generation]) return;
+    [self snapshot:^(XGSnapshot *frame) {
+        if(![self canRun:generation]) return;
+        if(frame && [self frameMatchesWindow:frame]) {
+            XGImage img={frame.pixels.bytes,(int)frame.width,(int)frame.height,(int)frame.width*4};
+            XGBoard liveBoard={{0}};
+            if(XGScanBoard(img,self->_boardArea,&liveBoard)<=2 && !memcmp(&liveBoard,&move.after,sizeof(liveBoard))) {
+                TPAutoRetryConfirmClick(&self->_cardRetry);
+                self->_board=liveBoard;
+                [self renderCardFrames];
+                [self executeBlocksMove:index+1 generation:generation];
+                return;
+            }
+        }
+        if(attempts>0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                [self verifyBlocksMove:move index:index generation:generation attempts:attempts-1];
+            });
+            return;
+        }
+        [self finishCardAuto:@"Kết quả đặt gạch khác dự kiến. Chạm dòng trạng thái để chỉnh Độ lệch kéo rồi chạy lại."];
+    }];
+}
+
+- (BOOL)saveConfiguration {
+    if(self.blocksMode) {
+        NSDictionary *data=@{@"version":@3,@"dragOffset":@(self.dragOffset)};
+        NSError *error=nil;
+        [NSFileManager.defaultManager createDirectoryAtURL:self.configurationURL.URLByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:&error];
+        if(!error && ![data writeToURL:self.configurationURL atomically:YES])
+            error=[NSError errorWithDomain:@"XepGach" code:5 userInfo:@{NSLocalizedDescriptionKey:@"Không lưu được cấu hình."}];
+        return error==nil;
+    }
+    return [self saveCardConfiguration];
 }
 - (void)loadConfiguration {
-    if(self.cardMode) { [self loadCardConfiguration]; return; }
-    self.dragOffset=1;
-    NSDictionary *data=[NSDictionary dictionaryWithContentsOfURL:self.configurationURL];
-    if(![data isKindOfClass:NSDictionary.class] || ![data[@"version"] isKindOfClass:NSNumber.class] || [data[@"version"] integerValue]!=2) return;
-    NSArray *areas=data[@"areas"]; if(![areas isKindOfClass:NSArray.class] || areas.count!=4) return;
-    XGRect parsed[4];
-    for(int i=0;i<4;i++) {
-        NSArray *a=areas[i]; if(![a isKindOfClass:NSArray.class] || a.count!=4) return;
-        for(id value in a) if(![value isKindOfClass:NSNumber.class]) return;
-        parsed[i]=(XGRect){[a[0] doubleValue],[a[1] doubleValue],[a[2] doubleValue],[a[3] doubleValue]};
-        XGRect p=parsed[i];
-        if(!isfinite(p.x+p.y+p.width+p.height) || p.x<0 || p.y<0 || p.width<=0 || p.height<=0 || p.x+p.width>1.000001 || p.y+p.height>1.000001) return;
+    if(self.blocksMode) {
+        self.dragOffset=1.0;
+        NSDictionary *data=[NSDictionary dictionaryWithContentsOfURL:self.configurationURL];
+        if([data isKindOfClass:NSDictionary.class] && [data[@"dragOffset"] isKindOfClass:NSNumber.class]) {
+            double offset=[data[@"dragOffset"] doubleValue];
+            if(isfinite(offset) && fabs(offset)<=4.0) self.dragOffset=offset;
+        }
+        return;
     }
-    for(NSString *key in @[@"cellWidth",@"cellHeight",@"dragOffset",@"aspect"])
-        if(![data[key] isKindOfClass:NSNumber.class]) return;
-    double w=[data[@"cellWidth"] doubleValue],h=[data[@"cellHeight"] doubleValue],offset=[data[@"dragOffset"] doubleValue],aspect=[data[@"aspect"] doubleValue];
-    if(!isfinite(w+h+offset+aspect) || w<=0 || h<=0 || w>.2 || h>.2 || fabs(offset)>4 || fabs(aspect-XG_GAME_ASPECT)>.003) return;
-    _boardArea=parsed[0]; for(int i=0;i<3;i++) _slotAreas[i]=parsed[i+1];
-    self.cellWidth=w; self.cellHeight=h; self.dragOffset=offset; self.calibrationAspect=aspect; self.calibrated=YES;
+    [self loadCardConfiguration];
 }
 
 #pragma mark - Symbol sort
@@ -1225,10 +1408,12 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
 
 - (void)startCardAuto {
     if(self.running || self.cardRestartPending) return;
-    NSString *startMessage=self.tripleMatchMode ? @"Gom 3 · Đang tự quét bàn và khay…" :
-        (self.symbolSortMode ? @"Đang tự quét các ống và hình…" : @"Đang tự quét và căn vùng bài…");
+    NSString *startMessage=self.blocksMode ? @"Xếp Gạch · Đang tự nhận diện bàn 9×9 và 3 khay…" :
+        (self.tripleMatchMode ? @"Gom 3 · Đang tự quét bàn và khay…" :
+        (self.symbolSortMode ? @"Đang tự quét các ống và hình…" : @"Đang tự quét và căn vùng bài…"));
     [self stopWithMessage:startMessage];
     self.cardStopMessage=nil;
+    if(self.blocksMode) { _blocksHasScan=NO; _blocksPieceCount=0; }
     if(self.symbolSortMode) {_symbolCatalogue=(SSCatalogue){0};_symbolHasScan=NO;SSMemoryReset(&_symbolMemory);}
     if(self.tripleMatchMode) { _tripleCatalogue=(TMCatalogue){0}; _tripleHasScan=NO; }
     self.cardRecoveryRounds=0;
@@ -1252,7 +1437,8 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         if(!frame) { [self finishCardAuto:self.captureError ?: @"Đã lấy ảnh nhiều lần nhưng chưa nhận được ảnh game."]; return; }
         self.running=YES; self.runBounds=self.gameWindow.bounds.size; self.automaticDraw=YES;
         [self.startButton setTitle:@"Đang chạy…" forState:UIControlStateNormal];
-        if(self.symbolSortMode) [self nextSymbolTurn:generation previous:nil attempts:12];
+        if(self.blocksMode) [self nextBlocksTurn:generation attempts:10];
+        else if(self.symbolSortMode) [self nextSymbolTurn:generation previous:nil attempts:12];
         else if(self.tripleMatchMode) [self nextTripleTurn:generation previous:nil attempts:12];
         else [self nextCardTurn:generation];
     }];
@@ -1262,6 +1448,15 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
     self.busy=YES; NSUInteger generation=self.generation;
     [self snapshot:^(XGSnapshot *frame) {
         if(generation!=self.generation) return;
+        if(self.blocksMode) {
+            [self readBlocksFrame:frame generation:generation completion:^(BOOL valid,int pieceCount) {
+                self.busy=NO;
+                self.status.text=self.cardStopMessage ?: (valid
+                    ? [NSString stringWithFormat:@"Xếp Gạch · Bàn 9×9 · %d khay · Lệch %.1f (chạm chỉnh)",pieceCount,self.dragOffset]
+                    : @"Xếp Gạch · Chưa thấy rõ bàn 9×9 và 3 khay.");
+            }];
+            return;
+        }
         if(self.tripleMatchMode) {
             [self readTripleFrame:frame generation:generation completion:^(BOOL valid) {
                 self.busy=NO;
@@ -1295,7 +1490,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
     if(!self.cardFrameLayers) self.cardFrameLayers=[NSMutableArray new];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    BOOL hasFrames=self.tripleMatchMode ? _tripleHasScan : self.symbolSortMode ? _symbolHasScan : self.cardScan!=nil;
+    BOOL hasFrames=self.blocksMode ? _blocksHasScan : (self.tripleMatchMode ? _tripleHasScan : self.symbolSortMode ? _symbolHasScan : self.cardScan!=nil);
     if(!hasFrames) {
         for(CAShapeLayer *layer in self.cardFrameLayers) layer.hidden=YES;
         [CATransaction commit]; return;
@@ -1339,6 +1534,19 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         if(CGRectIsEmpty(r)) return;
         paintPath([UIBezierPath bezierPathWithRoundedRect:overlayRect(r) cornerRadius:3],color,nil);
     };
+    if(self.blocksMode) {
+        outline(CGRectMake(_boardArea.x,_boardArea.y,_boardArea.width,_boardArea.height),UIColor.systemCyanColor);
+        for(int r=0;r<9;r++) for(int c=0;c<9;c++) {
+            CGRect cell=CGRectMake(_boardArea.x+_boardArea.width*c/9.0,_boardArea.y+_boardArea.height*r/9.0,_boardArea.width/9.0,_boardArea.height/9.0);
+            outline(cell,_board.cells[r*9+c] ? UIColor.systemRedColor : [UIColor.systemGreenColor colorWithAlphaComponent:.45]);
+        }
+        for(int i=0;i<3;i++) {
+            outline(CGRectMake(_slotAreas[i].x,_slotAreas[i].y,_slotAreas[i].width,_slotAreas[i].height),UIColor.systemYellowColor);
+        }
+        for(NSUInteger i=index;i<self.cardFrameLayers.count;i++) self.cardFrameLayers[i].hidden=YES;
+        [CATransaction commit];
+        return;
+    }
     if(self.tripleMatchMode) {
         TPRect tray=_tripleScan.tray;
         outline(CGRectMake(tray.x,tray.y,tray.width,tray.height),UIColor.systemBlueColor);

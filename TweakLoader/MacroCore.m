@@ -751,6 +751,12 @@ static LCMacroFrame *LCMBuildFrameFromCGImage(CGImageRef cgImage, NSTimeInterval
         NSDictionary *cond = [item[@"condition"] isKindOfClass:NSDictionary.class] ? item[@"condition"] : nil;
         NSString *ctid = cond[@"templateId"];
         if ([ctid isKindOfClass:NSString.class] && ctid.length) [usedTemplates addObject:ctid];
+        NSArray *conds = [item[@"conditions"] isKindOfClass:NSArray.class] ? item[@"conditions"] : @[];
+        for (id cItem in conds) {
+            if (![cItem isKindOfClass:NSDictionary.class]) continue;
+            NSString *mtid = cItem[@"templateId"];
+            if ([mtid isKindOfClass:NSString.class] && mtid.length) [usedTemplates addObject:mtid];
+        }
     }
 
     NSMutableArray *bundledTemplates = [NSMutableArray array];
@@ -841,7 +847,7 @@ static LCMacroFrame *LCMBuildFrameFromCGImage(CGImageRef cgImage, NSTimeInterval
     return [@{
         @"id": [self newIdentifier],
         @"name": name.length ? name : @"Kịch bản mới",
-        @"loopCount": @0,
+        @"loopCount": @1,
         @"loopDelayMs": @500,
         @"stopOnError": @NO,
         @"actions": [NSMutableArray array]
@@ -994,10 +1000,79 @@ static LCMacroFrame *LCMBuildFrameFromCGImage(CGImageRef cgImage, NSTimeInterval
         return [NSString stringWithFormat:@"Nếu %@thấy chữ \"%@\" (%@)", neg, condition[@"text"] ?: @"", falseLabel];
     }
     if ([type isEqualToString:@"checkVariable"]) {
-        return [NSString stringWithFormat:@"Nếu %@(%@ %@ %@) (%@)",
-                neg, condition[@"variableName"] ?: @"", condition[@"operator"] ?: @"==", condition[@"targetValue"] ?: @"", falseLabel];
+        return [NSString stringWithFormat:@"Nếu %@(%@ %@ %@)%@ (%@)",
+                neg, condition[@"variableName"] ?: @"", condition[@"operator"] ?: @"==", condition[@"targetValue"] ?: @"",
+                [condition[@"skipOnPass"] boolValue] ? @" [bỏ qua khi đúng]" : @"", falseLabel];
     }
     return @"";
+}
+
++ (NSMutableArray<NSMutableDictionary *> *)mutableConditionsForStep:(NSMutableDictionary *)step {
+    NSMutableArray *arr = nil;
+    if ([step[@"conditions"] isKindOfClass:NSMutableArray.class]) {
+        arr = step[@"conditions"];
+    } else if ([step[@"conditions"] isKindOfClass:NSArray.class]) {
+        arr = [NSMutableArray array];
+        for (id item in (NSArray *)step[@"conditions"]) {
+            if ([item isKindOfClass:NSDictionary.class]) [arr addObject:[item mutableCopy]];
+        }
+        step[@"conditions"] = arr;
+    } else {
+        arr = [NSMutableArray array];
+        step[@"conditions"] = arr;
+    }
+    if ([step[@"condition"] isKindOfClass:NSDictionary.class]) {
+        NSDictionary *legacy = step[@"condition"];
+        NSString *t = legacy[@"type"];
+        if ([t isKindOfClass:NSString.class] && t.length && ![t isEqualToString:@"none"]) {
+            [arr addObject:[legacy mutableCopy]];
+        }
+        [step removeObjectForKey:@"condition"];
+    }
+    return arr;
+}
+
++ (NSString *)summaryForStepConditions:(NSDictionary *)step templates:(NSDictionary<NSString *, NSDictionary *> *)templates {
+    NSMutableArray<NSDictionary *> *all = [NSMutableArray array];
+    if ([step[@"conditions"] isKindOfClass:NSArray.class]) {
+        for (id c in (NSArray *)step[@"conditions"]) {
+            if ([c isKindOfClass:NSDictionary.class]) [all addObject:c];
+        }
+    }
+    if (all.count == 0 && [step[@"condition"] isKindOfClass:NSDictionary.class]) {
+        [all addObject:step[@"condition"]];
+    }
+    if (all.count == 0) return @"";
+    if (all.count == 1) return [self summaryForCondition:all.firstObject templates:templates];
+    NSString *first = [self summaryForCondition:all.firstObject templates:templates];
+    return [NSString stringWithFormat:@"%@ (+%lu ĐK)", first, (unsigned long)(all.count - 1)];
+}
+
++ (CGRect)effectiveRegionForItem:(NSDictionary *)item
+                      templateId:(nullable NSString *)templateId
+                       templates:(NSDictionary<NSString *, NSDictionary *> *)templates {
+    if (![item isKindOfClass:NSDictionary.class]) return CGRectZero;
+    NSString *mode = [item[@"regionMode"] isKindOfClass:NSString.class] ? item[@"regionMode"] : nil;
+    if (!mode.length) {
+        CGRect custom = [self rectFromDictionary:item[@"region"]];
+        return custom;
+    }
+    if ([mode isEqualToString:@"full"]) {
+        return CGRectZero;
+    }
+    if ([mode isEqualToString:@"templateArea"]) {
+        NSString *tid = templateId.length ? templateId : ([item[@"templateId"] isKindOfClass:NSString.class] ? item[@"templateId"] : @"");
+        NSDictionary *meta = tid.length ? templates[tid] : nil;
+        CGRect crop = [self rectFromDictionary:meta[@"cropRect"]];
+        if (CGRectIsEmpty(crop)) return CGRectZero;
+        double capW = MAX(320.0, [meta[@"captureWidth"] doubleValue]);
+        double capH = MAX(480.0, [meta[@"captureHeight"] doubleValue]);
+        double padX = 50.0 / capW;
+        double padY = 50.0 / capH;
+        CGRect expanded = CGRectInset(crop, -padX, -padY);
+        return CGRectIntersection(CGRectMake(0, 0, 1, 1), expanded);
+    }
+    return [self rectFromDictionary:item[@"region"]];
 }
 
 + (NSString *)interpolateString:(NSString *)input variables:(NSDictionary<NSString *, NSString *> *)variables {

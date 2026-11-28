@@ -185,3 +185,267 @@ bool XGScanPiece(XGImage image, XGRect area, double cellWidth, double cellHeight
     }
     return !first;
 }
+
+static inline int xg_luma(XGImage img, int x, int y) {
+    if (x < 0) x = 0;
+    if (x >= img.width) x = img.width - 1;
+    if (y < 0) y = 0;
+    if (y >= img.height) y = img.height - 1;
+    const uint8_t *p = img.rgba + (size_t)y * (size_t)img.stride + (size_t)x * 4u;
+    return (p[0] * 77 + p[1] * 150 + p[2] * 29) >> 8;
+}
+
+static double xg_line_vgrad(XGImage img, int x, int y0, int y1, int step) {
+    if (x <= 0 || x >= img.width - 1 || y1 <= y0) return 0.0;
+    double sum = 0.0;
+    int n = 0;
+    for (int y = y0; y < y1; y += step) {
+        int a = xg_luma(img, x - 1, y);
+        int b = xg_luma(img, x, y);
+        int c = xg_luma(img, x + 1, y);
+        int d1 = abs(b - a);
+        int d2 = abs(c - b);
+        sum += (double)(d1 > d2 ? d1 : d2);
+        n++;
+    }
+    return n > 0 ? sum / (double)n : 0.0;
+}
+
+static double xg_line_hgrad(XGImage img, int y, int x0, int x1, int step) {
+    if (y <= 0 || y >= img.height - 1 || x1 <= x0) return 0.0;
+    double sum = 0.0;
+    int n = 0;
+    for (int x = x0; x < x1; x += step) {
+        int a = xg_luma(img, x, y - 1);
+        int b = xg_luma(img, x, y);
+        int c = xg_luma(img, x, y + 1);
+        int d1 = abs(b - a);
+        int d2 = abs(c - b);
+        sum += (double)(d1 > d2 ? d1 : d2);
+        n++;
+    }
+    return n > 0 ? sum / (double)n : 0.0;
+}
+
+static double xg_score_board_square(XGImage img, int bx, int by, int bw, int step) {
+    if (bx < 2 || by < 2 || bx + bw >= img.width - 2 || by + bw >= img.height - 2 || bw < 72) {
+        return -1e9;
+    }
+    double seamSum = 0.0;
+    double midSum = 0.0;
+    int lineCount = 0;
+    for (int k = 0; k <= 9; k++) {
+        int gx = bx + (k * bw + 4) / 9;
+        int gy = by + (k * bw + 4) / 9;
+        double vg = xg_line_vgrad(img, gx, by + 2, by + bw - 2, step);
+        double hg = xg_line_hgrad(img, gy, bx + 2, bx + bw - 2, step);
+        // Weight outer border slightly higher than interior seams.
+        double weight = (k == 0 || k == 9) ? 1.45 : ((k == 3 || k == 6) ? 1.15 : 1.0);
+        seamSum += (vg + hg) * weight;
+        lineCount++;
+    }
+    for (int k = 0; k < 9; k++) {
+        int mx = bx + ((2 * k + 1) * bw + 9) / 18;
+        int my = by + ((2 * k + 1) * bw + 9) / 18;
+        midSum += xg_line_vgrad(img, mx, by + 2, by + bw - 2, step);
+        midSum += xg_line_hgrad(img, my, bx + 2, bx + bw - 2, step);
+    }
+    double avgSeam = seamSum / (double)(lineCount * 2);
+    double avgMid = midSum / 18.0;
+    // Strong grid lines relative to smooth cell interiors.
+    return avgSeam - 1.35 * avgMid;
+}
+
+bool XGDetectLayout(XGImage image, XGLayout *layout) {
+    if (!layout || !image.rgba || image.width < 120 || image.height < 180 || image.stride < image.width * 4) {
+        return false;
+    }
+    memset(layout, 0, sizeof(*layout));
+
+    int W = image.width;
+    int H = image.height;
+    int minBw = (int)(W * 0.70);
+    int maxBw = (int)(W * 0.96);
+    if (maxBw > (int)(H * 0.62)) maxBw = (int)(H * 0.62);
+    if (minBw > maxBw) minBw = (int)(maxBw * 0.80);
+    if (minBw < 72) return false;
+
+    int coarseStep = maximum(2, W / 90);
+    int sampleStep = maximum(2, W / 120);
+    int bestBx = 0, bestBy = 0, bestBw = 0;
+    double bestScore = -1e9;
+
+    int yMin = (int)(H * 0.08);
+    int yMaxBase = (int)(H * 0.42);
+
+    for (int bw = minBw; bw <= maxBw; bw += coarseStep) {
+        int maxY = minimum(yMaxBase, H - bw - (int)(H * 0.14));
+        if (maxY < yMin) continue;
+        int centerBx = (W - bw) / 2;
+        int xSpan = maximum(coarseStep, W / 24);
+        int xStart = maximum(2, centerBx - xSpan);
+        int xEnd = minimum(W - bw - 2, centerBx + xSpan);
+        for (int by = yMin; by <= maxY; by += coarseStep) {
+            for (int bx = xStart; bx <= xEnd; bx += coarseStep) {
+                double sc = xg_score_board_square(image, bx, by, bw, sampleStep);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestBx = bx;
+                    bestBy = by;
+                    bestBw = bw;
+                }
+            }
+        }
+    }
+
+    if (bestBw < 72 || bestScore < 4.5) {
+        return false;
+    }
+
+    // Two-stage refinement around the coarse winner (fast on 3x Retina frames).
+    int fBx = bestBx, fBy = bestBy, fBw = bestBw;
+    double fScore = bestScore;
+    int midStep = maximum(1, coarseStep / 3);
+    int midR = coarseStep + 1;
+    if (midStep > 1) {
+        for (int bw = maximum(72, bestBw - midR); bw <= minimum(maxBw, bestBw + midR); bw += midStep) {
+            for (int by = maximum(2, bestBy - midR); by <= minimum(H - bw - 2, bestBy + midR); by += midStep) {
+                for (int bx = maximum(2, bestBx - midR); bx <= minimum(W - bw - 2, bestBx + midR); bx += midStep) {
+                    double sc = xg_score_board_square(image, bx, by, bw, sampleStep);
+                    if (sc > fScore) {
+                        fScore = sc;
+                        fBx = bx;
+                        fBy = by;
+                        fBw = bw;
+                    }
+                }
+            }
+        }
+    }
+    int fineR = midStep > 1 ? midStep + 1 : coarseStep + 1;
+    int baseBx = fBx, baseBy = fBy, baseBw = fBw;
+    int fineSample = maximum(1, sampleStep / 2);
+    fScore = -1e9;
+    for (int bw = maximum(72, baseBw - fineR); bw <= minimum(maxBw, baseBw + fineR); bw++) {
+        for (int by = maximum(2, baseBy - fineR); by <= minimum(H - bw - 2, baseBy + fineR); by++) {
+            for (int bx = maximum(2, baseBx - fineR); bx <= minimum(W - bw - 2, baseBx + fineR); bx++) {
+                double sc = xg_score_board_square(image, bx, by, bw, fineSample);
+                if (sc > fScore) {
+                    fScore = sc;
+                    fBx = bx;
+                    fBy = by;
+                    fBw = bw;
+                }
+            }
+        }
+    }
+
+    XGRect boardRect = {
+        (double)fBx / (double)W,
+        (double)fBy / (double)H,
+        (double)fBw / (double)W,
+        (double)fBw / (double)H
+    };
+    XGBoard scannedBoard = {{0}};
+    int ambiguous = XGScanBoard(image, boardRect, &scannedBoard);
+    if (ambiguous > 2) {
+        return false;
+    }
+
+    // Locate the 3 piece trays directly below the 9x9 board.
+    double trayTop = boardRect.y + boardRect.height + 0.015;
+    double trayBottom = boardRect.y + boardRect.height + 0.28;
+    if (trayBottom > 0.97) trayBottom = 0.97;
+    if (trayBottom - trayTop < 0.08) return false;
+
+    double trayLeft = boardRect.x - 0.025;
+    double trayRight = boardRect.x + boardRect.width + 0.025;
+    if (trayLeft < 0.0) trayLeft = 0.0;
+    if (trayRight > 1.0) trayRight = 1.0;
+
+    // Tighten vertical tray bounds around detected piece pixels when present.
+    int pxTop = H, pxBottom = -1;
+    int ty0 = (int)(trayTop * H), ty1 = (int)(trayBottom * H);
+    int tx0 = (int)(trayLeft * W), tx1 = (int)(trayRight * W);
+    for (int y = ty0 + 1; y < ty1 - 1; y++) {
+        for (int x = tx0 + 1; x < tx1 - 1; x++) {
+            if (pixel(image, x, y, true) && pixel(image, x - 1, y, true) && pixel(image, x + 1, y, true)) {
+                if (y < pxTop) pxTop = y;
+                if (y > pxBottom) pxBottom = y;
+            }
+        }
+    }
+    if (pxBottom > pxTop + 4) {
+        double pad = 0.025;
+        double nt = (double)pxTop / (double)H - pad;
+        double nb = (double)(pxBottom + 1) / (double)H + pad;
+        if (nt > trayTop) trayTop = nt;
+        if (nb < trayBottom) trayBottom = nb;
+    }
+
+    double slotW = (trayRight - trayLeft) / 3.0;
+    double slotH = trayBottom - trayTop;
+    XGRect slots[3];
+    for (int i = 0; i < 3; i++) {
+        slots[i] = (XGRect){ trayLeft + slotW * i, trayTop, slotW, slotH };
+    }
+
+    // Auto-select tray cell pitch as a fraction of the board's cell size (typically 0.48..0.68).
+    double boardCellPx = (double)fBw / 9.0;
+    double bestRatio = 0.56;
+    double bestRatioScore = -1e9;
+    XGPiece bestPieces[3] = {{{0}}};
+    double bestTX[3] = {0}, bestTY[3] = {0};
+    int bestPieceCount = 0;
+    bool foundValidRatio = false;
+
+    for (int ri = 44; ri <= 72; ri++) {
+        double ratio = (double)ri / 100.0;
+        double cw = (boardCellPx * ratio) / (double)W;
+        double ch = (boardCellPx * ratio) / (double)H;
+        XGPiece candPieces[3];
+        double candTX[3] = {0}, candTY[3] = {0};
+        bool allOk = true;
+        int nonEmpty = 0;
+        int totalCells = 0;
+        for (int i = 0; i < 3; i++) {
+            if (!XGScanPiece(image, slots[i], cw, ch, &candPieces[i], &candTX[i], &candTY[i])) {
+                allOk = false;
+                break;
+            }
+            int cells = 0;
+            for (int j = 0; j < 25; j++) cells += candPieces[i].cells[j] ? 1 : 0;
+            if (cells > 0) {
+                nonEmpty++;
+                totalCells += cells;
+            }
+        }
+        if (!allOk) continue;
+        // Prefer ratios near canonical 0.55..0.60 when multiple scales decode cleanly.
+        double score = (double)nonEmpty * 100.0 + (double)totalCells * 5.0 - fabs(ratio - 0.57) * 40.0;
+        if (!foundValidRatio || score > bestRatioScore) {
+            foundValidRatio = true;
+            bestRatioScore = score;
+            bestRatio = ratio;
+            memcpy(bestPieces, candPieces, sizeof(bestPieces));
+            memcpy(bestTX, candTX, sizeof(bestTX));
+            memcpy(bestTY, candTY, sizeof(bestTY));
+            bestPieceCount = nonEmpty;
+        }
+    }
+
+    if (!foundValidRatio) {
+        return false;
+    }
+
+    layout->board = boardRect;
+    memcpy(layout->slots, slots, sizeof(slots));
+    layout->cellWidth = (boardCellPx * bestRatio) / (double)W;
+    layout->cellHeight = (boardCellPx * bestRatio) / (double)H;
+    layout->scannedBoard = scannedBoard;
+    memcpy(layout->pieces, bestPieces, sizeof(bestPieces));
+    memcpy(layout->touchX, bestTX, sizeof(bestTX));
+    memcpy(layout->touchY, bestTY, sizeof(bestTY));
+    layout->pieceCount = bestPieceCount;
+    return true;
+}

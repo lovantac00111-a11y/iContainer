@@ -689,8 +689,13 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
 @property (nonatomic, strong, nullable) UIView *bottomNavBar;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *navButtons;
 
-// Sub-Modals (Action Grid & Sửa mẫu Editor)
+// Sub-Modals (Action Grid, Sửa hành động, & Sửa mẫu Editor)
 @property (nonatomic, strong, nullable) UIView *actionGridModal;
+@property (nonatomic, strong, nullable) UIView *stepEditorModal;
+@property (nonatomic, strong, nullable) UIScrollView *stepEditorScroll;
+@property (nonatomic, strong, nullable) NSMutableDictionary *editingStepDraft;
+@property (nonatomic, assign) NSInteger editingStepIndex;
+@property (nonatomic, strong, nullable) NSDictionary *copiedCondition;
 @property (nonatomic, strong, nullable) UIView *templateEditorModal;
 @property (nonatomic, strong, nullable) UIImageView *editorPreviewImageView;
 @property (nonatomic, strong, nullable) UITextField *editorNameField;
@@ -1302,6 +1307,7 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
     self.fabButton.frame = CGRectMake(cw - 66, ch - navH - 64, 52, 52);
 
     if (self.actionGridModal) self.actionGridModal.frame = self.panelCard.bounds;
+    if (self.stepEditorModal) [self layoutStepEditorModal];
     if (self.templateEditorModal) [self layoutTemplateEditorModal];
 }
 
@@ -1425,8 +1431,8 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
         [self.fabButton setImage:[UIImage systemImageNamed:@"plus"] forState:UIControlStateNormal];
     }
 
-    NSInteger lc = [macro[@"loopCount"] integerValue];
-    NSString *loopTitle = lc > 0 ? [NSString stringWithFormat:@"🔁 Lặp: %ld vòng", (long)lc] : @"🔁 Lặp: Vô hạn";
+    NSInteger lc = macro[@"loopCount"] ? [macro[@"loopCount"] integerValue] : 1;
+    NSString *loopTitle = (lc == 0) ? @"🔁 Lặp: Vô hạn" : (lc == 1 ? @"🔁 Chạy: 1 lần" : [NSString stringWithFormat:@"🔁 Lặp: %ld vòng", (long)lc]);
     [self.loopConfigBtn setTitle:loopTitle forState:UIControlStateNormal];
 
     for (NSInteger i = 0; i < (NSInteger)self.navButtons.count; i++) {
@@ -1606,6 +1612,10 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
 - (void)dismissSubModals {
     [self.actionGridModal removeFromSuperview];
     self.actionGridModal = nil;
+    [self.stepEditorModal removeFromSuperview];
+    self.stepEditorModal = nil;
+    self.stepEditorScroll = nil;
+    self.editingStepDraft = nil;
     [self.templateEditorModal removeFromSuperview];
     self.templateEditorModal = nil;
 }
@@ -2395,192 +2405,769 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
     [self presentAlert:alert];
 }
 
+#pragma mark - "Sửa hành động" Visual Step & Multi-Condition Modal
+
+- (UIButton *)makeStepCallbackButton:(void (^)(void))tap {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    if (@available(iOS 14.0, *)) {
+        [btn addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
+            if (tap) tap();
+        }] forControlEvents:UIControlEventTouchUpInside];
+    }
+    return btn;
+}
+
+- (UITextField *)makeStepDarkField:(NSString *)text
+                       placeholder:(NSString *)placeholder
+                          keyboard:(UIKeyboardType)keyboard
+                          onChange:(void (^)(NSString *val))onChange {
+    UITextField *tf = [[UITextField alloc] initWithFrame:CGRectZero];
+    tf.text = text ?: @"";
+    tf.attributedPlaceholder = [[NSAttributedString alloc] initWithString:(placeholder ?: @"")
+                                                               attributes:@{NSForegroundColorAttributeName: LCMColorHex(0x64748B, 1.0)}];
+    tf.keyboardType = keyboard;
+    tf.returnKeyType = UIReturnKeyDone;
+    tf.delegate = self;
+    tf.textColor = UIColor.whiteColor;
+    tf.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium];
+    tf.backgroundColor = LCMColorHex(0x0F172A, 0.85);
+    tf.layer.cornerRadius = 10.0;
+    tf.layer.borderWidth = 1.0;
+    tf.layer.borderColor = LCMColorHex(0x334155, 1.0).CGColor;
+    tf.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)];
+    tf.leftViewMode = UITextFieldViewModeAlways;
+    if (@available(iOS 14.0, *)) {
+        __weak UITextField *weakTf = tf;
+        [tf addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
+            if (onChange) onChange(weakTf.text ?: @"");
+        }] forControlEvents:UIControlEventEditingChanged];
+    }
+    return tf;
+}
+
+- (UIView *)buildTemplatePreviewBanner:(NSString *)tid onChangeTapped:(void (^)(void))onChange {
+    UIView *card = [[UIView alloc] initWithFrame:CGRectZero];
+    card.backgroundColor = UIColor.whiteColor;
+    card.layer.cornerRadius = 12.0;
+
+    NSDictionary *meta = tid.length ? self.store.templates[tid] : nil;
+    UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(10, 8, 46, 46)];
+    iv.backgroundColor = LCMColorHex(0xEEF2F7, 1.0);
+    iv.layer.cornerRadius = 8.0;
+    iv.clipsToBounds = YES;
+    iv.contentMode = UIViewContentModeScaleAspectFit;
+    iv.image = tid.length ? [self.store imageForTemplateId:tid] : [UIImage systemImageNamed:@"photo"];
+    iv.tintColor = LCMColorHex(0x94A3B8, 1.0);
+    [card addSubview:iv];
+
+    UILabel *nameLbl = [[UILabel alloc] initWithFrame:CGRectZero];
+    nameLbl.tag = 11;
+    nameLbl.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightBold];
+    nameLbl.textColor = LCMColorHex(0x0F172A, 1.0);
+    nameLbl.text = meta[@"name"] ?: (tid.length ? tid : @"Chưa chọn mẫu");
+    [card addSubview:nameLbl];
+
+    UILabel *subLbl = [[UILabel alloc] initWithFrame:CGRectZero];
+    subLbl.tag = 12;
+    subLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+    subLbl.textColor = LCMColorHex(0x64748B, 1.0);
+    subLbl.text = meta
+        ? [NSString stringWithFormat:@"%ld×%ld · %.0f%%",
+           (long)[meta[@"width"] integerValue], (long)[meta[@"height"] integerValue], [meta[@"threshold"] floatValue] * 100.0]
+        : @"Bấm Đổi để chọn mẫu";
+    [card addSubview:subLbl];
+
+    UIButton *chgBtn = [self makeStepCallbackButton:onChange];
+    chgBtn.tag = 13;
+    chgBtn.backgroundColor = LCMColorHex(0x5B4B9E, 1.0);
+    [chgBtn setTitle:@"Change" forState:UIControlStateNormal];
+    [chgBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    chgBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    chgBtn.layer.cornerRadius = 15.0;
+    [card addSubview:chgBtn];
+    return card;
+}
+
+- (void)layoutTemplateBanner:(UIView *)card frame:(CGRect)frame {
+    card.frame = frame;
+    CGFloat w = frame.size.width;
+    [card viewWithTag:13].frame = CGRectMake(w - 82, 16, 72, 30);
+    [card viewWithTag:11].frame = CGRectMake(64, 11, MAX(40, w - 154), 19);
+    [card viewWithTag:12].frame = CGRectMake(64, 32, MAX(40, w - 154), 17);
+}
+
+- (UIButton *)makeCheckboxRow:(NSString *)title checked:(BOOL)checked width:(CGFloat)width y:(CGFloat)y onToggle:(void (^)(void))onToggle {
+    UIButton *row = [self makeStepCallbackButton:onToggle];
+    row.frame = CGRectMake(12, y, width - 24, 34);
+    row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    NSString *sym = checked ? @"checkmark.square.fill" : @"square";
+    [row setImage:[UIImage systemImageNamed:sym] forState:UIControlStateNormal];
+    row.tintColor = checked ? LCMColorHex(0x818CF8, 1.0) : LCMColorHex(0x94A3B8, 1.0);
+    [row setTitle:[NSString stringWithFormat:@"  %@", title] forState:UIControlStateNormal];
+    [row setTitleColor:LCMColorHex(0xF1F5F9, 1.0) forState:UIControlStateNormal];
+    row.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    return row;
+}
+
+- (UIButton *)makeRadioRow:(NSString *)title selected:(BOOL)selected width:(CGFloat)width y:(CGFloat)y onSelect:(void (^)(void))onSelect {
+    UIButton *row = [self makeStepCallbackButton:onSelect];
+    row.frame = CGRectMake(12, y, width - 24, 32);
+    row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    NSString *sym = selected ? @"largecircle.fill.circle" : @"circle";
+    [row setImage:[UIImage systemImageNamed:sym] forState:UIControlStateNormal];
+    row.tintColor = selected ? LCMColorHex(0x818CF8, 1.0) : LCMColorHex(0x94A3B8, 1.0);
+    [row setTitle:[NSString stringWithFormat:@"  %@", title] forState:UIControlStateNormal];
+    [row setTitleColor:LCMColorHex(0xE2E8F0, 1.0) forState:UIControlStateNormal];
+    row.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    return row;
+}
+
+- (NSString *)resolvedRegionModeForDict:(NSDictionary *)dict defaultForTemplate:(BOOL)defaultTemplateArea {
+    NSString *m = [dict[@"regionMode"] isKindOfClass:NSString.class] ? dict[@"regionMode"] : nil;
+    if (m.length) return m;
+    CGRect custom = [LCMacroStore rectFromDictionary:dict[@"region"]];
+    if (!CGRectIsEmpty(custom)) return @"custom";
+    return defaultTemplateArea ? @"templateArea" : @"full";
+}
+
 - (void)showStepOptionsAtIndex:(NSInteger)index {
     NSMutableDictionary *macro = [self activeMacro];
     NSMutableArray *actions = macro[@"actions"];
     if (index < 0 || index >= (NSInteger)actions.count) return;
-    NSMutableDictionary *step = actions[(NSUInteger)index];
+    NSDictionary *orig = actions[(NSUInteger)index];
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:orig options:0 error:nil];
+    NSMutableDictionary *draft = jsonData
+        ? [NSJSONSerialization JSONObjectWithData:jsonData options:NSJSONReadingMutableContainers error:nil]
+        : [orig mutableCopy];
+    if (![draft isKindOfClass:NSMutableDictionary.class]) return;
+    [LCMacroStore mutableConditionsForStep:draft];
+
+    [self dismissSubModals];
+    self.editingStepIndex = index;
+    self.editingStepDraft = draft;
+
+    UIView *modal = [[UIView alloc] initWithFrame:self.panelCard.bounds];
+    modal.backgroundColor = LCMColorHex(0x131524, 1.0);
+    modal.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+    __weak typeof(self) weakSelf = self;
+    UIButton *backBtn = [self makeStepCallbackButton:^{
+        [weakSelf closeStepEditor];
+    }];
+    backBtn.tag = 801;
+    backBtn.tintColor = UIColor.whiteColor;
+    [backBtn setImage:[UIImage systemImageNamed:@"arrow.left"] forState:UIControlStateNormal];
+    [modal addSubview:backBtn];
+
+    UILabel *hdr = [[UILabel alloc] initWithFrame:CGRectZero];
+    hdr.tag = 802;
+    hdr.text = @"Sửa hành động";
+    hdr.textColor = UIColor.whiteColor;
+    hdr.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+    [modal addSubview:hdr];
+
+    UIButton *upBtn = [self makeStepCallbackButton:^{ [weakSelf moveEditingStepBy:-1]; }];
+    upBtn.tag = 803;
+    upBtn.tintColor = LCMColorHex(0x94A3B8, 1.0);
+    [upBtn setImage:[UIImage systemImageNamed:@"arrow.up"] forState:UIControlStateNormal];
+    upBtn.enabled = (index > 0);
+    upBtn.alpha = (index > 0) ? 1.0 : 0.35;
+    [modal addSubview:upBtn];
+
+    UIButton *downBtn = [self makeStepCallbackButton:^{ [weakSelf moveEditingStepBy:1]; }];
+    downBtn.tag = 804;
+    downBtn.tintColor = LCMColorHex(0x94A3B8, 1.0);
+    [downBtn setImage:[UIImage systemImageNamed:@"arrow.down"] forState:UIControlStateNormal];
+    downBtn.enabled = (index + 1 < (NSInteger)actions.count);
+    downBtn.alpha = (index + 1 < (NSInteger)actions.count) ? 1.0 : 0.35;
+    [modal addSubview:downBtn];
+
+    UIButton *delStepBtn = [self makeStepCallbackButton:^{ [weakSelf deleteEditingStep]; }];
+    delStepBtn.tag = 805;
+    delStepBtn.tintColor = LCMColorHex(0xF87171, 1.0);
+    [delStepBtn setImage:[UIImage systemImageNamed:@"trash"] forState:UIControlStateNormal];
+    [modal addSubview:delStepBtn];
+
+    self.stepEditorScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    self.stepEditorScroll.alwaysBounceVertical = YES;
+    [modal addSubview:self.stepEditorScroll];
+
+    UIButton *saveBtn = [self makeStepCallbackButton:^{ [weakSelf commitStepEditor]; }];
+    saveBtn.tag = 806;
+    saveBtn.backgroundColor = LCMColorHex(0x5865F2, 1.0);
+    saveBtn.layer.cornerRadius = 14.0;
+    [saveBtn setTitle:@"✓  Cập nhật" forState:UIControlStateNormal];
+    [saveBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    saveBtn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+    [modal addSubview:saveBtn];
+
+    [self.panelCard addSubview:modal];
+    self.stepEditorModal = modal;
+    [self layoutStepEditorModal];
+}
+
+- (void)layoutStepEditorModal {
+    UIView *m = self.stepEditorModal;
+    if (!m) return;
+    m.frame = self.panelCard.bounds;
+    CGFloat w = m.bounds.size.width;
+    CGFloat h = m.bounds.size.height;
+
+    [m viewWithTag:801].frame = CGRectMake(10, 10, 34, 34);
+    [m viewWithTag:802].frame = CGRectMake(48, 10, w - 166, 34);
+    [m viewWithTag:803].frame = CGRectMake(w - 114, 10, 32, 34);
+    [m viewWithTag:804].frame = CGRectMake(w - 80, 10, 32, 34);
+    [m viewWithTag:805].frame = CGRectMake(w - 44, 10, 34, 34);
+
+    [m viewWithTag:806].frame = CGRectMake(14, h - 56, w - 28, 44);
+    self.stepEditorScroll.frame = CGRectMake(0, 50, w, MAX(80.0, h - 114));
+    [self rebuildStepEditorContent];
+}
+
+- (void)rebuildStepEditorContent {
+    UIScrollView *scroll = self.stepEditorScroll;
+    NSMutableDictionary *step = self.editingStepDraft;
+    if (!scroll || !step) return;
+    for (UIView *sub in scroll.subviews) [sub removeFromSuperview];
+
+    CGFloat W = scroll.bounds.size.width;
+    if (W < 60.0) return;
+    CGFloat pad = 14.0;
+    CGFloat cardW = W - pad * 2;
+    CGFloat y = 6.0;
     NSString *type = step[@"type"] ?: @"";
+    __weak typeof(self) weakSelf = self;
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Bước %ld", (long)index + 1]
-                                                                   message:[LCMacroStore summaryForStep:step templates:self.store.templates]
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    // 1. Primary Action Config Card
+    UIView *actCard = [[UIView alloc] initWithFrame:CGRectZero];
+    actCard.backgroundColor = LCMColorHex(0x1E2235, 1.0);
+    actCard.layer.cornerRadius = 14.0;
+    actCard.layer.borderWidth = 1.0;
+    actCard.layer.borderColor = LCMColorHex(0x334155, 1.0).CGColor;
 
-    if ([type isEqualToString:@"tap"]) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"📍 Chọn lại điểm chạm" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self captureScreenForVisualPickerWithMode:LCMacroPickerPoint initialBox:CGRectZero title:@"Chạm vị trí mới" allowFullScreen:NO
-                                            completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
+    NSString *sym = nil; UIColor *col = nil;
+    [LCMacroEngine iconForStepType:type outSymbol:&sym outColor:&col];
+    UIImageView *typeIcon = [[UIImageView alloc] initWithFrame:CGRectMake(12, 12, 20, 20)];
+    typeIcon.image = [UIImage systemImageNamed:sym];
+    typeIcon.tintColor = col;
+    [actCard addSubview:typeIcon];
+
+    UILabel *actTitle = [[UILabel alloc] initWithFrame:CGRectMake(38, 11, cardW - 50, 22)];
+    actTitle.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightBold];
+    actTitle.textColor = UIColor.whiteColor;
+    actTitle.text = [LCMacroStore summaryForStep:step templates:self.store.templates];
+    [actCard addSubview:actTitle];
+    CGFloat ay = 42.0;
+
+    if ([type isEqualToString:@"tapTemplate"] || [type isEqualToString:@"findTemplate"]) {
+        UIView *banner = [self buildTemplatePreviewBanner:(step[@"templateId"] ?: @"") onChangeTapped:^{
+            [weakSelf pickTemplateWithTitle:@"Chọn ảnh mẫu" completion:^(NSString *tid) {
+                if (!tid.length) return;
+                step[@"templateId"] = tid;
+                [weakSelf rebuildStepEditorContent];
+            }];
+        }];
+        [self layoutTemplateBanner:banner frame:CGRectMake(12, ay, cardW - 24, 62)];
+        [actCard addSubview:banner];
+        ay += 72.0;
+
+        UILabel *srTitle = [[UILabel alloc] initWithFrame:CGRectMake(12, ay, cardW - 24, 18)];
+        srTitle.text = @"Search Region (Vùng tìm kiếm)";
+        srTitle.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+        srTitle.textColor = LCMColorHex(0xCBD5E1, 1.0);
+        [actCard addSubview:srTitle];
+        ay += 22.0;
+
+        NSString *rMode = [self resolvedRegionModeForDict:step defaultForTemplate:NO];
+        [actCard addSubview:[self makeRadioRow:@"Full Screen (Toàn màn hình)" selected:[rMode isEqualToString:@"full"] width:cardW y:ay onSelect:^{
+            step[@"regionMode"] = @"full";
+            [step removeObjectForKey:@"region"];
+            [weakSelf rebuildStepEditorContent];
+        }]];
+        ay += 32.0;
+        [actCard addSubview:[self makeRadioRow:@"Template Area (+50px)" selected:[rMode isEqualToString:@"templateArea"] width:cardW y:ay onSelect:^{
+            step[@"regionMode"] = @"templateArea";
+            [weakSelf rebuildStepEditorContent];
+        }]];
+        ay += 32.0;
+        CGRect cRect = [LCMacroStore rectFromDictionary:step[@"region"]];
+        NSString *cTitle = CGRectIsEmpty(cRect)
+            ? @"Custom Region (Chọn vùng...)"
+            : [NSString stringWithFormat:@"Custom Region (%.0f%%,%.0f%% · %.0f%%×%.0f%%)",
+               cRect.origin.x * 100, cRect.origin.y * 100, cRect.size.width * 100, cRect.size.height * 100];
+        [actCard addSubview:[self makeRadioRow:cTitle selected:[rMode isEqualToString:@"custom"] width:cardW y:ay onSelect:^{
+            [weakSelf captureScreenForVisualPickerWithMode:LCMacroPickerBox initialBox:cRect
+                                                     title:@"Kéo chọn vùng tìm kiếm tùy chỉnh" allowFullScreen:NO
+                                                completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
+                if (!ok || CGRectIsEmpty(box)) return;
+                step[@"regionMode"] = @"custom";
+                step[@"region"] = [LCMacroStore dictionaryFromRect:box];
+                [weakSelf rebuildStepEditorContent];
+            }];
+        }]];
+        ay += 38.0;
+
+        UILabel *tmoLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, ay + 8, 130, 20)];
+        tmoLbl.text = @"Chờ tối đa (ms):";
+        tmoLbl.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+        tmoLbl.textColor = LCMColorHex(0xCBD5E1, 1.0);
+        [actCard addSubview:tmoLbl];
+        UITextField *tmoField = [self makeStepDarkField:[NSString stringWithFormat:@"%ld", (long)[step[@"timeoutMs"] integerValue]]
+                                            placeholder:@"3000" keyboard:UIKeyboardTypeNumberPad
+                                               onChange:^(NSString *val) { step[@"timeoutMs"] = @(MAX(0, val.integerValue)); }];
+        tmoField.frame = CGRectMake(144, ay, cardW - 156, 36);
+        [actCard addSubview:tmoField];
+        ay += 44.0;
+
+        if ([type isEqualToString:@"findTemplate"]) {
+            UITextField *vnField = [self makeStepDarkField:(step[@"variableName"] ?: @"pos")
+                                               placeholder:@"Tên biến lưu tọa độ" keyboard:UIKeyboardTypeDefault
+                                                  onChange:^(NSString *val) { step[@"variableName"] = val; }];
+            vnField.frame = CGRectMake(12, ay, cardW - 24, 36);
+            [actCard addSubview:vnField];
+            ay += 44.0;
+        }
+    } else if ([type isEqualToString:@"tap"]) {
+        UIButton *pickBtn = [self makeStepCallbackButton:^{
+            [weakSelf captureScreenForVisualPickerWithMode:LCMacroPickerPoint initialBox:CGRectZero title:@"Chạm vị trí mới trên màn hình game" allowFullScreen:NO
+                                                completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
                 if (!ok) return;
                 step[@"x"] = @(pA.x); step[@"y"] = @(pA.y); step[@"coordVar"] = @"";
-                [self.store saveMacros:nil]; [self refreshPanelUI];
+                [weakSelf rebuildStepEditorContent];
             }];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"🎯 Chạm theo biến tọa độ" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self promptTextWithTitle:@"Tên biến tọa độ" message:@"Để trống nếu dùng điểm cố định:"
-                         defaultValue:step[@"coordVar"] ?: @"" placeholder:@"pos" keyboard:UIKeyboardTypeDefault completion:^(NSString *v) {
-                if (!v) return;
-                step[@"coordVar"] = v; [self.store saveMacros:nil]; [self refreshPanelUI];
-            }];
-        }]];
+        }];
+        pickBtn.frame = CGRectMake(12, ay, cardW - 24, 38);
+        pickBtn.backgroundColor = LCMColorHex(0x2563EB, 1.0);
+        pickBtn.layer.cornerRadius = 10.0;
+        [pickBtn setTitle:@"📍 Chọn lại điểm chạm trên màn hình" forState:UIControlStateNormal];
+        [pickBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        pickBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+        [actCard addSubview:pickBtn];
+        ay += 46.0;
+
+        UITextField *cvField = [self makeStepDarkField:(step[@"coordVar"] ?: @"")
+                                           placeholder:@"Hoặc nhập tên biến tọa độ (để trống nếu cố định)" keyboard:UIKeyboardTypeDefault
+                                              onChange:^(NSString *val) { step[@"coordVar"] = val; }];
+        cvField.frame = CGRectMake(12, ay, cardW - 24, 36);
+        [actCard addSubview:cvField];
+        ay += 44.0;
     } else if ([type isEqualToString:@"swipe"]) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"👉 Chọn lại đường vuốt" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self captureScreenForVisualPickerWithMode:LCMacroPickerSwipe initialBox:CGRectZero title:@"Chạm điểm đầu → điểm cuối" allowFullScreen:NO
-                                            completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
+        UIButton *pickBtn = [self makeStepCallbackButton:^{
+            [weakSelf captureScreenForVisualPickerWithMode:LCMacroPickerSwipe initialBox:CGRectZero title:@"Chạm điểm ĐẦU → điểm CUỐI" allowFullScreen:NO
+                                                completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
                 if (!ok) return;
                 step[@"fromX"] = @(pA.x); step[@"fromY"] = @(pA.y); step[@"toX"] = @(pB.x); step[@"toY"] = @(pB.y);
-                [self.store saveMacros:nil]; [self refreshPanelUI];
+                [weakSelf rebuildStepEditorContent];
             }];
-        }]];
-    } else if ([type isEqualToString:@"tapTemplate"] || [type isEqualToString:@"findTemplate"]) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"🖼 Đổi ảnh mẫu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self pickTemplateWithTitle:@"Chọn ảnh mẫu" completion:^(NSString *tid) {
-                if (!tid.length) return;
-                step[@"templateId"] = tid; [self.store saveMacros:nil]; [self refreshPanelUI];
-            }];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"📐 Giới hạn vùng tìm (ROI)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            CGRect cur = [LCMacroStore rectFromDictionary:step[@"region"]];
-            [self captureScreenForVisualPickerWithMode:LCMacroPickerBox initialBox:cur title:@"Kéo chọn vùng tìm ảnh (hoặc Toàn màn hình)" allowFullScreen:YES
-                                            completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
-                if (!ok) return;
-                step[@"region"] = [LCMacroStore dictionaryFromRect:box];
-                [self.store saveMacros:nil]; [self refreshPanelUI];
-            }];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"⏳ Thời gian chờ tìm (%ld ms)", (long)[step[@"timeoutMs"] integerValue]]
-                                                  style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self promptTextWithTitle:@"Timeout tìm ảnh (ms)" message:@"0 = kiểm tra 1 lần:"
-                         defaultValue:[NSString stringWithFormat:@"%ld", (long)[step[@"timeoutMs"] integerValue]]
-                          placeholder:@"3000" keyboard:UIKeyboardTypeNumberPad completion:^(NSString *v) {
-                if (!v.length) return;
-                step[@"timeoutMs"] = @(MAX(0, v.integerValue)); [self.store saveMacros:nil]; [self refreshPanelUI];
-            }];
-        }]];
+        }];
+        pickBtn.frame = CGRectMake(12, ay, cardW - 24, 38);
+        pickBtn.backgroundColor = LCMColorHex(0xD97706, 1.0);
+        pickBtn.layer.cornerRadius = 10.0;
+        [pickBtn setTitle:@"👉 Chọn lại đường vuốt trên màn hình" forState:UIControlStateNormal];
+        [pickBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        pickBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+        [actCard addSubview:pickBtn];
+        ay += 46.0;
+
+        UITextField *durField = [self makeStepDarkField:[NSString stringWithFormat:@"%ld", (long)[step[@"durationMs"] integerValue]]
+                                            placeholder:@"Thời gian vuốt ms (350)" keyboard:UIKeyboardTypeNumberPad
+                                               onChange:^(NSString *val) { step[@"durationMs"] = @(MAX(100, val.integerValue)); }];
+        durField.frame = CGRectMake(12, ay, cardW - 24, 36);
+        [actCard addSubview:durField];
+        ay += 44.0;
     } else if ([type isEqualToString:@"tapText"] || [type isEqualToString:@"findText"]) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"✏️ Đổi chữ cần tìm" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self promptTextWithTitle:@"Chữ cần tìm" message:nil defaultValue:step[@"text"] ?: @"" placeholder:@"Chữ"
-                             keyboard:UIKeyboardTypeDefault completion:^(NSString *v) {
-                if (!v.length) return;
-                step[@"text"] = v; [self.store saveMacros:nil]; [self refreshPanelUI];
-            }];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"📐 Giới hạn vùng tìm OCR" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        UITextField *txtField = [self makeStepDarkField:(step[@"text"] ?: @"")
+                                            placeholder:@"Nội dung chữ cần tìm" keyboard:UIKeyboardTypeDefault
+                                               onChange:^(NSString *val) { step[@"text"] = val; }];
+        txtField.frame = CGRectMake(12, ay, cardW - 24, 36);
+        [actCard addSubview:txtField];
+        ay += 44.0;
+
+        UITextField *tmoField = [self makeStepDarkField:[NSString stringWithFormat:@"%ld", (long)[step[@"timeoutMs"] integerValue]]
+                                            placeholder:@"Timeout tìm chữ ms (3000)" keyboard:UIKeyboardTypeNumberPad
+                                               onChange:^(NSString *val) { step[@"timeoutMs"] = @(MAX(0, val.integerValue)); }];
+        tmoField.frame = CGRectMake(12, ay, cardW - 24, 36);
+        [actCard addSubview:tmoField];
+        ay += 44.0;
+    } else if ([type isEqualToString:@"readText"]) {
+        UITextField *vnField = [self makeStepDarkField:(step[@"variableName"] ?: @"ocr")
+                                           placeholder:@"Tên biến lưu chữ" keyboard:UIKeyboardTypeDefault
+                                              onChange:^(NSString *val) { step[@"variableName"] = val; }];
+        vnField.frame = CGRectMake(12, ay, cardW - 24, 36);
+        [actCard addSubview:vnField];
+        ay += 44.0;
+
+        UIButton *roiBtn = [self makeStepCallbackButton:^{
             CGRect cur = [LCMacroStore rectFromDictionary:step[@"region"]];
-            [self captureScreenForVisualPickerWithMode:LCMacroPickerBox initialBox:cur title:@"Kéo chọn vùng OCR (hoặc Toàn màn hình)" allowFullScreen:YES
-                                            completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
+            [weakSelf captureScreenForVisualPickerWithMode:LCMacroPickerBox initialBox:cur title:@"Chọn vùng đọc chữ OCR" allowFullScreen:YES
+                                                completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
                 if (!ok) return;
                 step[@"region"] = [LCMacroStore dictionaryFromRect:box];
-                [self.store saveMacros:nil]; [self refreshPanelUI];
+                [weakSelf rebuildStepEditorContent];
             }];
-        }]];
+        }];
+        roiBtn.frame = CGRectMake(12, ay, cardW - 24, 36);
+        roiBtn.backgroundColor = LCMColorHex(0x4F46E5, 1.0);
+        roiBtn.layer.cornerRadius = 10.0;
+        [roiBtn setTitle:@"📐 Chọn vùng đọc chữ OCR" forState:UIControlStateNormal];
+        [roiBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        roiBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+        [actCard addSubview:roiBtn];
+        ay += 44.0;
     } else if ([type isEqualToString:@"wait"]) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"⏱ Sửa thời gian đợi (ms)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self promptTextWithTitle:@"Đợi (ms)" message:nil defaultValue:[NSString stringWithFormat:@"%ld", (long)[step[@"durationMs"] integerValue]]
-                          placeholder:@"1000" keyboard:UIKeyboardTypeNumberPad completion:^(NSString *v) {
-                if (!v.length) return;
-                step[@"durationMs"] = @(MAX(10, v.integerValue)); [self.store saveMacros:nil]; [self refreshPanelUI];
-            }];
-        }]];
+        UITextField *wField = [self makeStepDarkField:[NSString stringWithFormat:@"%ld", (long)[step[@"durationMs"] integerValue]]
+                                          placeholder:@"Thời gian đợi ms (1000)" keyboard:UIKeyboardTypeNumberPad
+                                             onChange:^(NSString *val) { step[@"durationMs"] = @(MAX(10, val.integerValue)); }];
+        wField.frame = CGRectMake(12, ay, cardW - 24, 36);
+        [actCard addSubview:wField];
+        ay += 44.0;
     } else if ([type isEqualToString:@"setVariable"]) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"✏️ Sửa phép toán biến" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [self editSetVariableStep:step isNew:NO];
-        }]];
+        UITextField *vnField = [self makeStepDarkField:(step[@"variableName"] ?: @"count")
+                                           placeholder:@"Tên biến" keyboard:UIKeyboardTypeDefault
+                                              onChange:^(NSString *val) { step[@"variableName"] = val; }];
+        vnField.frame = CGRectMake(12, ay, (cardW - 32) * 0.45, 36);
+        [actCard addSubview:vnField];
+
+        UITextField *opField = [self makeStepDarkField:(step[@"operation"] ?: @"set")
+                                           placeholder:@"set/add/sub" keyboard:UIKeyboardTypeDefault
+                                              onChange:^(NSString *val) { step[@"operation"] = val.lowercaseString; }];
+        opField.frame = CGRectMake(20 + (cardW - 32) * 0.45, ay, (cardW - 32) * 0.55, 36);
+        [actCard addSubview:opField];
+        ay += 44.0;
+
+        UITextField *valField = [self makeStepDarkField:(step[@"value"] ?: @"0")
+                                            placeholder:@"Giá trị (hỗ trợ ${tenBien})" keyboard:UIKeyboardTypeDefault
+                                               onChange:^(NSString *val) { step[@"value"] = val; }];
+        valField.frame = CGRectMake(12, ay, cardW - 24, 36);
+        [actCard addSubview:valField];
+        ay += 44.0;
+    } else if ([type isEqualToString:@"loopStart"]) {
+        UITextField *lcField = [self makeStepDarkField:[NSString stringWithFormat:@"%ld", (long)[step[@"maxCount"] integerValue]]
+                                           placeholder:@"Số lần lặp (0 = vô hạn)" keyboard:UIKeyboardTypeNumberPad
+                                              onChange:^(NSString *val) { step[@"maxCount"] = @(MAX(0, val.integerValue)); }];
+        lcField.frame = CGRectMake(12, ay, cardW - 24, 36);
+        [actCard addSubview:lcField];
+        ay += 44.0;
+    } else if ([type isEqualToString:@"httpRequest"]) {
+        UITextField *uField = [self makeStepDarkField:(step[@"url"] ?: @"https://")
+                                          placeholder:@"URL" keyboard:UIKeyboardTypeURL
+                                             onChange:^(NSString *val) { step[@"url"] = val; }];
+        uField.frame = CGRectMake(12, ay, cardW - 24, 36);
+        [actCard addSubview:uField];
+        ay += 44.0;
     }
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"🔀 Điều kiện thực thi (IF)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self editConditionForStep:step];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"⏲ Nghỉ sau bước (%ld ms)", (long)[step[@"postDelayMs"] integerValue]]
-                                              style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self promptTextWithTitle:@"Nghỉ sau bước (ms)" message:nil
-                     defaultValue:[NSString stringWithFormat:@"%ld", (long)[step[@"postDelayMs"] integerValue]]
-                      placeholder:@"250" keyboard:UIKeyboardTypeNumberPad completion:^(NSString *v) {
-            if (!v.length) return;
-            step[@"postDelayMs"] = @(MAX(0, v.integerValue)); [self.store saveMacros:nil]; [self refreshPanelUI];
+    // Post-delay row on action card
+    UILabel *pdLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, ay + 8, 130, 20)];
+    pdLbl.text = @"Nghỉ sau bước (ms):";
+    pdLbl.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    pdLbl.textColor = LCMColorHex(0x94A3B8, 1.0);
+    [actCard addSubview:pdLbl];
+    UITextField *pdField = [self makeStepDarkField:[NSString stringWithFormat:@"%ld", (long)[step[@"postDelayMs"] integerValue]]
+                                       placeholder:@"250" keyboard:UIKeyboardTypeNumberPad
+                                          onChange:^(NSString *val) { step[@"postDelayMs"] = @(MAX(0, val.integerValue)); }];
+    pdField.frame = CGRectMake(144, ay, cardW - 156, 36);
+    [actCard addSubview:pdField];
+    ay += 48.0;
+
+    actCard.frame = CGRectMake(pad, y, cardW, ay);
+    [scroll addSubview:actCard];
+    y += ay + 14.0;
+
+    // 2. Multi-Condition Cards (matching Screenshots 1 & 2)
+    NSMutableArray<NSMutableDictionary *> *conditions = [LCMacroStore mutableConditionsForStep:step];
+    for (NSUInteger ci = 0; ci < conditions.count; ci++) {
+        NSMutableDictionary *cond = conditions[ci];
+        NSString *cType = cond[@"type"] ?: @"templateVisible";
+
+        UIView *cCard = [[UIView alloc] initWithFrame:CGRectZero];
+        cCard.backgroundColor = LCMColorHex(0x272A3A, 1.0);
+        cCard.layer.cornerRadius = 16.0;
+        cCard.layer.borderWidth = 1.0;
+        cCard.layer.borderColor = LCMColorHex(0x64748B, 0.45).CGColor;
+
+        UIImageView *cIcon = [[UIImageView alloc] initWithFrame:CGRectMake(12, 12, 18, 18)];
+        cIcon.tintColor = LCMColorHex(0x818CF8, 1.0);
+        cIcon.image = [UIImage systemImageNamed:[cType isEqualToString:@"templateVisible"] ? @"photo.fill"
+            : ([cType isEqualToString:@"textVisible"] ? @"text.viewfinder" : @"equal.square.fill")];
+        [cCard addSubview:cIcon];
+
+        UILabel *cHdr = [[UILabel alloc] initWithFrame:CGRectMake(36, 10, cardW - 114, 22)];
+        cHdr.font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
+        cHdr.textColor = UIColor.whiteColor;
+        cHdr.text = [cType isEqualToString:@"templateVisible"] ? @"Template Visible"
+            : ([cType isEqualToString:@"textVisible"] ? @"Text Visible" : @"Check Variable");
+        [cCard addSubview:cHdr];
+
+        UIButton *copyCondBtn = [self makeStepCallbackButton:^{
+            NSData *cd = [NSJSONSerialization dataWithJSONObject:cond options:0 error:nil];
+            if (cd) weakSelf.copiedCondition = [NSJSONSerialization JSONObjectWithData:cd options:0 error:nil];
+            [weakSelf rebuildStepEditorContent];
+        }];
+        copyCondBtn.frame = CGRectMake(cardW - 72, 7, 30, 30);
+        copyCondBtn.tintColor = LCMColorHex(0xCBD5E1, 1.0);
+        [copyCondBtn setImage:[UIImage systemImageNamed:@"doc.on.doc"] forState:UIControlStateNormal];
+        [cCard addSubview:copyCondBtn];
+
+        UIButton *delCondBtn = [self makeStepCallbackButton:^{
+            [conditions removeObjectAtIndex:ci];
+            [weakSelf rebuildStepEditorContent];
+        }];
+        delCondBtn.frame = CGRectMake(cardW - 38, 7, 30, 30);
+        delCondBtn.tintColor = LCMColorHex(0xCBD5E1, 1.0);
+        [delCondBtn setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal];
+        [cCard addSubview:delCondBtn];
+
+        CGFloat cy = 42.0;
+        if ([cType isEqualToString:@"templateVisible"]) {
+            UIView *banner = [self buildTemplatePreviewBanner:(cond[@"templateId"] ?: @"") onChangeTapped:^{
+                [weakSelf pickTemplateWithTitle:@"Chọn mẫu điều kiện" completion:^(NSString *tid) {
+                    if (!tid.length) return;
+                    cond[@"templateId"] = tid;
+                    [weakSelf rebuildStepEditorContent];
+                }];
+            }];
+            [self layoutTemplateBanner:banner frame:CGRectMake(12, cy, cardW - 24, 62)];
+            [cCard addSubview:banner];
+            cy += 70.0;
+
+            [cCard addSubview:[self makeCheckboxRow:@"Execute if NOT visible" checked:[cond[@"invert"] boolValue] width:cardW y:cy onToggle:^{
+                cond[@"invert"] = @(![cond[@"invert"] boolValue]);
+                [weakSelf rebuildStepEditorContent];
+            }]];
+            cy += 36.0;
+
+            [cCard addSubview:[self makeCheckboxRow:@"Skip action if condition passes" checked:[cond[@"skipOnPass"] boolValue] width:cardW y:cy onToggle:^{
+                cond[@"skipOnPass"] = @(![cond[@"skipOnPass"] boolValue]);
+                [weakSelf rebuildStepEditorContent];
+            }]];
+            cy += 40.0;
+
+            UILabel *srLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, cy, cardW - 24, 18)];
+            srLbl.text = @"Search Region";
+            srLbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+            srLbl.textColor = LCMColorHex(0xCBD5E1, 1.0);
+            [cCard addSubview:srLbl];
+            cy += 22.0;
+
+            NSString *rMode = [self resolvedRegionModeForDict:cond defaultForTemplate:YES];
+            [cCard addSubview:[self makeRadioRow:@"Full Screen" selected:[rMode isEqualToString:@"full"] width:cardW y:cy onSelect:^{
+                cond[@"regionMode"] = @"full";
+                [cond removeObjectForKey:@"region"];
+                [weakSelf rebuildStepEditorContent];
+            }]];
+            cy += 32.0;
+            [cCard addSubview:[self makeRadioRow:@"Template Area (+50px)" selected:[rMode isEqualToString:@"templateArea"] width:cardW y:cy onSelect:^{
+                cond[@"regionMode"] = @"templateArea";
+                [weakSelf rebuildStepEditorContent];
+            }]];
+            cy += 32.0;
+            CGRect cRect = [LCMacroStore rectFromDictionary:cond[@"region"]];
+            NSString *cTitle = CGRectIsEmpty(cRect)
+                ? @"Custom Region"
+                : [NSString stringWithFormat:@"Custom Region (%.0f%%,%.0f%% · %.0f%%×%.0f%%)",
+                   cRect.origin.x * 100, cRect.origin.y * 100, cRect.size.width * 100, cRect.size.height * 100];
+            [cCard addSubview:[self makeRadioRow:cTitle selected:[rMode isEqualToString:@"custom"] width:cardW y:cy onSelect:^{
+                [weakSelf captureScreenForVisualPickerWithMode:LCMacroPickerBox initialBox:cRect
+                                                         title:@"Kéo chọn vùng điều kiện (Custom Region)" allowFullScreen:NO
+                                                    completion:^(LCMacroFrame *f, BOOL ok, CGPoint pA, CGPoint pB, CGRect box) {
+                    if (!ok || CGRectIsEmpty(box)) return;
+                    cond[@"regionMode"] = @"custom";
+                    cond[@"region"] = [LCMacroStore dictionaryFromRect:box];
+                    [weakSelf rebuildStepEditorContent];
+                }];
+            }]];
+            cy += 38.0;
+        } else if ([cType isEqualToString:@"textVisible"]) {
+            UITextField *tf = [self makeStepDarkField:(cond[@"text"] ?: @"") placeholder:@"Chữ cần kiểm tra" keyboard:UIKeyboardTypeDefault
+                                             onChange:^(NSString *val) { cond[@"text"] = val; }];
+            tf.frame = CGRectMake(12, cy, cardW - 24, 36);
+            [cCard addSubview:tf];
+            cy += 42.0;
+
+            [cCard addSubview:[self makeCheckboxRow:@"Execute if NOT visible" checked:[cond[@"invert"] boolValue] width:cardW y:cy onToggle:^{
+                cond[@"invert"] = @(![cond[@"invert"] boolValue]);
+                [weakSelf rebuildStepEditorContent];
+            }]];
+            cy += 36.0;
+            [cCard addSubview:[self makeCheckboxRow:@"Skip action if condition passes" checked:[cond[@"skipOnPass"] boolValue] width:cardW y:cy onToggle:^{
+                cond[@"skipOnPass"] = @(![cond[@"skipOnPass"] boolValue]);
+                [weakSelf rebuildStepEditorContent];
+            }]];
+            cy += 38.0;
+        } else {
+            CGFloat third = (cardW - 32) / 3.0;
+            UITextField *f1 = [self makeStepDarkField:(cond[@"variableName"] ?: @"count") placeholder:@"Biến" keyboard:UIKeyboardTypeDefault
+                                             onChange:^(NSString *val) { cond[@"variableName"] = val; }];
+            f1.frame = CGRectMake(12, cy, third, 36);
+            [cCard addSubview:f1];
+            UITextField *f2 = [self makeStepDarkField:(cond[@"operator"] ?: @"==") placeholder:@"==" keyboard:UIKeyboardTypeDefault
+                                             onChange:^(NSString *val) { cond[@"operator"] = val; }];
+            f2.frame = CGRectMake(16 + third, cy, third, 36);
+            [cCard addSubview:f2];
+            UITextField *f3 = [self makeStepDarkField:(cond[@"targetValue"] ?: @"0") placeholder:@"Giá trị" keyboard:UIKeyboardTypeDefault
+                                             onChange:^(NSString *val) { cond[@"targetValue"] = val; }];
+            f3.frame = CGRectMake(20 + third * 2, cy, third, 36);
+            [cCard addSubview:f3];
+            cy += 42.0;
+            [cCard addSubview:[self makeCheckboxRow:@"Skip action if condition passes" checked:[cond[@"skipOnPass"] boolValue] width:cardW y:cy onToggle:^{
+                cond[@"skipOnPass"] = @(![cond[@"skipOnPass"] boolValue]);
+                [weakSelf rebuildStepEditorContent];
+            }]];
+            cy += 38.0;
+        }
+
+        // Failure action toggle pill (skip / breakLoop / stop)
+        NSString *onFalse = cond[@"onFalse"] ?: @"skip";
+        NSString *failDesc = [onFalse isEqualToString:@"stop"] ? @"Khi sai: Dừng Macro" : ([onFalse isEqualToString:@"breakLoop"] ? @"Khi sai: Thoát vòng lặp" : @"Khi sai: Bỏ qua bước");
+        UIButton *failBtn = [self makeStepCallbackButton:^{
+            NSString *cur = cond[@"onFalse"] ?: @"skip";
+            cond[@"onFalse"] = [cur isEqualToString:@"skip"] ? @"breakLoop" : ([cur isEqualToString:@"breakLoop"] ? @"stop" : @"skip");
+            [weakSelf rebuildStepEditorContent];
+        }];
+        failBtn.frame = CGRectMake(12, cy, cardW - 24, 28);
+        failBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        [failBtn setTitle:[NSString stringWithFormat:@"↪ %@ (chạm để đổi)", failDesc] forState:UIControlStateNormal];
+        [failBtn setTitleColor:LCMColorHex(0xA5B4FC, 1.0) forState:UIControlStateNormal];
+        failBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+        [cCard addSubview:failBtn];
+        cy += 34.0;
+
+        cCard.frame = CGRectMake(pad, y, cardW, cy);
+        [scroll addSubview:cCard];
+        y += cy + 12.0;
+    }
+
+    // 3. "+ Add Condition" + Circular Paste Condition button row (Screenshot 2)
+    CGFloat pasteSize = 44.0;
+    UIButton *addCondBtn = [self makeStepCallbackButton:^{ [weakSelf promptAddConditionToDraft]; }];
+    addCondBtn.frame = CGRectMake(pad, y, cardW - pasteSize - 10.0, pasteSize);
+    addCondBtn.backgroundColor = LCMColorHex(0x1E1B38, 0.7);
+    addCondBtn.layer.cornerRadius = 12.0;
+    addCondBtn.layer.borderWidth = 1.4;
+    addCondBtn.layer.borderColor = LCMColorHex(0x7C3AED, 0.85).CGColor;
+    [addCondBtn setTitle:@"＋  Add Condition" forState:UIControlStateNormal];
+    [addCondBtn setTitleColor:LCMColorHex(0xC4B5FD, 1.0) forState:UIControlStateNormal];
+    addCondBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
+    [scroll addSubview:addCondBtn];
+
+    UIButton *pasteCondBtn = [self makeStepCallbackButton:^{
+        if (!weakSelf.copiedCondition) {
+            [weakSelf showMessage:@"Chưa sao chép điều kiện" body:@"Bấm biểu tượng sao chép (2 tờ giấy) trên một thẻ điều kiện bất kỳ trước."];
+            return;
+        }
+        NSData *cd = [NSJSONSerialization dataWithJSONObject:weakSelf.copiedCondition options:0 error:nil];
+        NSMutableDictionary *pasted = cd ? [NSJSONSerialization JSONObjectWithData:cd options:NSJSONReadingMutableContainers error:nil] : nil;
+        if ([pasted isKindOfClass:NSMutableDictionary.class]) {
+            [[LCMacroStore mutableConditionsForStep:step] addObject:pasted];
+            [weakSelf rebuildStepEditorContent];
+        }
+    }];
+    pasteCondBtn.frame = CGRectMake(pad + cardW - pasteSize, y, pasteSize, pasteSize);
+    pasteCondBtn.backgroundColor = LCMColorHex(0x312E81, self.copiedCondition ? 0.95 : 0.45);
+    pasteCondBtn.layer.cornerRadius = pasteSize * 0.5;
+    pasteCondBtn.tintColor = LCMColorHex(0xC4B5FD, 1.0);
+    [pasteCondBtn setImage:[UIImage systemImageNamed:@"doc.on.clipboard"] forState:UIControlStateNormal];
+    [scroll addSubview:pasteCondBtn];
+    y += pasteSize + 20.0;
+
+    scroll.contentSize = CGSizeMake(W, y);
+}
+
+- (void)promptAddConditionToDraft {
+    NSMutableDictionary *step = self.editingStepDraft;
+    if (!step) return;
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Thêm điều kiện (Condition)" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"🖼 Template Visible (Ảnh mẫu)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self pickTemplateWithTitle:@"Chọn ảnh mẫu cho điều kiện" completion:^(NSString *tid) {
+            if (!tid.length) return;
+            NSMutableDictionary *c = [@{
+                @"type": @"templateVisible",
+                @"templateId": tid,
+                @"invert": @NO,
+                @"skipOnPass": @NO,
+                @"regionMode": @"templateArea",
+                @"onFalse": @"skip"
+            } mutableCopy];
+            [[LCMacroStore mutableConditionsForStep:step] addObject:c];
+            [self rebuildStepEditorContent];
         }];
     }]];
-    if (index > 0) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"⬆️ Đưa lên trên" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [actions exchangeObjectAtIndex:(NSUInteger)index withObjectAtIndex:(NSUInteger)(index - 1)];
-            [self.store saveMacros:nil]; [self refreshPanelUI];
-        }]];
-    }
-    if (index + 1 < (NSInteger)actions.count) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"⬇️ Đưa xuống dưới" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            [actions exchangeObjectAtIndex:(NSUInteger)index withObjectAtIndex:(NSUInteger)(index + 1)];
-            [self.store saveMacros:nil]; [self refreshPanelUI];
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"🗑 Xóa bước" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        [actions removeObjectAtIndex:(NSUInteger)index];
-        [self.store saveMacros:nil]; [self refreshPanelUI];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"🔤 Text Visible (Chữ OCR)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSMutableDictionary *c = [@{
+            @"type": @"textVisible",
+            @"text": @"",
+            @"ignoreDiacritics": @YES,
+            @"invert": @NO,
+            @"skipOnPass": @NO,
+            @"onFalse": @"skip"
+        } mutableCopy];
+        [[LCMacroStore mutableConditionsForStep:step] addObject:c];
+        [self rebuildStepEditorContent];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"🧮 Check Variable (So sánh biến)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSMutableDictionary *c = [@{
+            @"type": @"checkVariable",
+            @"variableName": @"count",
+            @"operator": @"==",
+            @"targetValue": @"0",
+            @"skipOnPass": @NO,
+            @"onFalse": @"skip"
+        } mutableCopy];
+        [[LCMacroStore mutableConditionsForStep:step] addObject:c];
+        [self rebuildStepEditorContent];
     }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
     [self presentAlert:sheet];
 }
 
-- (void)editConditionForStep:(NSMutableDictionary *)step {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Điều kiện (IF)"
-                                                                   message:[LCMacroStore summaryForCondition:step[@"condition"] templates:self.store.templates]
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Luôn chạy (bỏ điều kiện)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [step removeObjectForKey:@"condition"]; [self.store saveMacros:nil]; [self refreshPanelUI];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Nếu THẤY ảnh mẫu → chạy" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self pickTemplateWithTitle:@"Chọn ảnh mẫu" completion:^(NSString *tid) {
-            if (!tid.length) return;
-            step[@"condition"] = [@{@"type": @"templateVisible", @"templateId": tid, @"invert": @NO, @"onFalse": @"skip"} mutableCopy];
-            [self.store saveMacros:nil]; [self refreshPanelUI];
-        }];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Nếu KHÔNG thấy ảnh mẫu → chạy" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self pickTemplateWithTitle:@"Chọn ảnh mẫu" completion:^(NSString *tid) {
-            if (!tid.length) return;
-            step[@"condition"] = [@{@"type": @"templateVisible", @"templateId": tid, @"invert": @YES, @"onFalse": @"skip"} mutableCopy];
-            [self.store saveMacros:nil]; [self refreshPanelUI];
-        }];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Nếu THẤY chữ OCR → chạy" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self promptTextWithTitle:@"Chữ điều kiện" message:nil defaultValue:@"" placeholder:@"Ví dụ: Bắt đầu"
-                         keyboard:UIKeyboardTypeDefault completion:^(NSString *v) {
-            if (!v.length) return;
-            step[@"condition"] = [@{@"type": @"textVisible", @"text": v, @"ignoreDiacritics": @YES, @"invert": @NO, @"onFalse": @"skip"} mutableCopy];
-            [self.store saveMacros:nil]; [self refreshPanelUI];
-        }];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"So sánh biến (IF var op value)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        UIAlertController *al = [UIAlertController alertControllerWithTitle:@"Điều kiện biến"
-                                                                    message:@"Toán tử: ==, !=, contains, >, >=, <, <="
-                                                             preferredStyle:UIAlertControllerStyleAlert];
-        NSDictionary *cur = [step[@"condition"] isKindOfClass:NSDictionary.class] ? step[@"condition"] : @{};
-        [al addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Tên biến"; tf.text = cur[@"variableName"] ?: @"count"; }];
-        [al addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Toán tử"; tf.text = cur[@"operator"] ?: @"=="; }];
-        [al addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.placeholder = @"Giá trị"; tf.text = cur[@"targetValue"] ?: @"0"; }];
-        __weak UIAlertController *weakAl = al;
-        [al addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
-            NSString *vn = weakAl.textFields[0].text ?: @"";
-            NSString *op = weakAl.textFields[1].text ?: @"==";
-            NSString *tv = weakAl.textFields[2].text ?: @"";
-            [self releaseKeyboardFocus];
-            if (!vn.length) return;
-            step[@"condition"] = [@{@"type": @"checkVariable", @"variableName": vn, @"operator": op, @"targetValue": tv, @"invert": @NO, @"onFalse": @"skip"} mutableCopy];
-            [self.store saveMacros:nil]; [self refreshPanelUI];
-        }]];
-        [al addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:^(UIAlertAction *act) {
-            [self releaseKeyboardFocus];
-        }]];
-        [self presentAlert:al];
-    }]];
-    if ([step[@"condition"] isKindOfClass:NSMutableDictionary.class]) {
-        NSMutableDictionary *cond = step[@"condition"];
-        [sheet addAction:[UIAlertAction actionWithTitle:@"Đổi hành động khi SAI (Bỏ qua / Thoát lặp / Dừng)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            NSString *cur = cond[@"onFalse"] ?: @"skip";
-            cond[@"onFalse"] = [cur isEqualToString:@"skip"] ? @"breakLoop" : ([cur isEqualToString:@"breakLoop"] ? @"stop" : @"skip");
-            [self.store saveMacros:nil]; [self refreshPanelUI];
-        }]];
+- (void)moveEditingStepBy:(NSInteger)delta {
+    NSMutableDictionary *macro = [self activeMacro];
+    NSMutableArray *actions = macro[@"actions"];
+    NSInteger cur = self.editingStepIndex;
+    NSInteger dst = cur + delta;
+    if (!self.editingStepDraft || cur < 0 || cur >= (NSInteger)actions.count || dst < 0 || dst >= (NSInteger)actions.count) return;
+    actions[(NSUInteger)cur] = self.editingStepDraft;
+    [actions exchangeObjectAtIndex:(NSUInteger)cur withObjectAtIndex:(NSUInteger)dst];
+    self.editingStepIndex = dst;
+    [self.store saveMacros:nil];
+    [self.stepEditorModal viewWithTag:803].alpha = (dst > 0) ? 1.0 : 0.35;
+    ((UIButton *)[self.stepEditorModal viewWithTag:803]).enabled = (dst > 0);
+    [self.stepEditorModal viewWithTag:804].alpha = (dst + 1 < (NSInteger)actions.count) ? 1.0 : 0.35;
+    ((UIButton *)[self.stepEditorModal viewWithTag:804]).enabled = (dst + 1 < (NSInteger)actions.count);
+}
+
+- (void)deleteEditingStep {
+    NSMutableDictionary *macro = [self activeMacro];
+    NSMutableArray *actions = macro[@"actions"];
+    if (self.editingStepIndex >= 0 && self.editingStepIndex < (NSInteger)actions.count) {
+        [actions removeObjectAtIndex:(NSUInteger)self.editingStepIndex];
+        [self.store saveMacros:nil];
     }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentAlert:sheet];
+    [self closeStepEditor];
+    [self refreshPanelUI];
+}
+
+- (void)commitStepEditor {
+    [self.stepEditorModal endEditing:YES];
+    [self releaseKeyboardFocus];
+    NSMutableDictionary *macro = [self activeMacro];
+    NSMutableArray *actions = macro[@"actions"];
+    if (self.editingStepDraft && self.editingStepIndex >= 0 && self.editingStepIndex < (NSInteger)actions.count) {
+        actions[(NSUInteger)self.editingStepIndex] = self.editingStepDraft;
+        [self.store saveMacros:nil];
+    }
+    [self closeStepEditor];
+    [self refreshPanelUI];
+}
+
+- (void)closeStepEditor {
+    [self.stepEditorModal endEditing:YES];
+    [self releaseKeyboardFocus];
+    [self.stepEditorModal removeFromSuperview];
+    self.stepEditorModal = nil;
+    self.stepEditorScroll = nil;
+    self.editingStepDraft = nil;
 }
 
 - (void)editActiveMacroLoopConfig {
@@ -2590,9 +3177,10 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
                                                                    message:@"0 = lặp vô hạn đến khi bấm Dừng."
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Số vòng (0 = vô hạn)";
+        tf.placeholder = @"Số vòng (1 = chạy 1 lần, 0 = vô hạn)";
         tf.keyboardType = UIKeyboardTypeNumberPad;
-        tf.text = [NSString stringWithFormat:@"%ld", (long)[macro[@"loopCount"] integerValue]];
+        NSInteger curLc = macro[@"loopCount"] ? [macro[@"loopCount"] integerValue] : 1;
+        tf.text = [NSString stringWithFormat:@"%ld", (long)curLc];
     }];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"Nghỉ giữa các vòng (ms)";
@@ -2673,7 +3261,7 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
         NSMutableDictionary *m = self.filteredMacros[(NSUInteger)indexPath.row];
         BOOL active = [m[@"id"] isEqualToString:self.selectedMacroId];
         NSArray *acts = [m[@"actions"] isKindOfClass:NSArray.class] ? m[@"actions"] : @[];
-        NSInteger lc = [m[@"loopCount"] integerValue];
+        NSInteger lc = m[@"loopCount"] ? [m[@"loopCount"] integerValue] : 1;
         NSString *firstType = [acts.firstObject isKindOfClass:NSDictionary.class] ? acts.firstObject[@"type"] : @"tap";
         NSString *sym = nil; UIColor *col = nil;
         [LCMacroEngine iconForStepType:firstType ?: @"tap" outSymbol:&sym outColor:&col];
@@ -2681,8 +3269,8 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
         cell.iconCircle.backgroundColor = col;
         cell.iconView.image = [UIImage systemImageNamed:sym];
         cell.nameLabel.text = m[@"name"] ?: @"Macro";
-        cell.metaLabel.text = [NSString stringWithFormat:@"%lu bước · %@",
-                               (unsigned long)acts.count, lc > 0 ? [NSString stringWithFormat:@"%ld vòng", (long)lc] : @"Vô hạn"];
+        NSString *lcDesc = (lc == 0) ? @"Vô hạn" : (lc == 1 ? @"1 lần" : [NSString stringWithFormat:@"%ld vòng", (long)lc]);
+        cell.metaLabel.text = [NSString stringWithFormat:@"%lu bước · %@", (unsigned long)acts.count, lcDesc];
         cell.badgeLabel.text = active ? @"Đang chọn" : @"Ready";
         cell.badgeLabel.backgroundColor = active ? LCMColorHex(0xDBEAFE, 1.0) : LCMColorHex(0xDCFCE7, 1.0);
         cell.badgeLabel.textColor = active ? LCMColorHex(0x1D4ED8, 1.0) : LCMColorHex(0x15803D, 1.0);
@@ -2714,7 +3302,7 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
     cell.iconView.tintColor = col;
     cell.titleLabel.text = [NSString stringWithFormat:@"%ld. %@", (long)indexPath.row + 1,
                             [LCMacroStore summaryForStep:step templates:self.store.templates]];
-    NSString *cond = [LCMacroStore summaryForCondition:step[@"condition"] templates:self.store.templates];
+    NSString *cond = [LCMacroStore summaryForStepConditions:step templates:self.store.templates];
     NSInteger postMs = [step[@"postDelayMs"] integerValue];
     cell.subLabel.text = cond.length
         ? [NSString stringWithFormat:@"%@ · nghỉ %ldms", cond, (long)postMs]
@@ -2838,7 +3426,7 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
         if (idx < (NSInteger)actions.count) break;
 
         NSDictionary *macro = frame[@"macro"];
-        NSInteger loopCount = [macro[@"loopCount"] integerValue];
+        NSInteger loopCount = macro[@"loopCount"] ? [macro[@"loopCount"] integerValue] : 1;
         NSInteger iter = [frame[@"loopIteration"] integerValue];
         BOOL isTopLevel = (self.execStack.count == 1);
         if (isTopLevel && (loopCount == 0 || iter < loopCount)) {
@@ -2872,12 +3460,11 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
     NSInteger preDelay = MAX(0, [step[@"delayMs"] integerValue]);
     void (^beginStep)(void) = ^{
         if (![self isAliveForGeneration:gen]) return;
-        [self evaluateCondition:step[@"condition"] generation:gen completion:^(BOOL passed) {
+        [self evaluateStepConditions:step generation:gen completion:^(BOOL shouldExecute, NSString * _Nullable failAction) {
             if (![self isAliveForGeneration:gen]) return;
-            if (!passed) {
-                NSDictionary *cond = step[@"condition"];
-                NSString *onFalse = [cond[@"onFalse"] isKindOfClass:NSString.class] ? cond[@"onFalse"] : @"skip";
-                [self appendLog:[NSString stringWithFormat:@"B%ld điều kiện sai (%@)", (long)idx + 1, onFalse]];
+            if (!shouldExecute) {
+                NSString *onFalse = failAction.length ? failAction : @"skip";
+                [self appendLog:[NSString stringWithFormat:@"B%ld bỏ qua theo điều kiện (%@)", (long)idx + 1, onFalse]];
                 if ([onFalse isEqualToString:@"stop"]) {
                     [self stopExecutionWithReason:@"Dừng theo điều kiện."];
                     return;
@@ -2924,7 +3511,52 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
     }
 }
 
-- (void)evaluateCondition:(nullable NSDictionary *)cond generation:(NSUInteger)gen completion:(void (^)(BOOL passed))completion {
+- (void)evaluateStepConditions:(NSDictionary *)step
+                    generation:(NSUInteger)gen
+                    completion:(void (^)(BOOL shouldExecute, NSString * _Nullable failAction))completion {
+    NSMutableArray<NSDictionary *> *list = [NSMutableArray array];
+    if ([step[@"conditions"] isKindOfClass:NSArray.class]) {
+        for (id c in (NSArray *)step[@"conditions"]) {
+            if ([c isKindOfClass:NSDictionary.class]) [list addObject:c];
+        }
+    }
+    if (list.count == 0 && [step[@"condition"] isKindOfClass:NSDictionary.class]) {
+        [list addObject:step[@"condition"]];
+    }
+    if (list.count == 0) {
+        completion(YES, nil);
+        return;
+    }
+    [self evaluateConditionList:list atIndex:0 generation:gen completion:completion];
+}
+
+- (void)evaluateConditionList:(NSArray<NSDictionary *> *)list
+                      atIndex:(NSUInteger)idx
+                   generation:(NSUInteger)gen
+                   completion:(void (^)(BOOL shouldExecute, NSString * _Nullable failAction))completion {
+    if (![self isAliveForGeneration:gen]) { completion(NO, @"stop"); return; }
+    if (idx >= list.count) { completion(YES, nil); return; }
+
+    NSDictionary *cond = list[idx];
+    BOOL skipOnPass = [cond[@"skipOnPass"] boolValue];
+    NSString *onFalse = [cond[@"onFalse"] isKindOfClass:NSString.class] ? cond[@"onFalse"] : @"skip";
+
+    [self evaluateSingleCondition:cond generation:gen completion:^(BOOL passed) {
+        if (![self isAliveForGeneration:gen]) { completion(NO, @"stop"); return; }
+        if (skipOnPass) {
+            if (passed) {
+                completion(NO, @"skip");
+                return;
+            }
+        } else if (!passed) {
+            completion(NO, onFalse);
+            return;
+        }
+        [self evaluateConditionList:list atIndex:idx + 1 generation:gen completion:completion];
+    }];
+}
+
+- (void)evaluateSingleCondition:(nullable NSDictionary *)cond generation:(NSUInteger)gen completion:(void (^)(BOOL passed))completion {
     if (![cond isKindOfClass:NSDictionary.class]) { completion(YES); return; }
     NSString *type = [cond[@"type"] isKindOfClass:NSString.class] ? cond[@"type"] : @"none";
     if (!type.length || [type isEqualToString:@"none"]) { completion(YES); return; }
@@ -2940,7 +3572,7 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
     }
     if ([type isEqualToString:@"templateVisible"]) {
         NSString *tid = cond[@"templateId"] ?: @"";
-        CGRect roi = [LCMacroStore rectFromDictionary:cond[@"region"]];
+        CGRect roi = [LCMacroStore effectiveRegionForItem:cond templateId:tid templates:self.store.templates];
         float th = [cond[@"threshold"] floatValue];
         [self findTemplateId:tid threshold:th region:roi timeoutMs:0 generation:gen completion:^(LCMacroTemplateMatch *m) {
             completion(invert ? (m == nil) : (m != nil));
@@ -3011,7 +3643,7 @@ static CGFloat LCMDist(CGPoint a, CGPoint b) {
     if ([type isEqualToString:@"tapTemplate"] || [type isEqualToString:@"findTemplate"]) {
         NSString *tid = step[@"templateId"] ?: @"";
         float th = [step[@"threshold"] floatValue];
-        CGRect roi = [LCMacroStore rectFromDictionary:step[@"region"]];
+        CGRect roi = [LCMacroStore effectiveRegionForItem:step templateId:tid templates:self.store.templates];
         NSInteger timeout = MAX(0, [step[@"timeoutMs"] integerValue]);
         BOOL isTap = [type isEqualToString:@"tapTemplate"];
         [self findTemplateId:tid threshold:th region:roi timeoutMs:timeout generation:gen completion:^(LCMacroTemplateMatch *match) {

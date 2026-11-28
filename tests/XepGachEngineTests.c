@@ -125,8 +125,57 @@ static void scannerTests(void) {
         free(pixels);
     }
 }
+static void autoDetectTests(void) {
+    int W=360, H=780;
+    uint8_t *pixels=calloc((size_t)W*H,4); assert(pixels);
+    // Dark slate background.
+    for(int y=0;y<H;y++) for(int x=0;x<W;x++) {
+        int p=(y*W+x)*4; pixels[p]=18; pixels[p+1]=24; pixels[p+2]=36; pixels[p+3]=255;
+    }
+    // 9x9 board centered at bx=27, by=150, bw=306 (cell=34px) with crisp cell grid lines.
+    int bx=27, by=150, bw=306, cell=34;
+    for(int r=0;r<9;r++) for(int c=0;c<9;c++) {
+        int x0=bx+c*cell, y0=by+r*cell;
+        int darkBox=((r/3+c/3)%2)==0;
+        for(int dy=0;dy<cell;dy++) for(int dx=0;dx<cell;dx++) {
+            int p=((y0+dy)*W+(x0+dx))*4;
+            bool seam=(dx==0 || dy==0 || dx==cell-1 || dy==cell-1);
+            if(seam) { pixels[p]=10; pixels[p+1]=12; pixels[p+2]=18; }
+            else if(darkBox) { pixels[p]=38; pixels[p+1]=44; pixels[p+2]=58; }
+            else { pixels[p]=46; pixels[p+1]=54; pixels[p+2]=70; }
+            pixels[p+3]=255;
+        }
+    }
+    // Place 2 filled orange blocks on board at (2,3) and (5,6).
+    rectangle(pixels,W,bx+3*cell+3,by+2*cell+3,cell-6,cell-6);
+    rectangle(pixels,W,bx+6*cell+3,by+5*cell+3,cell-6,cell-6);
+    // Draw 3 tray pieces below board (pitch = 19px ~= 0.56 * 34px).
+    int pitch=19, ty=520;
+    // Slot 0: 2x1 horizontal piece
+    rectangle(pixels,W,52,ty,pitch-2,pitch-2);
+    rectangle(pixels,W,52+pitch,ty,pitch-2,pitch-2);
+    // Slot 1: L piece (3 cells)
+    rectangle(pixels,W,162,ty,pitch-2,pitch-2);
+    rectangle(pixels,W,162,ty+pitch,pitch-2,pitch-2);
+    rectangle(pixels,W,162+pitch,ty+pitch,pitch-2,pitch-2);
+    // Slot 2: 1x1 piece
+    rectangle(pixels,W,280,ty+8,pitch-2,pitch-2);
+
+    XGImage img={pixels,W,H,W*4};
+    XGLayout detected={0};
+    assert(XGDetectLayout(img,&detected));
+    assert(fabs(detected.board.x*W-bx)<=3.0);
+    assert(fabs(detected.board.y*H-by)<=3.0);
+    assert(fabs(detected.board.width*W-bw)<=4.0);
+    assert(count(detected.scannedBoard)==2 && detected.scannedBoard.cells[2*9+3] && detected.scannedBoard.cells[5*9+6]);
+    assert(detected.pieceCount==3);
+    assert(detected.pieces[0].cells[0] && detected.pieces[0].cells[1]);
+    assert(detected.pieces[1].cells[0] && detected.pieces[1].cells[5] && detected.pieces[1].cells[6]);
+    assert(detected.pieces[2].cells[0]);
+    free(pixels);
+}
 int main(void) {
-    viewportTests(); placementTests(); solverTests(); scannerTests();
-    puts("PASS: 9:20 viewport mapping, placement, simultaneous clearing, bounded solver replay, RGB scanner at 3 resolutions");
+    viewportTests(); placementTests(); solverTests(); scannerTests(); autoDetectTests();
+    puts("PASS: 9:20 viewport mapping, placement, simultaneous clearing, bounded solver replay, RGB scanner & auto layout detection");
     return 0;
 }

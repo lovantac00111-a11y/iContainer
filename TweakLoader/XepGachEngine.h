@@ -17,7 +17,20 @@ typedef struct { double x,y,width,height; } XGRect;
 // Centered 9:20 game area inside an image/window, excluding letterboxing.
 XGRect XGGameViewport(double width, double height);
 typedef struct { const uint8_t *rgba; int width,height,stride; } XGImage;
+typedef struct {
+    XGRect board;
+    XGRect slots[3];
+    double cellWidth;
+    double cellHeight;
+    XGBoard scannedBoard;
+    XGPiece pieces[3];
+    double touchX[3];
+    double touchY[3];
+    int pieceCount;
+} XGLayout;
 // All rectangles/points are normalized to the guest image, independently of host resize.
 int XGScanBoard(XGImage image, XGRect area, XGBoard *board);
 bool XGScanPiece(XGImage image, XGRect area, double cellWidth, double cellHeight,
                 XGPiece *piece, double *touchX, double *touchY);
+// Automatically locates the 9x9 board, 3 piece trays, and tray cell pitch from a raw RGBA frame.
+bool XGDetectLayout(XGImage image, XGLayout *layout);

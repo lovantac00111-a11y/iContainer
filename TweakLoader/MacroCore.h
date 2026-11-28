@@ -98,6 +98,11 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSMutableDictionary *)newStepWithType:(NSString *)type;
 + (NSString *)summaryForStep:(NSDictionary *)step templates:(NSDictionary<NSString *, NSDictionary *> *)templates;
 + (NSString *)summaryForCondition:(nullable NSDictionary *)condition templates:(NSDictionary<NSString *, NSDictionary *> *)templates;
++ (NSString *)summaryForStepConditions:(NSDictionary *)step templates:(NSDictionary<NSString *, NSDictionary *> *)templates;
++ (NSMutableArray<NSMutableDictionary *> *)mutableConditionsForStep:(NSMutableDictionary *)step;
++ (CGRect)effectiveRegionForItem:(NSDictionary *)item
+                      templateId:(nullable NSString *)templateId
+                       templates:(NSDictionary<NSString *, NSDictionary *> *)templates;
 + (NSString *)interpolateString:(NSString *)input variables:(NSDictionary<NSString *, NSString *> *)variables;
 + (BOOL)evaluateVariable:(NSString *)lhs operatorName:(NSString *)op target:(NSString *)rhs;
 + (CGRect)rectFromDictionary:(nullable NSDictionary *)dict;
