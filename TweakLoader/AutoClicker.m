@@ -737,6 +737,22 @@ static BOOL LCIvarHasNSIntegerEncoding(Ivar ivar) {
     return size == sizeof(NSInteger);
 }
 
+static uint32_t LCNextSyntheticTouchIdentifier(void) {
+    static uint32_t nextId = 0x1000;
+    nextId++;
+    if (nextId == 0 || nextId > 0x7FFFFFFF) nextId = 0x1001;
+    return nextId;
+}
+
+static void LCSetEventTimestamp(UIEvent *event, NSTimeInterval timestamp) {
+    if (!event) return;
+    SEL tsSel = NSSelectorFromString(@"_setTimestamp:");
+    if ([event respondsToSelector:tsSel]) {
+        void (*imp)(id, SEL, NSTimeInterval) = (void (*)(id, SEL, NSTimeInterval))[event methodForSelector:tsSel];
+        if (imp) imp(event, tsSel, timestamp);
+    }
+}
+
 static void LCSetTouchLocation(UITouch *touch, CGPoint pointInWindow, UIWindow *window, UIView *view) {
     NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
     
@@ -754,6 +770,19 @@ static void LCSetTouchLocation(UITouch *touch, CGPoint pointInWindow, UIWindow *
     if ([touch respondsToSelector:setTapSel]) {
         void (*imp)(id, SEL, NSUInteger) = (void (*)(id, SEL, NSUInteger))[touch methodForSelector:setTapSel];
         if (imp) imp(touch, setTapSel, 1);
+    }
+
+    // 2b. Assign a non-zero touch identifier and mark as first touch for view so
+    // UIKit gesture recognizers and game engines (Unity/Cocos2d) track drag moves reliably.
+    SEL setIdSel = NSSelectorFromString(@"_setTouchIdentifier:");
+    if ([touch respondsToSelector:setIdSel]) {
+        void (*imp)(id, SEL, unsigned int) = (void (*)(id, SEL, unsigned int))[touch methodForSelector:setIdSel];
+        if (imp) imp(touch, setIdSel, LCNextSyntheticTouchIdentifier());
+    }
+    SEL firstTouchSel = NSSelectorFromString(@"_setIsFirstTouchForView:");
+    if ([touch respondsToSelector:firstTouchSel]) {
+        void (*imp)(id, SEL, BOOL) = (void (*)(id, SEL, BOOL))[touch methodForSelector:firstTouchSel];
+        if (imp) imp(touch, firstTouchSel, YES);
     }
     
     // 3. Set window: try _setWindow: then setWindow:
@@ -868,7 +897,7 @@ static void LCRemoveTouchFromEvent(UIEvent *event, UITouch *touch) {
     }
 }
 
-static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
+static UIEvent *LCPrepareTouchesEvent(UITouch *touch, BOOL isBegan) {
     UIEvent *event = nil;
     SEL touchesEventSel = NSSelectorFromString(@"_touchesEvent");
     if ([UIApplication.sharedApplication respondsToSelector:touchesEventSel]) {
@@ -882,6 +911,17 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
         Class eventClass = NSClassFromString(@"UITouchesEvent") ?: NSClassFromString(@"UIEvent");
         event = [[eventClass alloc] init];
     }
+
+    NSTimeInterval now = [NSProcessInfo processInfo].systemUptime;
+    LCSetEventTimestamp(event, now);
+
+    // During a drag (Moved/Stationary/Ended/Cancelled), NEVER call _clearTouches while
+    // this touch is already tracked in the shared UITouchesEvent; wiping it detaches
+    // gesture recognizers and resets UIKit touch-delivery state mid-gesture.
+    BOOL alreadyTracked = [[event allTouches] containsObject:touch];
+    if (!isBegan && alreadyTracked) {
+        return event;
+    }
     
     // Do not wipe active physical touches (e.g. tapping Pause or dragging UI)
     // from UIKit's shared _touchesEvent singleton.
@@ -893,7 +933,7 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
             [event performSelector:clearTouchesSel];
             #pragma clang diagnostic pop
         }
-    } else if ([[event allTouches] containsObject:touch]) {
+    } else if (alreadyTracked) {
         LCRemoveTouchFromEvent(event, touch);
     }
     
@@ -918,6 +958,10 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
                     format:@"Không thể thêm thao tác chạm vào sự kiện UIKit."];
     }
     return event;
+}
+
+static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
+    return LCPrepareTouchesEvent(touch, touch.phase == UITouchPhaseBegan);
 }
 
 - (UIWindow *)findAppKeyWindow {
@@ -1045,22 +1089,35 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
     }
     CGRect originalBounds = window.bounds;
     NSTimeInterval began = NSProcessInfo.processInfo.systemUptime;
+    // Brief pickup hold after Began so the game lifts the piece before movement begins,
+    // smooth ease-out travel to destination, then brief settle hold before release.
+    NSTimeInterval pickupHold = 0.05;
     NSTimeInterval moveDuration = MAX(.2, duration);
-    // Hold briefly at the destination so games with drag interpolation / grid snap settle before release.
     NSTimeInterval settleDuration = 0.09;
+    __block BOOL arrivedAtEnd = NO;
     NSTimer *dragTimer = [NSTimer timerWithTimeInterval:1.0/60.0 repeats:YES block:^(NSTimer *timer) {
         BOOL cancelled = shouldCancel() || window.hidden || !CGRectEqualToRect(window.bounds, originalBounds);
         NSTimeInterval elapsed = NSProcessInfo.processInfo.systemUptime - began;
-        double t = MIN(1.0, elapsed / moveDuration);
-        BOOL finished = elapsed >= (moveDuration + settleDuration);
-        CGPoint point = CGPointMake(start.x+(end.x-start.x)*t, start.y+(end.y-start.y)*t);
+        if (!cancelled && elapsed < pickupHold) {
+            return;
+        }
+        double rawT = MIN(1.0, MAX(0.0, (elapsed - pickupHold) / moveDuration));
+        // Gentle ease-out keeps initial pickup responsive and slows near target cell for clean grid snap.
+        double t = 1.0 - (1.0 - rawT) * (1.0 - rawT);
+        BOOL finished = elapsed >= (pickupHold + moveDuration + settleDuration);
+        if (!cancelled && !finished && rawT >= 1.0 && arrivedAtEnd) {
+            // Holding stationary at destination before sending UITouchPhaseEnded.
+            return;
+        }
+        CGPoint point = (rawT >= 1.0) ? end : CGPointMake(start.x+(end.x-start.x)*t, start.y+(end.y-start.y)*t);
+        if (rawT >= 1.0) arrivedAtEnd = YES;
         @try {
             SEL selector = NSSelectorFromString(@"_setLocationInWindow:resetPrevious:");
             if (![touch respondsToSelector:selector])
                 [NSException raise:@"XepGachTouch" format:@"iOS không hỗ trợ cập nhật vị trí kéo."];
             ((void (*)(id, SEL, CGPoint, BOOL))[touch methodForSelector:selector])(touch,selector,point,NO);
             LCSetTouchPhase(touch, cancelled ? UITouchPhaseCancelled : (finished ? UITouchPhaseEnded : UITouchPhaseMoved));
-            UIEvent *moveEvent = LCCreateTouchesEventWithTouch(touch);
+            UIEvent *moveEvent = LCPrepareTouchesEvent(touch, NO);
             [UIApplication.sharedApplication sendEvent:moveEvent];
             if (cancelled || finished) {
                 LCRemoveTouchFromEvent(moveEvent, touch);

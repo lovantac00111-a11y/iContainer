@@ -1229,7 +1229,10 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
                 return;
             }
         }
-        [self finishCardAuto:[NSString stringWithFormat:@"Lệch đặt gạch (%.1f). Chạm đây để chỉnh Độ lệch kéo rồi chạy lại.",self.dragOffset]];
+        NSString *failMsg=(boardValid && !memcmp(&liveBoard,&move.before,sizeof(liveBoard)))
+            ? [NSString stringWithFormat:@"Khay %d không di chuyển (lệch %.1f). Chạm đây chỉnh Độ lệch kéo.",move.slot+1,self.dragOffset]
+            : [NSString stringWithFormat:@"Lệch đặt gạch (%.1f). Chạm đây để chỉnh Độ lệch kéo rồi chạy lại.",self.dragOffset];
+        [self finishCardAuto:failMsg];
     }];
 }
 
@@ -1474,6 +1477,10 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
 
 - (void)startCardAuto {
     if(self.running || self.cardRestartPending) return;
+    if(!self.gameWindow || self.gameWindow.hidden) {
+        UIWindow *candidate=[LCAutoClicker.shared automationTargetWindow];
+        if(candidate && candidate!=self.overlay) self.gameWindow=candidate;
+    }
     NSString *startMessage=self.blocksMode ? @"Xếp Gạch · Đang tự nhận diện bàn 9×9 và 3 khay…" :
         (self.tripleMatchMode ? @"Gom 3 · Đang tự quét bàn và khay…" :
         (self.symbolSortMode ? @"Đang tự quét các ống và hình…" : @"Đang tự quét và căn vùng bài…"));
