@@ -149,17 +149,17 @@ static void autoDetectTests(void) {
     // Place 2 filled orange blocks on board at (2,3) and (5,6).
     rectangle(pixels,W,bx+3*cell+3,by+2*cell+3,cell-6,cell-6);
     rectangle(pixels,W,bx+6*cell+3,by+5*cell+3,cell-6,cell-6);
-    // Draw 3 tray pieces below board (pitch = 19px ~= 0.56 * 34px).
-    int pitch=19, ty=520;
+    // Draw 3 tray pieces below board (pitch = 18px ~= 0.53 * 34px).
+    int pitch=18, ty=510;
     // Slot 0: 2x1 horizontal piece
     rectangle(pixels,W,52,ty,pitch-2,pitch-2);
     rectangle(pixels,W,52+pitch,ty,pitch-2,pitch-2);
-    // Slot 1: L piece (3 cells)
-    rectangle(pixels,W,162,ty,pitch-2,pitch-2);
-    rectangle(pixels,W,162,ty+pitch,pitch-2,pitch-2);
-    rectangle(pixels,W,162+pitch,ty+pitch,pitch-2,pitch-2);
-    // Slot 2: 1x1 piece
-    rectangle(pixels,W,280,ty+8,pitch-2,pitch-2);
+    // Slot 1: 4x1 vertical piece (must decode as 4x1, never over-split to 5x1)
+    for(int k=0;k<4;k++) rectangle(pixels,W,171,ty+k*pitch,pitch-2,pitch-2);
+    // Slot 2: L piece (3 cells)
+    rectangle(pixels,W,268,ty,pitch-2,pitch-2);
+    rectangle(pixels,W,268,ty+pitch,pitch-2,pitch-2);
+    rectangle(pixels,W,268+pitch,ty+pitch,pitch-2,pitch-2);
 
     XGImage img={pixels,W,H,W*4};
     XGLayout detected={0};
@@ -169,10 +169,70 @@ static void autoDetectTests(void) {
     assert(fabs(detected.board.width*W-bw)<=4.0);
     assert(count(detected.scannedBoard)==2 && detected.scannedBoard.cells[2*9+3] && detected.scannedBoard.cells[5*9+6]);
     assert(detected.pieceCount==3);
-    assert(detected.pieces[0].cells[0] && detected.pieces[0].cells[1]);
-    assert(detected.pieces[1].cells[0] && detected.pieces[1].cells[5] && detected.pieces[1].cells[6]);
-    assert(detected.pieces[2].cells[0]);
+    assert(detected.pieces[0].cells[0] && detected.pieces[0].cells[1] && !detected.pieces[0].cells[2]);
+    assert(detected.pieces[1].cells[0] && detected.pieces[1].cells[5] && detected.pieces[1].cells[10] && detected.pieces[1].cells[15] && !detected.pieces[1].cells[20]);
+    assert(detected.pieces[2].cells[0] && detected.pieces[2].cells[5] && detected.pieces[2].cells[6] && !detected.pieces[2].cells[1]);
+    // Verify XGFindActualPlacement detects shifted landing and line-clear landing.
+    XGBoard shifted={0};
+    assert(XGPlace(detected.scannedBoard,detected.pieces[1],1,4,&shifted));
+    int ar=-1, ac=-1;
+    assert(XGFindActualPlacement(detected.scannedBoard,shifted,detected.pieces[1],3,4,&ar,&ac));
+    assert(ar==1 && ac==4);
+    XGBoard almostRow={0}, cleared={0};
+    for(int c=0;c<8;c++) almostRow.cells[c]=1;
+    assert(XGPlace(almostRow,single(),0,8,&cleared));
+    assert(XGFindActualPlacement(almostRow,cleared,single(),2,8,&ar,&ac));
+    assert(ar==0 && ac==8);
     free(pixels);
+
+    // Windowed-mode tests: 2:3 (320x480) and landscape (480x320) with bright bottom buttons
+    // to ensure board-relative tray bounds never bleed into bottom UI controls.
+    const int winCases[][5] = {
+        // W, H, bx, by, cell (bw = 9*cell)
+        {320, 480, 56, 100, 23},
+        {480, 320, 170, 66, 16},
+    };
+    for(int t=0;t<2;t++) {
+        int wW=winCases[t][0], wH=winCases[t][1], wBx=winCases[t][2], wBy=winCases[t][3], wCell=winCases[t][4];
+        int wBw=wCell*9;
+        uint8_t *wp=calloc((size_t)wW*wH,4); assert(wp);
+        for(int y=0;y<wH;y++) for(int x=0;x<wW;x++) {
+            int p=(y*wW+x)*4; wp[p]=18; wp[p+1]=24; wp[p+2]=36; wp[p+3]=255;
+        }
+        for(int r=0;r<9;r++) for(int c=0;c<9;c++) {
+            int x0=wBx+c*wCell, y0=wBy+r*wCell;
+            int darkBox=((r/3+c/3)%2)==0;
+            for(int dy=0;dy<wCell;dy++) for(int dx=0;dx<wCell;dx++) {
+                int p=((y0+dy)*wW+(x0+dx))*4;
+                bool seam=(dx==0 || dy==0 || dx==wCell-1 || dy==wCell-1);
+                if(seam) { wp[p]=10; wp[p+1]=12; wp[p+2]=18; }
+                else if(darkBox) { wp[p]=38; wp[p+1]=44; wp[p+2]=58; }
+                else { wp[p]=46; wp[p+1]=54; wp[p+2]=70; }
+                wp[p+3]=255;
+            }
+        }
+        // Filled block at (1,2)
+        rectangle(wp,wW,wBx+2*wCell+2,wBy+1*wCell+2,wCell-4,wCell-4);
+        // Tray 2x1 piece in slot 1 below board
+        int wpitch=(int)lround(wCell*0.54);
+        int wty=wBy+wBw+(int)(wBw*0.12);
+        int wtx=wBx+wBw/2-wpitch;
+        rectangle(wp,wW,wtx,wty,wpitch-2,wpitch-2);
+        rectangle(wp,wW,wtx+wpitch,wty,wpitch-2,wpitch-2);
+        // Bright orange bottom button bar well below trays (must NOT corrupt tray scan)
+        int btnY=wBy+wBw+(int)(wBw*0.58);
+        if(btnY+10<wH) rectangle(wp,wW,wBx,btnY,wBw,8);
+
+        XGImage wimg={wp,wW,wH,wW*4};
+        XGLayout wdet={0};
+        assert(XGDetectLayout(wimg,&wdet));
+        assert(fabs(wdet.board.x*wW-wBx)<=3.0);
+        assert(fabs(wdet.board.y*wH-wBy)<=3.0);
+        assert(fabs(wdet.board.width*wW-wBw)<=4.0);
+        assert(count(wdet.scannedBoard)==1 && wdet.scannedBoard.cells[1*9+2]);
+        assert(wdet.pieceCount==1 && wdet.pieces[1].cells[0] && wdet.pieces[1].cells[1] && !wdet.pieces[1].cells[2]);
+        free(wp);
+    }
 }
 int main(void) {
     viewportTests(); placementTests(); solverTests(); scannerTests(); autoDetectTests();

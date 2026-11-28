@@ -82,6 +82,8 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
     BOOL _tripleHasScan;
     BOOL _blocksHasScan;
     int _blocksPieceCount;
+    int _blocksProbeAttempts;
+    int _blocksRecalibrations;
 }
 @property(nonatomic,strong) XGOverlayWindow *overlay;
 @property(nonatomic,weak) UIWindow *gameWindow;
@@ -228,7 +230,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         self.panel=nil; self.bubble=nil;
     }
     self.toolMode=mode;
-    if(self.blocksMode) { _blocksHasScan=NO; _blocksPieceCount=0; }
+    if(self.blocksMode) { _blocksHasScan=NO; _blocksPieceCount=0; _blocksProbeAttempts=0; _blocksRecalibrations=0; }
     if(self.symbolSortMode) {_symbolCatalogue=(SSCatalogue){0};_symbolScan=(SSScan){0};_symbolHasScan=NO;SSMemoryReset(&_symbolMemory);}
     if(self.tripleMatchMode) { _tripleCatalogue=(TMCatalogue){0}; _tripleHasScan=NO; }
     self.cardStopMessage=nil;
@@ -984,7 +986,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
 - (void)editBlocksDragOffset {
     if(!self.blocksMode || self.running || self.busy) return;
     if(self.overlay.rootViewController.presentedViewController) return;
-    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"Độ lệch khi kéo (Xếp Gạch)" message:@"Số ô ngón tay nằm dưới ô gạch đang giữ (mặc định 1.0). Nếu thả bị lệch, chỉnh giá trị từ -4 đến 4." preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *alert=[UIAlertController alertControllerWithTitle:@"Độ lệch khi kéo (Xếp Gạch)" message:@"Số ô ngón tay nằm dưới tâm mảnh gạch (tự dò, mặc định 1.5). Có thể chỉnh tay từ -4 đến 4." preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *text) { text.keyboardType=UIKeyboardTypeNumbersAndPunctuation; text.text=[NSString stringWithFormat:@"%.2f",self.dragOffset]; }];
     __weak UIAlertController *weakAlert=alert;
     [alert addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
@@ -1124,19 +1126,34 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
             [self nextBlocksTurn:generation attempts:8];
             return;
         }
-        int reference=0; while(reference<25 && !expected.cells[reference]) reference++;
+        // Compute piece bounding-box center so tall/wide shapes (e.g. 4x1, 3x3, L) all share
+        // the exact same dragOffset regardless of where the top-left reference cell sits.
+        int refRow=-1, refCol=-1, maxR=-1, maxC=-1;
+        for(int r=0;r<5;r++) for(int c=0;c<5;c++) if(expected.cells[r*5+c]) {
+            if(refRow<0) { refRow=r; refCol=c; }
+            if(r>maxR) maxR=r;
+            if(c>maxC) maxC=c;
+        }
+        if(refRow<0) { [self nextBlocksTurn:generation attempts:8]; return; }
+        double centerCol=(maxC+1)*0.5;
+        double centerRow=(maxR+1)*0.5;
+        double trayCenterX=liveTX+(centerCol-(refCol+0.5))*self.cellWidth;
+        double trayCenterY=liveTY+(centerRow-(refRow+0.5))*self.cellHeight;
         CGRect gameArea=self.gameWindow.bounds;
-        CGPoint start=CGPointMake(gameArea.origin.x+liveTX*gameArea.size.width,
-            gameArea.origin.y+liveTY*gameArea.size.height);
-        CGPoint end=CGPointMake(gameArea.origin.x+(self->_boardArea.x+self->_boardArea.width*(move.col+reference%5+.5)/9)*gameArea.size.width,
-            gameArea.origin.y+(self->_boardArea.y+self->_boardArea.height*(move.row+reference/5+.5+self.dragOffset)/9)*gameArea.size.height);
-        self.status.text=[NSString stringWithFormat:@"Xếp Gạch · Đang đặt khay %d…",move.slot+1];
-        [LCAutoClicker.shared dragInWindow:self.gameWindow from:start to:end duration:.60 shouldCancel:^BOOL {
+        CGRect safeArea=CGRectInset(gameArea,2,2);
+        CGPoint start=CGPointMake(
+            MAX(CGRectGetMinX(safeArea),MIN(CGRectGetMaxX(safeArea),gameArea.origin.x+trayCenterX*gameArea.size.width)),
+            MAX(CGRectGetMinY(safeArea),MIN(CGRectGetMaxY(safeArea),gameArea.origin.y+trayCenterY*gameArea.size.height)));
+        CGPoint end=CGPointMake(
+            MAX(CGRectGetMinX(safeArea),MIN(CGRectGetMaxX(safeArea),gameArea.origin.x+(self->_boardArea.x+self->_boardArea.width*(move.col+centerCol)/9.0)*gameArea.size.width)),
+            MAX(CGRectGetMinY(safeArea),MIN(CGRectGetMaxY(safeArea),gameArea.origin.y+(self->_boardArea.y+self->_boardArea.height*(move.row+centerRow+self.dragOffset)/9.0)*gameArea.size.height)));
+        self.status.text=[NSString stringWithFormat:@"Xếp Gạch · Đang đặt khay %d (lệch %.1f)…",move.slot+1,self.dragOffset];
+        [LCAutoClicker.shared dragInWindow:self.gameWindow from:start to:end duration:.50 shouldCancel:^BOOL {
             return ![self canRun:generation];
         } completion:^(NSError *error) {
             if(![self canRun:generation]) return;
             if(error) { [self finishCardAuto:error.localizedDescription]; return; }
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,600*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,550*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
                 [self verifyBlocksMove:move index:index generation:generation attempts:6];
             });
         }];
@@ -1146,11 +1163,15 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
     if(![self canRun:generation]) return;
     [self snapshot:^(XGSnapshot *frame) {
         if(![self canRun:generation]) return;
+        XGBoard liveBoard={{0}};
+        BOOL boardValid=NO;
         if(frame && [self frameMatchesWindow:frame]) {
             XGImage img={frame.pixels.bytes,(int)frame.width,(int)frame.height,(int)frame.width*4};
-            XGBoard liveBoard={{0}};
-            if(XGScanBoard(img,self->_boardArea,&liveBoard)<=2 && !memcmp(&liveBoard,&move.after,sizeof(liveBoard))) {
+            boardValid=XGScanBoard(img,self->_boardArea,&liveBoard)<=2;
+            if(boardValid && !memcmp(&liveBoard,&move.after,sizeof(liveBoard))) {
                 TPAutoRetryConfirmClick(&self->_cardRetry);
+                self->_blocksProbeAttempts=0;
+                self->_blocksRecalibrations=0;
                 self->_board=liveBoard;
                 [self renderCardFrames];
                 [self executeBlocksMove:index+1 generation:generation];
@@ -1163,7 +1184,52 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
             });
             return;
         }
-        [self finishCardAuto:@"Kết quả đặt gạch khác dự kiến. Chạm dòng trạng thái để chỉnh Độ lệch kéo rồi chạy lại."];
+        if(boardValid) {
+            // Case 1: Piece landed on the board at a shifted cell -> auto-calibrate dragOffset and continue!
+            int actualRow=-1, actualCol=-1;
+            XGPiece expected=self->_pieces[move.slot];
+            if(memcmp(&liveBoard,&move.before,sizeof(liveBoard))!=0 &&
+               XGFindActualPlacement(move.before,liveBoard,expected,move.row,move.col,&actualRow,&actualCol)) {
+                if(actualRow!=move.row && abs(actualCol-move.col)<=1) {
+                    double corrected=self.dragOffset+(double)(move.row-actualRow);
+                    if(corrected<-4.0) corrected=-4.0;
+                    if(corrected>4.0) corrected=4.0;
+                    self.dragOffset=corrected;
+                    [self saveConfiguration];
+                }
+                self->_board=liveBoard;
+                [self renderCardFrames];
+                if(self->_blocksRecalibrations<5) {
+                    self->_blocksRecalibrations++;
+                    self->_blocksProbeAttempts=0;
+                    TPAutoRetryConfirmClick(&self->_cardRetry);
+                    self.status.text=[NSString stringWithFormat:@"Xếp Gạch · Tự chỉnh lệch kéo → %.1f…",self.dragOffset];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,400*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                        [self nextBlocksTurn:generation attempts:8];
+                    });
+                    return;
+                }
+            }
+            // Case 2: Piece snapped back to tray (board unchanged) -> safely probe candidate dragOffsets.
+            if(!memcmp(&liveBoard,&move.before,sizeof(liveBoard)) && self->_blocksProbeAttempts<6) {
+                static const double kProbes[]={2.0, 2.5, 3.0, 1.5, 0.5, 3.5, 0.0, 1.0};
+                int probeCount=(int)(sizeof(kProbes)/sizeof(kProbes[0]));
+                double nextOffset=self.dragOffset;
+                for(int k=0;k<probeCount;k++) {
+                    double cand=kProbes[(self->_blocksProbeAttempts+k)%probeCount];
+                    if(fabs(cand-self.dragOffset)>=0.25) { nextOffset=cand; break; }
+                }
+                self->_blocksProbeAttempts++;
+                self.dragOffset=nextOffset;
+                [self saveConfiguration];
+                self.status.text=[NSString stringWithFormat:@"Xếp Gạch · Tự thử độ lệch kéo %.1f…",self.dragOffset];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+                    [self executeBlocksMove:index generation:generation];
+                });
+                return;
+            }
+        }
+        [self finishCardAuto:[NSString stringWithFormat:@"Lệch đặt gạch (%.1f). Chạm đây để chỉnh Độ lệch kéo rồi chạy lại.",self.dragOffset]];
     }];
 }
 
@@ -1180,7 +1246,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
 }
 - (void)loadConfiguration {
     if(self.blocksMode) {
-        self.dragOffset=1.0;
+        self.dragOffset=1.5;
         NSDictionary *data=[NSDictionary dictionaryWithContentsOfURL:self.configurationURL];
         if([data isKindOfClass:NSDictionary.class] && [data[@"dragOffset"] isKindOfClass:NSNumber.class]) {
             double offset=[data[@"dragOffset"] doubleValue];
@@ -1413,7 +1479,7 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
         (self.symbolSortMode ? @"Đang tự quét các ống và hình…" : @"Đang tự quét và căn vùng bài…"));
     [self stopWithMessage:startMessage];
     self.cardStopMessage=nil;
-    if(self.blocksMode) { _blocksHasScan=NO; _blocksPieceCount=0; }
+    if(self.blocksMode) { _blocksHasScan=NO; _blocksPieceCount=0; _blocksProbeAttempts=0; _blocksRecalibrations=0; }
     if(self.symbolSortMode) {_symbolCatalogue=(SSCatalogue){0};_symbolHasScan=NO;SSMemoryReset(&_symbolMemory);}
     if(self.tripleMatchMode) { _tripleCatalogue=(TMCatalogue){0}; _tripleHasScan=NO; }
     self.cardRecoveryRounds=0;
@@ -1445,10 +1511,20 @@ typedef NS_ENUM(NSUInteger, XGToolMode) {
 }
 - (void)refreshCardPreview {
     if(!self.cardMode || self.running || self.busy || self.overlay.hidden) return;
+    if(!self.gameWindow || self.gameWindow.hidden) {
+        UIWindow *candidate=[LCAutoClicker.shared automationTargetWindow];
+        if(candidate && candidate!=self.overlay) self.gameWindow=candidate;
+    }
     self.busy=YES; NSUInteger generation=self.generation;
     [self snapshot:^(XGSnapshot *frame) {
         if(generation!=self.generation) return;
         if(self.blocksMode) {
+            if((!frame || ![self frameMatchesWindow:frame]) && !self.directCapture) {
+                XGSnapshot *direct=[self captureGameWindow];
+                if(direct) {
+                    self.directCapture=YES; self.capturing=YES; self.latest=direct; frame=direct;
+                }
+            }
             [self readBlocksFrame:frame generation:generation completion:^(BOOL valid,int pieceCount) {
                 self.busy=NO;
                 self.status.text=self.cardStopMessage ?: (valid

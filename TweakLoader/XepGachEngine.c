@@ -54,6 +54,27 @@ bool XGPlace(XGBoard board, XGPiece piece, int row, int col, XGBoard *result) {
     *result=board;
     return true;
 }
+bool XGFindActualPlacement(XGBoard before, XGBoard after, XGPiece piece, int plannedRow, int plannedCol, int *outRow, int *outCol) {
+    XGPiece norm = XGNormalize(piece);
+    int bestR = -1, bestC = -1, bestDist = INT_MAX;
+    for (int r = 0; r < 9; r++) {
+        for (int c = 0; c < 9; c++) {
+            XGBoard cand;
+            if (!XGPlace(before, norm, r, c, &cand)) continue;
+            if (memcmp(&cand, &after, sizeof(cand)) != 0) continue;
+            int dist = abs(r - plannedRow) + abs(c - plannedCol);
+            if (dist < bestDist) {
+                bestDist = dist;
+                bestR = r;
+                bestC = c;
+            }
+        }
+    }
+    if (bestR < 0) return false;
+    if (outRow) *outRow = bestR;
+    if (outCol) *outCol = bestC;
+    return true;
+}
 static int evaluate(XGBoard board) {
     // Prefer low occupancy, open neighbours and space for longer pieces.
     int score=0;
@@ -228,7 +249,7 @@ static double xg_line_hgrad(XGImage img, int y, int x0, int x1, int step) {
 }
 
 static double xg_score_board_square(XGImage img, int bx, int by, int bw, int step) {
-    if (bx < 2 || by < 2 || bx + bw >= img.width - 2 || by + bw >= img.height - 2 || bw < 72) {
+    if (bx < 2 || by < 2 || bx + bw >= img.width - 2 || by + bw >= img.height - 2 || bw < 54) {
         return -1e9;
     }
     double seamSum = 0.0;
@@ -256,38 +277,127 @@ static double xg_score_board_square(XGImage img, int bx, int by, int bw, int ste
     return avgSeam - 1.35 * avgMid;
 }
 
+static double xg_score_ds_square(const int *vPref, const int *hPref, int w, int h, int bx, int by, int bw) {
+    if (bx < 2 || by < 2 || bx + bw >= w - 2 || by + bw >= h - 2 || bw < 45) {
+        return -1e9;
+    }
+    int y0 = by + 2, y1 = by + bw - 2;
+    int x0 = bx + 2, x1 = bx + bw - 2;
+    int span = y1 - y0;
+    if (span <= 4) return -1e9;
+    double inv = 1.0 / (double)span;
+    int hp1 = h + 1;
+    int wp1 = w + 1;
+    double seamSum = 0.0;
+    for (int k = 0; k <= 9; k++) {
+        int gx = bx + (k * bw + 4) / 9;
+        int gy = by + (k * bw + 4) / 9;
+        double weight = (k == 0 || k == 9) ? 1.45 : ((k == 3 || k == 6) ? 1.15 : 1.0);
+        double vg = (double)(vPref[gx * hp1 + y1] - vPref[gx * hp1 + y0]) * inv;
+        double hg = (double)(hPref[gy * wp1 + x1] - hPref[gy * wp1 + x0]) * inv;
+        seamSum += (vg + hg) * weight;
+    }
+    double midSum = 0.0;
+    for (int k = 0; k < 9; k++) {
+        int mx = bx + ((2 * k + 1) * bw + 9) / 18;
+        int my = by + ((2 * k + 1) * bw + 9) / 18;
+        double vg = (double)(vPref[mx * hp1 + y1] - vPref[mx * hp1 + y0]) * inv;
+        double hg = (double)(hPref[my * wp1 + x1] - hPref[my * wp1 + x0]) * inv;
+        midSum += vg + hg;
+    }
+    return (seamSum / 20.0) - 1.35 * (midSum / 18.0);
+}
+
 bool XGDetectLayout(XGImage image, XGLayout *layout) {
-    if (!layout || !image.rgba || image.width < 120 || image.height < 180 || image.stride < image.width * 4) {
+    if (!layout || !image.rgba || image.width < 90 || image.height < 120 || image.stride < image.width * 4) {
         return false;
     }
     memset(layout, 0, sizeof(*layout));
 
     int W = image.width;
     int H = image.height;
-    int minBw = (int)(W * 0.70);
-    int maxBw = (int)(W * 0.96);
-    if (maxBw > (int)(H * 0.62)) maxBw = (int)(H * 0.62);
-    if (minBw > maxBw) minBw = (int)(maxBw * 0.80);
-    if (minBw < 72) return false;
+    int maxDim = maximum(W, H);
+    int ds = maximum(1, (maxDim + 399) / 400);
+    int w = W / ds;
+    int h = H / ds;
+    if (w < 60 || h < 80) {
+        ds = 1;
+        w = W;
+        h = H;
+    }
 
-    int coarseStep = maximum(2, W / 90);
-    int sampleStep = maximum(2, W / 120);
+    size_t lumaCount = (size_t)w * (size_t)h;
+    int hp1 = h + 1;
+    int wp1 = w + 1;
+    uint8_t *luma = malloc(lumaCount);
+    int *vPref = calloc((size_t)w * (size_t)hp1, sizeof(int));
+    int *hPref = calloc((size_t)h * (size_t)wp1, sizeof(int));
+    if (!luma || !vPref || !hPref) {
+        free(luma);
+        free(vPref);
+        free(hPref);
+        return false;
+    }
+
+    for (int y = 0; y < h; y++) {
+        int sy = y * ds;
+        for (int x = 0; x < w; x++) {
+            luma[(size_t)y * (size_t)w + (size_t)x] = (uint8_t)xg_luma(image, x * ds, sy);
+        }
+    }
+    for (int y = 0; y < h; y++) {
+        int yOff = y * w;
+        int hOff = y * wp1;
+        int sH = 0;
+        for (int x = 0; x < w; x++) {
+            int c = luma[yOff + x];
+            int vg = 0;
+            if (x > 0 && x < w - 1) {
+                int d1 = abs(c - (int)luma[yOff + x - 1]);
+                int d2 = abs((int)luma[yOff + x + 1] - c);
+                vg = d1 > d2 ? d1 : d2;
+            }
+            vPref[x * hp1 + y + 1] = vPref[x * hp1 + y] + vg;
+
+            int hg = 0;
+            if (y > 0 && y < h - 1) {
+                int d1 = abs(c - (int)luma[(y - 1) * w + x]);
+                int d2 = abs((int)luma[(y + 1) * w + x] - c);
+                hg = d1 > d2 ? d1 : d2;
+            }
+            sH += hg;
+            hPref[hOff + x + 1] = sH;
+        }
+    }
+
+    // Wide multi-aspect search supports fullscreen, 2:3 / 1:1 / landscape windowed mode,
+    // and small resized floating windows where the 9x9 board occupies 34%..98% of min(W,H).
+    int minDim = minimum(w, h);
+    int minBw = maximum(45, (int)(minDim * 0.34));
+    int maxBw = minimum((int)(w * 0.98), (int)(h * 0.74));
+    if (minBw > maxBw) minBw = maximum(45, (int)(maxBw * 0.75));
+    if (maxBw < 45) {
+        free(luma);
+        free(vPref);
+        free(hPref);
+        return false;
+    }
+
     int bestBx = 0, bestBy = 0, bestBw = 0;
     double bestScore = -1e9;
+    int yMin = maximum(2, (int)(h * 0.04));
+    int yMaxBase = (int)(h * 0.52);
 
-    int yMin = (int)(H * 0.08);
-    int yMaxBase = (int)(H * 0.42);
-
-    for (int bw = minBw; bw <= maxBw; bw += coarseStep) {
-        int maxY = minimum(yMaxBase, H - bw - (int)(H * 0.14));
+    for (int bw = minBw; bw <= maxBw; bw += 2) {
+        int maxY = minimum(yMaxBase, h - bw - maximum(4, (int)(bw * 0.16)));
         if (maxY < yMin) continue;
-        int centerBx = (W - bw) / 2;
-        int xSpan = maximum(coarseStep, W / 24);
+        int centerBx = (w - bw) / 2;
+        int xSpan = maximum(4, w / 8);
         int xStart = maximum(2, centerBx - xSpan);
-        int xEnd = minimum(W - bw - 2, centerBx + xSpan);
-        for (int by = yMin; by <= maxY; by += coarseStep) {
-            for (int bx = xStart; bx <= xEnd; bx += coarseStep) {
-                double sc = xg_score_board_square(image, bx, by, bw, sampleStep);
+        int xEnd = minimum(w - bw - 2, centerBx + xSpan);
+        for (int by = yMin; by <= maxY; by += 2) {
+            for (int bx = xStart; bx <= xEnd; bx += 2) {
+                double sc = xg_score_ds_square(vPref, hPref, w, h, bx, by, bw);
                 if (sc > bestScore) {
                     bestScore = sc;
                     bestBx = bx;
@@ -298,35 +408,42 @@ bool XGDetectLayout(XGImage image, XGLayout *layout) {
         }
     }
 
-    if (bestBw < 72 || bestScore < 4.5) {
-        return false;
-    }
-
-    // Two-stage refinement around the coarse winner (fast on 3x Retina frames).
-    int fBx = bestBx, fBy = bestBy, fBw = bestBw;
-    double fScore = bestScore;
-    int midStep = maximum(1, coarseStep / 3);
-    int midR = coarseStep + 1;
-    if (midStep > 1) {
-        for (int bw = maximum(72, bestBw - midR); bw <= minimum(maxBw, bestBw + midR); bw += midStep) {
-            for (int by = maximum(2, bestBy - midR); by <= minimum(H - bw - 2, bestBy + midR); by += midStep) {
-                for (int bx = maximum(2, bestBx - midR); bx <= minimum(W - bw - 2, bestBx + midR); bx += midStep) {
-                    double sc = xg_score_board_square(image, bx, by, bw, sampleStep);
-                    if (sc > fScore) {
-                        fScore = sc;
-                        fBx = bx;
-                        fBy = by;
-                        fBw = bw;
+    // 1px refinement in downscaled space.
+    if (bestBw >= 45) {
+        int b0x = bestBx, b0y = bestBy, b0w = bestBw;
+        for (int bw = maximum(45, b0w - 3); bw <= minimum(maxBw, b0w + 3); bw++) {
+            for (int by = maximum(2, b0y - 3); by <= minimum(h - bw - 2, b0y + 3); by++) {
+                for (int bx = maximum(2, b0x - 3); bx <= minimum(w - bw - 2, b0x + 3); bx++) {
+                    double sc = xg_score_ds_square(vPref, hPref, w, h, bx, by, bw);
+                    if (sc > bestScore) {
+                        bestScore = sc;
+                        bestBx = bx;
+                        bestBy = by;
+                        bestBw = bw;
                     }
                 }
             }
         }
     }
-    int fineR = midStep > 1 ? midStep + 1 : coarseStep + 1;
+
+    free(luma);
+    free(vPref);
+    free(hPref);
+
+    if (bestBw < 45 || bestScore < 3.2) {
+        return false;
+    }
+
+    // Map winner back to full-resolution pixels and refine to exact 1px.
+    int fBx = bestBx * ds;
+    int fBy = bestBy * ds;
+    int fBw = bestBw * ds;
+    int fullMaxBw = minimum((int)(W * 0.98), (int)(H * 0.76));
+    int fineR = ds + 1;
+    int fineSample = maximum(1, fBw / 90);
     int baseBx = fBx, baseBy = fBy, baseBw = fBw;
-    int fineSample = maximum(1, sampleStep / 2);
-    fScore = -1e9;
-    for (int bw = maximum(72, baseBw - fineR); bw <= minimum(maxBw, baseBw + fineR); bw++) {
+    double fScore = -1e9;
+    for (int bw = maximum(54, baseBw - fineR); bw <= minimum(fullMaxBw, baseBw + fineR); bw++) {
         for (int by = maximum(2, baseBy - fineR); by <= minimum(H - bw - 2, baseBy + fineR); by++) {
             for (int bx = maximum(2, baseBx - fineR); bx <= minimum(W - bw - 2, baseBx + fineR); bx++) {
                 double sc = xg_score_board_square(image, bx, by, bw, fineSample);
@@ -338,6 +455,10 @@ bool XGDetectLayout(XGImage image, XGLayout *layout) {
                 }
             }
         }
+    }
+
+    if (fBw < 54 || fScore < 3.0) {
+        return false;
     }
 
     XGRect boardRect = {
@@ -352,14 +473,15 @@ bool XGDetectLayout(XGImage image, XGLayout *layout) {
         return false;
     }
 
-    // Locate the 3 piece trays directly below the 9x9 board.
-    double trayTop = boardRect.y + boardRect.height + 0.015;
-    double trayBottom = boardRect.y + boardRect.height + 0.28;
+    // Locate the 3 piece trays directly below the 9x9 board using board-relative proportions
+    // so short/wide/landscape windows never bleed down into the game's bottom action buttons.
+    double trayTop = boardRect.y + boardRect.height + 0.025 * boardRect.height;
+    double trayBottom = boardRect.y + boardRect.height + 0.44 * boardRect.height;
     if (trayBottom > 0.97) trayBottom = 0.97;
-    if (trayBottom - trayTop < 0.08) return false;
+    if (trayBottom - trayTop < 0.12 * boardRect.height) return false;
 
-    double trayLeft = boardRect.x - 0.025;
-    double trayRight = boardRect.x + boardRect.width + 0.025;
+    double trayLeft = boardRect.x - 0.025 * boardRect.width;
+    double trayRight = boardRect.x + boardRect.width + 0.025 * boardRect.width;
     if (trayLeft < 0.0) trayLeft = 0.0;
     if (trayRight > 1.0) trayRight = 1.0;
 
@@ -376,7 +498,7 @@ bool XGDetectLayout(XGImage image, XGLayout *layout) {
         }
     }
     if (pxBottom > pxTop + 4) {
-        double pad = 0.025;
+        double pad = 0.04 * boardRect.height;
         double nt = (double)pxTop / (double)H - pad;
         double nb = (double)(pxBottom + 1) / (double)H + pad;
         if (nt > trayTop) trayTop = nt;
@@ -390,9 +512,11 @@ bool XGDetectLayout(XGImage image, XGLayout *layout) {
         slots[i] = (XGRect){ trayLeft + slotW * i, trayTop, slotW, slotH };
     }
 
-    // Auto-select tray cell pitch as a fraction of the board's cell size (typically 0.48..0.68).
+    // Auto-select tray cell pitch as a fraction of the board's cell size (typically 0.48..0.64).
+    // Score by grid quantization fit and dark seam contrast between adjacent cells (never by raw
+    // cell count, which biases toward over-splitting 4x1 into 5x1).
     double boardCellPx = (double)fBw / 9.0;
-    double bestRatio = 0.56;
+    double bestRatio = 0.53;
     double bestRatioScore = -1e9;
     XGPiece bestPieces[3] = {{{0}}};
     double bestTX[3] = {0}, bestTY[3] = {0};
@@ -403,26 +527,84 @@ bool XGDetectLayout(XGImage image, XGLayout *layout) {
         double ratio = (double)ri / 100.0;
         double cw = (boardCellPx * ratio) / (double)W;
         double ch = (boardCellPx * ratio) / (double)H;
+        double pitchX = cw * (double)W;
+        double pitchY = ch * (double)H;
         XGPiece candPieces[3];
         double candTX[3] = {0}, candTY[3] = {0};
         bool allOk = true;
         int nonEmpty = 0;
-        int totalCells = 0;
+        double totalFitErr = 0.0;
+        double seamSum = 0.0;
+        int seamCount = 0;
         for (int i = 0; i < 3; i++) {
             if (!XGScanPiece(image, slots[i], cw, ch, &candPieces[i], &candTX[i], &candTY[i])) {
                 allOk = false;
                 break;
             }
-            int cells = 0;
-            for (int j = 0; j < 25; j++) cells += candPieces[i].cells[j] ? 1 : 0;
+            int cells = 0, maxR = -1, maxC = -1;
+            for (int r = 0; r < 5; r++) {
+                for (int c = 0; c < 5; c++) {
+                    if (candPieces[i].cells[r * 5 + c]) {
+                        cells++;
+                        if (r > maxR) maxR = r;
+                        if (c > maxC) maxC = c;
+                    }
+                }
+            }
             if (cells > 0) {
                 nonEmpty++;
-                totalCells += cells;
+                int rows = maxR + 1, cols = maxC + 1;
+                // Measure exact bbox fit error and internal seam darkness for this tray piece.
+                int left = W, top = H, right = -1, bottom = -1;
+                int x0 = (int)ceil(slots[i].x * W), y0 = (int)ceil(slots[i].y * H);
+                int x1 = (int)((slots[i].x + slots[i].width) * W), y1 = (int)((slots[i].y + slots[i].height) * H);
+                for (int y = y0 + 1; y < y1 - 1; y++) {
+                    for (int x = x0 + 1; x < x1 - 1; x++) {
+                        if (pixel(image, x, y, true) && pixel(image, x - 1, y, true) && pixel(image, x + 1, y, true) &&
+                            pixel(image, x, y - 1, true) && pixel(image, x, y + 1, true)) {
+                            left = minimum(left, x);
+                            right = maximum(right, x);
+                            top = minimum(top, y);
+                            bottom = maximum(bottom, y);
+                        }
+                    }
+                }
+                if (right >= left) {
+                    totalFitErr += fabs((double)(right - left + 3) / pitchX - (double)cols);
+                    totalFitErr += fabs((double)(bottom - top + 3) / pitchY - (double)rows);
+                    double originX = (double)(left + right + 1 - cols * pitchX) / 2.0;
+                    double originY = (double)(top + bottom + 1 - rows * pitchY) / 2.0;
+                    for (int r = 0; r < rows; r++) {
+                        for (int c = 0; c < cols; c++) {
+                            if (!candPieces[i].cells[r * 5 + c]) continue;
+                            int cx = (int)(originX + ((double)c + 0.5) * pitchX);
+                            int cy = (int)(originY + ((double)r + 0.5) * pitchY);
+                            int cl = xg_luma(image, cx, cy);
+                            if (r + 1 < rows && candPieces[i].cells[(r + 1) * 5 + c]) {
+                                int sy = (int)(originY + (double)(r + 1) * pitchY);
+                                int sl = minimum(xg_luma(image, cx, sy - 1),
+                                    minimum(xg_luma(image, cx, sy), xg_luma(image, cx, sy + 1)));
+                                int cl2 = xg_luma(image, cx, (int)(originY + ((double)r + 1.5) * pitchY));
+                                seamSum += 0.5 * (double)(cl + cl2) - (double)sl;
+                                seamCount++;
+                            }
+                            if (c + 1 < cols && candPieces[i].cells[r * 5 + c + 1]) {
+                                int sx = (int)(originX + (double)(c + 1) * pitchX);
+                                int sl = minimum(xg_luma(image, sx - 1, cy),
+                                    minimum(xg_luma(image, sx, cy), xg_luma(image, sx + 1, cy)));
+                                int cl2 = xg_luma(image, (int)(originX + ((double)c + 1.5) * pitchX), cy);
+                                seamSum += 0.5 * (double)(cl + cl2) - (double)sl;
+                                seamCount++;
+                            }
+                        }
+                    }
+                }
             }
         }
         if (!allOk) continue;
-        // Prefer ratios near canonical 0.55..0.60 when multiple scales decode cleanly.
-        double score = (double)nonEmpty * 100.0 + (double)totalCells * 5.0 - fabs(ratio - 0.57) * 40.0;
+        double avgFitErr = nonEmpty > 0 ? totalFitErr / (double)nonEmpty : 0.0;
+        double avgSeam = seamCount > 0 ? seamSum / (double)seamCount : 0.0;
+        double score = (double)nonEmpty * 100.0 - avgFitErr * 35.0 + avgSeam * 0.6 - fabs(ratio - 0.53) * 18.0;
         if (!foundValidRatio || score > bestRatioScore) {
             foundValidRatio = true;
             bestRatioScore = score;

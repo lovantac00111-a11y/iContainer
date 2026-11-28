@@ -1045,19 +1045,24 @@ static UIEvent *LCCreateTouchesEventWithTouch(UITouch *touch) {
     }
     CGRect originalBounds = window.bounds;
     NSTimeInterval began = NSProcessInfo.processInfo.systemUptime;
+    NSTimeInterval moveDuration = MAX(.2, duration);
+    // Hold briefly at the destination so games with drag interpolation / grid snap settle before release.
+    NSTimeInterval settleDuration = 0.09;
     NSTimer *dragTimer = [NSTimer timerWithTimeInterval:1.0/60.0 repeats:YES block:^(NSTimer *timer) {
         BOOL cancelled = shouldCancel() || window.hidden || !CGRectEqualToRect(window.bounds, originalBounds);
-        double t = MIN(1, (NSProcessInfo.processInfo.systemUptime-began)/MAX(.2,duration));
+        NSTimeInterval elapsed = NSProcessInfo.processInfo.systemUptime - began;
+        double t = MIN(1.0, elapsed / moveDuration);
+        BOOL finished = elapsed >= (moveDuration + settleDuration);
         CGPoint point = CGPointMake(start.x+(end.x-start.x)*t, start.y+(end.y-start.y)*t);
         @try {
             SEL selector = NSSelectorFromString(@"_setLocationInWindow:resetPrevious:");
             if (![touch respondsToSelector:selector])
                 [NSException raise:@"XepGachTouch" format:@"iOS không hỗ trợ cập nhật vị trí kéo."];
             ((void (*)(id, SEL, CGPoint, BOOL))[touch methodForSelector:selector])(touch,selector,point,NO);
-            LCSetTouchPhase(touch, cancelled ? UITouchPhaseCancelled : (t>=1 ? UITouchPhaseEnded : UITouchPhaseMoved));
+            LCSetTouchPhase(touch, cancelled ? UITouchPhaseCancelled : (finished ? UITouchPhaseEnded : UITouchPhaseMoved));
             UIEvent *moveEvent = LCCreateTouchesEventWithTouch(touch);
             [UIApplication.sharedApplication sendEvent:moveEvent];
-            if (cancelled || t>=1) {
+            if (cancelled || finished) {
                 LCRemoveTouchFromEvent(moveEvent, touch);
                 [timer invalidate];
                 completion(cancelled ? [NSError errorWithDomain:@"XepGach" code:3 userInfo:@{NSLocalizedDescriptionKey:@"Đã dừng kéo hoặc cửa sổ game thay đổi."}] : nil);

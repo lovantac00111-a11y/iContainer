@@ -8,6 +8,7 @@ typedef struct { uint8_t cells[25]; } XGPiece;
 typedef struct { int slot, row, col; XGBoard before, after; } XGMove;
 typedef struct { XGMove moves[3]; int count; unsigned nodes; bool limited; } XGPlan;
 bool XGPlace(XGBoard board, XGPiece piece, int row, int col, XGBoard *result);
+bool XGFindActualPlacement(XGBoard before, XGBoard after, XGPiece piece, int plannedRow, int plannedCol, int *outRow, int *outCol);
 XGPiece XGNormalize(XGPiece piece);
 XGPlan XGSolve(XGBoard board, const XGPiece pieces[3], unsigned nodeLimit);
 bool XGBoardPixel(int r, int g, int b);
