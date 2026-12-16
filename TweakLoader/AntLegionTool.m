@@ -33,7 +33,8 @@
 // ---- global state ----
 static BOOL g_logEnabled = YES;
 static BOOL g_hookInstalled = NO;
-static char g_hookStatus[256] = "CHUA gan";
+static char g_hookStatus[256] = "CHUA gan (bam Gan hook)";
+static BOOL g_hookAttempted = NO;
 static long g_txCount = 0, g_rxCount = 0;
 static int g_lastDest = -1, g_lastCmd = -1;
 static char g_logPath[1024] = {0};
@@ -77,6 +78,39 @@ static void ant_setup_log_path(void) {
     snprintf(dir, sizeof(dir), "%s/Documents/AntTweak", home);
     mkdir(dir, 0755);
     snprintf(g_logPath, sizeof(g_logPath), "%s/ant8085.log", dir);
+}
+
+// Record each manual hook step in status + log + a small file, so if the
+// game exits mid-step the next launch shows exactly which step died.
+static void ant_hook_step(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(g_hookStatus, sizeof(g_hookStatus), fmt, ap);
+    va_end(ap);
+    ant_log_line("[HOOK] %s", g_hookStatus);
+    if (!g_logPath[0]) ant_setup_log_path();
+    char path[1100];
+    snprintf(path, sizeof(path), "%s", g_logPath);
+    char *slash = strrchr(path, '/');
+    if (slash) strcpy(slash + 1, "hook-status.txt");
+    FILE *f = fopen(path, "w");
+    if (f) { fprintf(f, "%s\n", g_hookStatus); fclose(f); }
+}
+static void ant_hook_load_last_step(void) {
+    if (!g_logPath[0]) ant_setup_log_path();
+    char path[1100];
+    snprintf(path, sizeof(path), "%s", g_logPath);
+    char *slash = strrchr(path, '/');
+    if (slash) strcpy(slash + 1, "hook-status.txt");
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char buf[256] = {0};
+    if (fgets(buf, sizeof(buf), f)) {
+        buf[strcspn(buf, "\r\n")] = 0;
+        if (buf[0] && strcmp(buf, "da gan") != 0)
+            snprintf(g_hookStatus, sizeof(g_hookStatus),
+                     "CHUA gan (bam Gan hook; lan truoc dung o: %.150s)", buf);
+    }
+    fclose(f);
 }
 
 static int contains_ci(const char *hay, int hayLen, const char *needle) {
@@ -198,8 +232,9 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
 
 typedef void *(*AntMSHookFunction)(void *, void *, void **);
 static AntMSHookFunction ant_resolve_mshook(void) {
+    ant_hook_step("dang tim MSHookFunction trong tien trinh...");
     AntMSHookFunction fn = (AntMSHookFunction)dlsym(RTLD_DEFAULT, "MSHookFunction");
-    if (fn) { snprintf(g_hookStatus, sizeof(g_hookStatus), "da gan"); return fn; }
+    if (fn) { ant_hook_step("thay MSHookFunction san, chuan bi gan hook..."); return fn; }
     // TweakLoader skips loading CydiaSubstrate entirely when the tweaks
     // folder is empty, so load it ourselves from the LC main bundle.
     NSMutableArray<NSString *> *candidates = [NSMutableArray new];
@@ -219,31 +254,57 @@ static AntMSHookFunction ant_resolve_mshook(void) {
     [candidates addObject:@"@executable_path/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"];
     const char *lastErr = NULL;
     for (NSString *path in candidates) {
+        ant_hook_step("dang dlopen substrate: %.170s", path.fileSystemRepresentation);
         dlerror();
         void *handle = dlopen(path.fileSystemRepresentation, RTLD_LAZY | RTLD_GLOBAL);
         if (!handle) { lastErr = dlerror(); continue; }
         fn = (AntMSHookFunction)dlsym(handle, "MSHookFunction");
         if (!fn) fn = (AntMSHookFunction)dlsym(RTLD_DEFAULT, "MSHookFunction");
-        if (fn) { snprintf(g_hookStatus, sizeof(g_hookStatus), "da gan"); return fn; }
+        if (fn) { ant_hook_step("dlopen substrate OK, chuan bi gan hook..."); return fn; }
         lastErr = "substrate nap duoc nhung khong co MSHookFunction";
     }
-    snprintf(g_hookStatus, sizeof(g_hookStatus), "CHUA gan (dlopen substrate loi: %.180s)",
-             lastErr ? lastErr : "khong ro");
+    ant_hook_step("CHUA gan (dlopen substrate loi: %.170s)",
+                  lastErr ? lastErr : "khong ro");
     return NULL;
 }
 
 static void ant_install_hooks(void) {
-    if (g_hookInstalled) return;
+    // Manual only (menu button, after entering the city): auto-hooking at
+    // startup crashed the game on open in the 9da963bf build.
+    if (g_hookInstalled || g_hookAttempted) return;
+    g_hookAttempted = YES;  // reentry guard; cleared on failure for re-tap
     AntMSHookFunction MSHookFunction = ant_resolve_mshook();
-    if (!MSHookFunction) {
-        NSLog(NSSTR("[AntTweak] %s"), g_hookStatus);
+    if (!MSHookFunction) { g_hookAttempted = NO; return; }
+    // Default orig to the real functions first, so a failed MSHookFunction
+    // can never leave a hook calling a NULL orig.
+    orig_send = (void *)dlsym(RTLD_DEFAULT, "send");
+    orig_recv = (void *)dlsym(RTLD_DEFAULT, "recv");
+    orig_connect = (void *)dlsym(RTLD_DEFAULT, "connect");
+    if (!orig_send || !orig_recv || !orig_connect) {
+        ant_hook_step("CHUA gan (khong tim thay send/recv/connect goc)");
+        g_hookAttempted = NO;
         return;
     }
-    MSHookFunction((void *)dlsym(RTLD_DEFAULT, "send"), (void *)hook_send, (void **)&orig_send);
-    MSHookFunction((void *)dlsym(RTLD_DEFAULT, "recv"), (void *)hook_recv, (void **)&orig_recv);
-    MSHookFunction((void *)dlsym(RTLD_DEFAULT, "connect"), (void *)hook_connect, (void **)&orig_connect);
-    g_hookInstalled = (orig_send && orig_recv);
-    NSLog(NSSTR("[AntTweak] hooks installed=%d"), g_hookInstalled);
+    // send/recv first (game already connected when this is tapped in the
+    // city, so fd capture works via peer_port); connect last, only for
+    // future reconnects, avoiding patching connect mid-connection.
+    void *orig = NULL;
+    ant_hook_step("dang gan hook send...");
+    MSHookFunction((void *)orig_send, (void *)hook_send, &orig);
+    if (!orig) { ant_hook_step("CHUA gan (hook send loi, orig null)"); g_hookAttempted = NO; return; }
+    orig_send = orig;
+    ant_hook_step("hook send OK, dang gan hook recv...");
+    orig = NULL;
+    MSHookFunction((void *)orig_recv, (void *)hook_recv, &orig);
+    if (!orig) { ant_hook_step("CHUA gan (hook recv loi, orig null)"); g_hookAttempted = NO; return; }
+    orig_recv = orig;
+    ant_hook_step("hook recv OK, dang gan hook connect...");
+    orig = NULL;
+    MSHookFunction((void *)orig_connect, (void *)hook_connect, &orig);
+    if (!orig) { ant_hook_step("CHUA gan (hook connect loi, orig null)"); g_hookAttempted = NO; return; }
+    orig_connect = orig;
+    g_hookInstalled = YES;
+    ant_hook_step("da gan");
 }
 
 // ---- auto daily-task engine (socket injection into the game connection) ----
@@ -779,7 +840,7 @@ static void ant_delayed_init(void);
 
 - (void)buildPanel:(id)window {
     CGRect screen = [[UIScreen mainScreen] bounds];
-    CGFloat w = 320, h = 556;
+    CGFloat w = 320, h = 604;
     CGFloat x = (screen.size.width - w) / 2, y = (screen.size.height - h) / 2;
     if (x < 8) x = 8; if (y < 8) y = 8;
     _panel = [[UIView alloc] initWithFrame:(CGRect){{x, y}, {w, h}}];
@@ -812,23 +873,27 @@ static void ant_delayed_init(void);
     _status.numberOfLines = 0;
     [_panel addSubview:_status];
 
+    UIButton *hookBtn = ant_menu_button(self, @selector(installHooks),
+                                        "Gan hook 8085", 188, w);
+    hookBtn.backgroundColor = ant_color(0.10, 0.30, 0.45, 1);
+    [_panel addSubview:hookBtn];
     UIButton *runBtn = ant_menu_button(self, @selector(runDaily),
-                                       "CHAY NV NGAY", 188, w);
+                                       "CHAY NV NGAY", 236, w);
     runBtn.backgroundColor = ant_color(0.55, 0.32, 0.05, 1);
     [_panel addSubview:runBtn];
     UIButton *stopBtn = ant_menu_button(self, @selector(stopDaily),
-                                        "Dung auto (van linh diem)", 236, w);
+                                        "Dung auto (van linh diem)", 284, w);
     stopBtn.backgroundColor = ant_color(0.45, 0.16, 0.16, 1);
     [_panel addSubview:stopBtn];
-    _logBtn = ant_menu_button(self, @selector(toggleLog), "", 284, w);
+    _logBtn = ant_menu_button(self, @selector(toggleLog), "", 332, w);
     [_panel addSubview:_logBtn];
-    _awakeBtn = ant_menu_button(self, @selector(toggleAwake), "", 332, w);
+    _awakeBtn = ant_menu_button(self, @selector(toggleAwake), "", 380, w);
     [_panel addSubview:_awakeBtn];
     [_panel addSubview:ant_menu_button(self, @selector(copyLogPath),
-                                       "Copy duong dan file log", 380, w)];
+                                       "Copy duong dan file log", 428, w)];
     [_panel addSubview:ant_menu_button(self, @selector(clearLog),
-                                       "Xoa log", 428, w)];
-    UIButton *close = ant_menu_button(self, @selector(toggleMenu), "Dong", 476, w);
+                                       "Xoa log", 476, w)];
+    UIButton *close = ant_menu_button(self, @selector(toggleMenu), "Dong", 524, w);
     close.backgroundColor = ant_color(0.45, 0.16, 0.16, 1);
     [_panel addSubview:close];
 
@@ -867,6 +932,10 @@ static void ant_delayed_init(void);
     }
 }
 
+- (void)installHooks {
+    ant_install_hooks();
+    [self refreshStatus];
+}
 - (void)runDaily {
     if (g_autoRunning) return;
     g_autoStop = NO;
@@ -913,7 +982,7 @@ static void ant_delayed_init(void);
 @end
 
 static void ant_watchdog(void) {
-    if (!g_hookInstalled) ant_install_hooks();
+    // No auto hook here: manual menu button only (startup hook crashed).
     [g_controller ensureUI];
     if (g_controller) [g_controller refreshStatus];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC),
@@ -933,6 +1002,6 @@ static void ant_delayed_init(void) {
     ant_log_line("[AntTweak] init v1.0 (iContainer) bundle=%s log=%s", bid, g_logPath);
     if (!g_controller) g_controller = [[LCAntLegionTool alloc] init];
     [g_controller ensureUI];
+    ant_hook_load_last_step();
     ant_watchdog();
-ant_install_hooks();
 }
