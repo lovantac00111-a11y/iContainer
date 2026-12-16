@@ -844,7 +844,7 @@ static void ant_delayed_init(void);
 }
 - (void)toggleLog { g_logEnabled = !g_logEnabled; [self refreshStatus]; }
 - (void)toggleAwake {
-    UIApplication *app = [UIApplication sharedApplication];
+    id app = [UIApplication sharedApplication];
     [app setIdleTimerDisabled:![app isIdleTimerDisabled]];
     [self refreshStatus];
 }

@@ -2,10 +2,29 @@
 // Packet: magic 91 20 13 14 | total-8 BE @4 | seq @8 | sn @12 | dest BE @16
 //         | cmd BE @20 | 0 @24 | payload len BE @25 | JSON payload @29
 #pragma once
+#if defined(__has_include) && __has_include(<stdint.h>) && __has_include(<stddef.h>) && __has_include(<string.h>) && __has_include(<stdlib.h>)
+// Real SDK / host build (Xcode, host test): use the system headers.
+// The manual declarations below clash with the SDK's fortified
+// memcpy/memmove macros, so they must not be seen here.
 #include <stdint.h>
 #include <stddef.h>
-#include <stdlib.h>
 #include <string.h>
+#include <stdlib.h>
+#else
+// No iOS SDK on the Linux cross-build machine: define the
+// fixed-width types and libc entry points ourselves.
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef int int32_t;
+typedef unsigned long size_t;
+
+extern void *memcpy(void *, const void *, size_t);
+extern void *memmove(void *, const void *, size_t);
+extern void *malloc(size_t);
+extern void *realloc(void *, size_t);
+extern void free(void *);
+#endif
 
 typedef struct {
     int32_t dest;
