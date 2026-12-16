@@ -2,23 +2,10 @@
 // Packet: magic 91 20 13 14 | total-8 BE @4 | seq @8 | sn @12 | dest BE @16
 //         | cmd BE @20 | 0 @24 | payload len BE @25 | JSON payload @29
 #pragma once
-#ifdef __APPLE__
-// no iOS SDK on the build machine: define the fixed-width types ourselves
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef int int32_t;
-typedef unsigned long size_t;
-#else
 #include <stdint.h>
 #include <stddef.h>
-#endif
-
-extern void *memcpy(void *, const void *, size_t);
-extern void *memmove(void *, const void *, size_t);
-extern void *malloc(size_t);
-extern void *realloc(void *, size_t);
-extern void free(void *);
+#include <stdlib.h>
+#include <string.h>
 
 typedef struct {
     int32_t dest;
