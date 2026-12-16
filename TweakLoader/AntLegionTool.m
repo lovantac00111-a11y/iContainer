@@ -10,6 +10,7 @@
 //  UIKit+GuestHooks constructor like the other built-in tools.
 //
 #import "AntLegionTool.h"
+#import "../LiveContainer/utils.h"
 #import <QuartzCore/QuartzCore.h>
 #include "AntPacket.h"
 #include "QuizAnswers.h"
@@ -32,6 +33,7 @@
 // ---- global state ----
 static BOOL g_logEnabled = YES;
 static BOOL g_hookInstalled = NO;
+static char g_hookStatus[256] = "CHUA gan";
 static long g_txCount = 0, g_rxCount = 0;
 static int g_lastDest = -1, g_lastCmd = -1;
 static char g_logPath[1024] = {0};
@@ -194,11 +196,47 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
     return r;
 }
 
+typedef void *(*AntMSHookFunction)(void *, void *, void **);
+static AntMSHookFunction ant_resolve_mshook(void) {
+    AntMSHookFunction fn = (AntMSHookFunction)dlsym(RTLD_DEFAULT, "MSHookFunction");
+    if (fn) { snprintf(g_hookStatus, sizeof(g_hookStatus), "da gan"); return fn; }
+    // TweakLoader skips loading CydiaSubstrate entirely when the tweaks
+    // folder is empty, so load it ourselves from the LC main bundle.
+    NSMutableArray<NSString *> *candidates = [NSMutableArray new];
+    NSString *lcPath = NSUserDefaults.lcMainBundle.bundlePath;
+    if (lcPath) {
+        if (NSUserDefaults.isLiveProcess) {
+            lcPath = lcPath.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+        }
+        [candidates addObject:[lcPath stringByAppendingPathComponent:
+            @"Frameworks/CydiaSubstrate.framework/CydiaSubstrate"]];
+    }
+    NSString *exeDir = [NSBundle mainBundle].bundlePath;
+    if (exeDir) {
+        [candidates addObject:[exeDir stringByAppendingPathComponent:
+            @"Frameworks/CydiaSubstrate.framework/CydiaSubstrate"]];
+    }
+    [candidates addObject:@"@executable_path/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"];
+    const char *lastErr = NULL;
+    for (NSString *path in candidates) {
+        dlerror();
+        void *handle = dlopen(path.fileSystemRepresentation, RTLD_LAZY | RTLD_GLOBAL);
+        if (!handle) { lastErr = dlerror(); continue; }
+        fn = (AntMSHookFunction)dlsym(handle, "MSHookFunction");
+        if (!fn) fn = (AntMSHookFunction)dlsym(RTLD_DEFAULT, "MSHookFunction");
+        if (fn) { snprintf(g_hookStatus, sizeof(g_hookStatus), "da gan"); return fn; }
+        lastErr = "substrate nap duoc nhung khong co MSHookFunction";
+    }
+    snprintf(g_hookStatus, sizeof(g_hookStatus), "CHUA gan (dlopen substrate loi: %.180s)",
+             lastErr ? lastErr : "khong ro");
+    return NULL;
+}
+
 static void ant_install_hooks(void) {
-    void *(*MSHookFunction)(void *, void *, void **) =
-        (void *(*)(void *, void *, void **))dlsym(RTLD_DEFAULT, "MSHookFunction");
+    if (g_hookInstalled) return;
+    AntMSHookFunction MSHookFunction = ant_resolve_mshook();
     if (!MSHookFunction) {
-        NSLog(NSSTR("[AntTweak] MSHookFunction not found (ElleKit/CydiaSubstrate not loaded)"));
+        NSLog(NSSTR("[AntTweak] %s"), g_hookStatus);
         return;
     }
     MSHookFunction((void *)dlsym(RTLD_DEFAULT, "send"), (void *)hook_send, (void **)&orig_send);
@@ -801,7 +839,7 @@ static void ant_delayed_init(void);
     if (!_status) return;
     _status.text = [NSString stringWithFormat:
         NSSTR("Hook 8085: %@  Socket game: %@\nTX: %ld goi   RX: %ld goi\nGoi cuoi: dest=%d cmd=%d\n%s"),
-        g_hookInstalled ? NSSTR("da gan") : NSSTR("CHUA gan (thieu ElleKit)"),
+        NSSTR(g_hookStatus),
         g_gameFd >= 0 ? NSSTR("da thay") : NSSTR("chua thay"),
         g_txCount, g_rxCount, g_lastDest, g_lastCmd, g_autoStatus];
     [_logBtn setTitle:g_logEnabled ? NSSTR("Log 8085: BAT (bam de tat)")
@@ -875,6 +913,7 @@ static void ant_delayed_init(void);
 @end
 
 static void ant_watchdog(void) {
+    if (!g_hookInstalled) ant_install_hooks();
     [g_controller ensureUI];
     if (g_controller) [g_controller refreshStatus];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3LL * NSEC_PER_SEC),
