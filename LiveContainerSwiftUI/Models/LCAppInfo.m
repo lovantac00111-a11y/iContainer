@@ -572,6 +572,12 @@
     [self save];
 }
 
+- (bool)enableAntLegion { return [_info[@"enableAntLegion"] boolValue]; }
+- (void)setEnableAntLegion:(bool)enableAntLegion {
+    _info[@"enableAntLegion"] = @(enableAntLegion);
+    [self save];
+}
+
 - (bool)doSymlinkInbox {
     if(_info[@"doSymlinkInbox"] != nil) {
         return [_info[@"doSymlinkInbox"] boolValue];

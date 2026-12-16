@@ -60,6 +60,11 @@ class LCAppModel: ObservableObject, Hashable {
             appInfo.enableAutoClicker = uiEnableAutoClicker
         }
     }
+    @Published var uiEnableAntLegion : Bool {
+        didSet {
+            appInfo.enableAntLegion = uiEnableAntLegion
+        }
+    }
     @Published var uiEnableXepGach: Bool {
         didSet {
             appInfo.enableXepGach = uiEnableXepGach
@@ -214,6 +219,7 @@ class LCAppModel: ObservableObject, Hashable {
         self.uiContainers = appInfo.containers
         self.uiTweakFolder = appInfo.tweakFolder
         self.uiEnableAutoClicker = appInfo.enableAutoClicker
+        self.uiEnableAntLegion = appInfo.enableAntLegion
         self.uiEnableXepGach = appInfo.enableXepGach
         self.uiEnableTriPeaks = appInfo.enableTriPeaks
         self.uiDoSymlinkInbox = appInfo.doSymlinkInbox
@@ -610,6 +616,7 @@ class LCAppModel: ObservableObject, Hashable {
         toAppInfo.containerInfo = fromApp.appInfo.containerInfo
         toAppInfo.tweakFolder = fromApp.appInfo.tweakFolder
         toAppInfo.enableAutoClicker = fromApp.appInfo.enableAutoClicker
+        toAppInfo.enableAntLegion = fromApp.appInfo.enableAntLegion
         toAppInfo.enableXepGach = fromApp.appInfo.enableXepGach
         toAppInfo.enableTriPeaks = fromApp.appInfo.enableTriPeaks
         toAppInfo.dataUUID = fromApp.appInfo.dataUUID

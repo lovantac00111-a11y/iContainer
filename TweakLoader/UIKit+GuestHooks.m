@@ -7,6 +7,7 @@
 #import "AutoClicker.h"
 #import "MacroEngine.h"
 #import "XepGach.h"
+#import "AntLegionTool.h"
 #import "../LiveContainer/AutoClickerNotification.h"
 #import <notify.h>
 #import <unistd.h>
@@ -112,6 +113,9 @@ static void UIKitGuestHooksInit() {
                 [LCAutoClicker.shared showAutoClicker];
             });
         }];
+    }
+    if ([NSUserDefaults.guestAppInfo[@"enableAntLegion"] boolValue]) {
+        [LCAntLegionTool startAntLegionTool];
     }
 }
 

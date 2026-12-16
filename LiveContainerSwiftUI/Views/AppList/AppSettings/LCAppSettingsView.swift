@@ -381,6 +381,7 @@ struct LCAppSettingsView: View {
             Section {
                 Toggle("Mở công cụ Xếp Gạch khi chạy game", isOn: $model.uiEnableXepGach)
                 Toggle("Mở công cụ Giải bài TriPeaks khi chạy game", isOn: $model.uiEnableTriPeaks)
+                Toggle("Mở công cụ Ant Legion khi chạy game", isOn: $model.uiEnableAntLegion)
                 Toggle(isOn: $model.uiEnableAutoClicker) {
                     HStack {
                         Text("lc.appSettings.autoClicker".loc)
@@ -395,6 +396,7 @@ struct LCAppSettingsView: View {
                 Text("lc.appSettings.autoClickerDesc".loc)
                 Text("Xếp Gạch hỗ trợ bàn 9×9, xóa hàng, cột và khối 3×3. Cần căn vùng và kiểm tra nhận diện trước khi chạy.")
                 Text("TriPeaks nối bài liền bậc, có K ↔ A. Căn vùng bàn và lá mục tiêu, rồi kiểm tra ảnh nhận diện trước khi chạy.")
+                Text("Ant Legion: nút nổi ANT, hook gói 8085 và auto nhiệm vụ ngày (không dùng kim cương). Chỉ bật cho app Ant Legion.")
             }
             
             if SharedModel.isPhone {
