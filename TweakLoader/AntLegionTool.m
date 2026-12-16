@@ -723,7 +723,7 @@ static void ant_delayed_init(void);
             [root addSubview:_button];
         }
         [root bringSubviewToFront:_button];
-        if (_panel && ![_panel hidden] && [_panel superview] == root)
+        if (_panel && ![_panel isHidden] && [_panel superview] == root)
             [root bringSubviewToFront:_panel];
     }
 
@@ -806,7 +806,7 @@ static void ant_delayed_init(void);
         g_txCount, g_rxCount, g_lastDest, g_lastCmd, g_autoStatus];
     [_logBtn setTitle:g_logEnabled ? NSSTR("Log 8085: BAT (bam de tat)")
                                    : NSSTR("Log 8085: TAT (bam de bat)") forState:0];
-    BOOL awake = [[UIApplication sharedApplication] idleTimerDisabled];
+    BOOL awake = [[UIApplication sharedApplication] isIdleTimerDisabled];
     [_awakeBtn setTitle:awake ? NSSTR("Giu man hinh sang: BAT")
                               : NSSTR("Giu man hinh sang: TAT") forState:0];
 }
@@ -822,8 +822,8 @@ static void ant_delayed_init(void);
         [_panel removeFromSuperview];
         [window addSubview:_panel];
     }
-    [_panel setHidden:![_panel hidden]];
-    if (![_panel hidden]) {
+    [_panel setHidden:![_panel isHidden]];
+    if (![_panel isHidden]) {
         [window bringSubviewToFront:_panel];
         [self refreshStatus];
     }
@@ -844,8 +844,8 @@ static void ant_delayed_init(void);
 }
 - (void)toggleLog { g_logEnabled = !g_logEnabled; [self refreshStatus]; }
 - (void)toggleAwake {
-    id app = [UIApplication sharedApplication];
-    [app setIdleTimerDisabled:![app idleTimerDisabled]];
+    UIApplication *app = [UIApplication sharedApplication];
+    [app setIdleTimerDisabled:![app isIdleTimerDisabled]];
     [self refreshStatus];
 }
 - (void)clearLog {
