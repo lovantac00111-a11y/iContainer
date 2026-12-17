@@ -264,16 +264,23 @@ static void ant_log_key_store(NSString *keyId, NSString *key,
 }
 static NSString *ant_log_sanitize(const char *msg) {
     static NSArray *prefixes = nil;
-    static NSArray *patterns = nil;
+    static NSArray *regexes = nil;
     if (!prefixes) {
         prefixes = @[@"[AUTO]", @"[LUA-UI]", @"[LUA]", @"[SCRIPT]",
                      @"[HOOK]", @"[UI]", @"[GUARD]", @"[AntTweak]"];
-        patterns = @[
+        NSArray *patterns = @[
             @"(?i)(token|password|passwd|otp|secret|authorization|api[_-]?key)\\s*[:=]\\s*\\S+",
             @"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}",
             @"[A-Za-z0-9+/=_-]{40,}",
             @"(/var/|/private/|/Users/|/home/)[^\\s\"']*",
             @"\\{[^}]{80,}\\}"];
+        NSMutableArray *compiled = [NSMutableArray array];
+        for (NSString *pat in patterns) {
+            NSRegularExpression *re = [NSRegularExpression
+                regularExpressionWithPattern:pat options:0 error:nil];
+            if (re) [compiled addObject:re];
+        }
+        regexes = compiled;
     }
     NSString *line = NSSTR(msg);
     if (!line) return nil;
@@ -282,14 +289,10 @@ static NSString *ant_log_sanitize(const char *msg) {
         if ([line hasPrefix:p]) { allowed = YES; break; }
     if (!allowed) return nil;
     if ([line length] > 500) line = [line substringToIndex:500];
-    for (NSString *pat in patterns) {
-        NSRegularExpression *re = [NSRegularExpression
-            regularExpressionWithPattern:pat options:0 error:nil];
-        if (re)
-            line = [re stringByReplacingMatchesInString:line options:0
-                range:NSMakeRange(0, [line length])
-                withTemplate:@"<redacted>"];
-    }
+    for (NSRegularExpression *re in regexes)
+        line = [re stringByReplacingMatchesInString:line options:0
+            range:NSMakeRange(0, [line length])
+            withTemplate:@"<redacted>"];
     return line;
 }
 static void ant_log_ship_enqueue(const char *msg) {
@@ -820,7 +823,7 @@ static void ant_script_mark_bad(int version, const char *why) {
 // dia (khong ha cap ke ca khi g_scriptVersion chua nap), chua bi
 // danh dau loi, o dau luot/mo panel, khong bao gio giua luot.
 static void ant_script_load_active(void) {
-    if (g_autoRunning) return;
+    if (g_autoRunning && !g_prepRunning) return; // khong doi giua luot
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *active = ant_script_path(@"script_active.json");
     NSString *pending = ant_script_path(@"script_pending.json");
@@ -2475,8 +2478,6 @@ static NSString *ant_param(NSString *itemId, NSString *key, NSString *def) {
         id dv = [spec objectForKey:@"default"];
         if ([dv isKindOfClass:[NSString class]] && [dv length]) return dv;
         if ([dv isKindOfClass:[NSNumber class]]) return [dv stringValue];
-        if ([dv isKindOfClass:[NSNumber class]] == NO &&
-            dv == (id)kCFBooleanTrue) return @"1";
         id per = [g_scriptDefaults objectForKey:itemId];
         dv = [per objectForKey:key];
         if ([dv isKindOfClass:[NSString class]] && [dv length]) return dv;
@@ -5244,6 +5245,36 @@ static BOOL ant_interp_cond(AntInterp *cx, id cond) {
 }
 // Snippet tu ten (ghi de bundle hoac nhung) hoac code truc tiep;
 // {0},{1}... thay bang args da resolve, escape cho chuoi Lua.
+static NSString *ant_builtin_snippet(NSString *name) {
+    static NSDictionary *map = nil;
+    if (!map) map = @{
+        @"DailyBoxes": kSnipDailyBoxes,
+        @"DailyCanReceive": kSnipDailyCanReceive,
+        @"DailyClose": kSnipDailyClose,
+        @"DailyPersonal": kSnipDailyPersonal,
+        @"DailyPersonalBtn": kSnipDailyPersonalBtn,
+        @"DailyTaskBtn": kSnipDailyTaskBtn,
+        @"FlowerClick": kSnipFlowerClick,
+        @"FlowerState": kSnipFlowerState,
+        @"GainBubble": kSnipGainBubble,
+        @"GainState": kSnipGainState,
+        @"PubInfo": kSnipPubInfo,
+        @"PubRoom": kSnipPubRoom,
+        @"PubTickets": kSnipPubTickets,
+        @"QuizOk": kSnipQuizOk,
+        @"QuizQuestion": kSnipQuizQuestion,
+        @"UnionGiftClaim": kSnipUnionGiftClaim,
+        @"UnionGiftEntry": kSnipUnionGiftEntry,
+        @"UnionGiftState": kSnipUnionGiftState,
+        @"UnionHelpPress": kSnipUnionHelpPress,
+        @"UnionMain": kSnipUnionMain,
+        @"WishingFree": kSnipWishingFree,
+        @"WorshipBxh": kSnipWorshipBxh,
+        @"WorshipMore": kSnipWorshipMore,
+        @"WorshipMoreOpen": kSnipWorshipMoreOpen,
+        @"WorshipPress": kSnipWorshipPress};
+    return [map objectForKey:name];
+}
 static NSString *ant_interp_snippet(AntInterp *cx, NSDictionary *step,
                                     BOOL *scriptCode) {
     *scriptCode = NO;
@@ -5255,7 +5286,8 @@ static NSString *ant_interp_snippet(AntInterp *cx, NSDictionary *step,
         if (![name isKindOfClass:[NSString class]]) return nil;
         code = [g_scriptSnippets objectForKey:name];
         if (code) *scriptCode = YES;
-        else return nil; // ten khong co ban ghi de: flow phai dung code
+        else code = ant_builtin_snippet(name);
+        if (!code) return nil; // template can args qua code/path/root
     }
     id args = [step objectForKey:@"args"];
     if ([args isKindOfClass:[NSArray class]]) {
