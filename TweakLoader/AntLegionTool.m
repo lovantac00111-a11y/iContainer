@@ -68,13 +68,19 @@ static char g_liveError[256] = "chưa đọc live";
 static long long g_liveReadAt = 0;
 static char g_liveSource[32] = "";
 static volatile BOOL g_luaDangerAbort = NO;
+// Panel shop ky vong khai bao trong flow cua muc dang chay (expect/
+// panel/keepPanel/code): chi cac panel nay moi duoc mien danger o muc
+// do, va press van bat buoc expectPanel dung panel. GiftWin/VOUCHER/
+// CHARGE/FIRSTPAY/shop nap khong bao gio mien.
+static NSSet *g_declaredShopPanels = nil;
+static int g_requireCountInItem = 0; // tran require/muc (registry)
 static void ant_ui_log_push(const char *msg);
 static BOOL ant_blocked_send(int dest, int cmd);
 static void ant_log_ship_enqueue(const char *msg);
 static void ant_log_ship_kick(void);
 static NSString *ant_script_path(NSString *name);
 // Native framework version: bundle "minNative" must be <= this.
-enum { ANT_NATIVE_VERSION = 2 };
+enum { ANT_NATIVE_VERSION = 3 };
 // Crystal guard window (one Lua item at a time, worker thread owns it).
 static volatile BOOL g_guardWindow = NO;
 static volatile long long g_guardKcBaseline = -1;
@@ -112,7 +118,13 @@ static BOOL ant_lua_exec(const char *tag, NSString *snippet,
 static BOOL ant_lua_exec_ex(const char *tag, NSString *snippet,
                             int queueTimeoutMs, AntLuaResult *out,
                             BOOL scriptCode);
-static BOOL ant_require_endpoint(NSString *endpoint, AntLuaResult *out);
+static BOOL ant_require_endpoint(NSString *endpoint, NSDictionary *args,
+                                 AntLuaResult *out);
+typedef struct {
+    const char *id; int kind; const char *send; const char *fn;
+    const char *argsSpec;
+} AntRequireDef;
+static const AntRequireDef *ant_require_def(NSString *endpoint);
 static BOOL ant_item_has_flow(NSString *itemId);
 static void ant_lua_exec_here(const char *tag, NSString *snippet,
                               AntLuaResult *out);
@@ -249,7 +261,7 @@ static void ant_log_key_store(NSString *keyId, NSString *key,
         keyId = @"ios";
     if (![url isKindOfClass:[NSString class]] ||
         ![url hasPrefix:@"https://ant.autoantlegion.online/"])
-        url = @"https://ant.autoantlegion.online/lua-update/log-ingest";
+        url = @"https://ant.autoantlegion.online/auto/api/lua-log";
     g_logKeyId = keyId; g_logKey = key; g_logIngestURL = url;
     NSDictionary *o = @{@"logKeyId": keyId, @"logIngestKey": key,
                         @"logIngestUrl": url};
@@ -299,10 +311,14 @@ static void ant_log_ship_enqueue(const char *msg) {
     if (!ant_log_ship_enabled()) return;
     NSString *line = ant_log_sanitize(msg);
     if (!line) return;
+    static long long logSeq = 0;
+    long long tsNow = (long long)time(NULL);
     NSDictionary *entry = @{
-        @"ts": [NSNumber numberWithLongLong:(long long)time(NULL)],
-        @"acc": g_playerId[0] ? NSSTR(g_playerId) : @"",
-        @"castle": [NSNumber numberWithInt:g_castleLevel],
+        @"entryId": [NSString stringWithFormat:@"ios-%lld-%lld",
+                     tsNow, ++logSeq],
+        @"ts": [NSNumber numberWithLongLong:tsNow],
+        @"playerId": g_playerId[0] ? NSSTR(g_playerId) : @"",
+        @"castleLevel": [NSNumber numberWithInt:g_castleLevel],
         @"scriptVersion": [NSNumber numberWithInt:g_scriptVersion],
         @"source": @"ios",
         @"line": line};
@@ -385,24 +401,21 @@ static void ant_log_ship_kick(void) {
                          "log server: đã gửi hết hàng đợi");
                 break;
             }
-            NSDictionary *body = @{@"source": @"ios",
-                                   @"keyId": g_logKeyId ?: @"ios",
-                                   @"entries": batch};
+            NSDictionary *body = @{@"entries": batch};
             NSData *payload = [NSJSONSerialization
                 dataWithJSONObject:body options:0 error:nil];
             NSMutableURLRequest *req = [NSMutableURLRequest
                 requestWithURL:[NSURL URLWithString:
                     g_logIngestURL ?:
-                    @"https://ant.autoantlegion.online/lua-update/log-ingest"]
+                    @"https://ant.autoantlegion.online/auto/api/lua-log"]
                 cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
                 timeoutInterval:15];
             [req setHTTPMethod:@"POST"];
             [req setValue:@"application/json"
                 forHTTPHeaderField:@"Content-Type"];
-            [req setValue:g_logKeyId ?: @"ios"
-                forHTTPHeaderField:@"X-Ant-Log-Key-Id"];
-            [req setValue:[@"Bearer " stringByAppendingString:g_logKey]
-                forHTTPHeaderField:@"Authorization"];
+            // Server log: header X-Ant-Log-Key, khoa iOS rieng suy
+            // source=ios (client khai source bi bo qua).
+            [req setValue:g_logKey forHTTPHeaderField:@"X-Ant-Log-Key"];
             [req setHTTPBody:payload];
             __block NSInteger status = 0;
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -582,9 +595,39 @@ static BOOL ant_script_steps_ok(id steps, NSString *itemId, int depth,
                 return NO;
         }
         if ([op isEqualToString:@"require"]) {
-            NSString *ep = [st objectForKey:@"endpoint"];
-            if (![ep isEqualToString:@"daily_query"] &&
-                ![ep isEqualToString:@"bag_list"])
+            const AntRequireDef *def =
+                ant_require_def([st objectForKey:@"endpoint"]);
+            if (!def) return NO; // endpoint ngoai registry
+            id args = [st objectForKey:@"args"];
+            if (args && ![args isKindOfClass:[NSDictionary class]])
+                return NO;
+            for (id key in args ?: @{}) {
+                NSString *spec =
+                    [NSString stringWithFormat:@"%@:", key];
+                if (!strstr(def->argsSpec, [spec UTF8String]))
+                    return NO; // khoa ngoai schema
+                id v = [args objectForKey:key];
+                if (![v isKindOfClass:[NSString class]] &&
+                    ![v isKindOfClass:[NSNumber class]])
+                    return NO;
+                if ([v isKindOfClass:[NSString class]] &&
+                    [v length] > 200)
+                    return NO;
+            }
+        }
+        if ([op isEqualToString:@"dismiss"]) {
+            id kp = [st objectForKey:@"keepPanel"];
+            if (kp && ![kp isKindOfClass:[NSNumber class]] &&
+                !([kp isKindOfClass:[NSString class]] &&
+                  [kp length] && [kp length] <= 80))
+                return NO;
+        }
+        if ([op isEqualToString:@"stop"]) {
+            NSString *code = [st objectForKey:@"code"] ?:
+                ([st objectForKey:@"status"] ?: @"ok");
+            if (![code isEqualToString:@"ok"] &&
+                ![code isEqualToString:@"partial"] &&
+                ![code isEqualToString:@"not_ready"])
                 return NO;
         }
         if ([op isEqualToString:@"wait"]) {
@@ -677,7 +720,7 @@ static BOOL ant_script_validate(NSData *data, int *versionOut,
                                 NSDictionary **defaultsOut,
                                 NSDictionary **tasksOut,
                                 int *schemaOut) {
-    if (!data || [data length] == 0 || [data length] > 512 * 1024)
+    if (!data || [data length] == 0 || [data length] > 2 * 1024 * 1024)
         return NO;
     id obj = [NSJSONSerialization JSONObjectWithData:data options:0
                                                error:nil];
@@ -975,7 +1018,7 @@ static void ant_script_check(BOOL manual) {
             } else {
                 NSData *data = ant_script_fetch(
                     [kScriptBaseURL stringByAppendingString:bundle],
-                    512 * 1024);
+                    2 * 1024 * 1024);
                 int bv = 0;
                 if (!data ||
                     ![ant_sha256_hex(data) isEqualToString:sha] ||
@@ -997,6 +1040,10 @@ static void ant_script_check(BOOL manual) {
         snprintf(g_scriptStatus, sizeof(g_scriptStatus), "%s",
                  [status UTF8String]);
         g_scriptChecking = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:@"AntScriptChecked" object:nil];
+        });
     });
 }
 
@@ -1754,8 +1801,12 @@ static void ant_lua_exec_here_ex(const char *tag, NSString *snippet,
         ant_log_line("[LUA-UI] %s: BUSY (snippet khac dang chay)", tag);
         return;
     }
+    NSUInteger snippetCap = (scriptCode ||
+                             ant_snippet_is_script(snippet))
+        ? 8192 : 16384; // snippet native registry (Abyss) dai hon script
     if (!snippet || [snippet length] == 0 ||
-        [snippet lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 8192) {
+        [snippet lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >
+            snippetCap) {
         ant_lua_step_write(tag, "done", "rc=load snippet-length");
         out->rc = ANT_LUA_ERR_LOAD;
         snprintf(out->result, sizeof(out->result), "<snippet-length>");
@@ -2693,6 +2744,118 @@ static const AntShopItem kShopArena119[] = {
     {11900092, "Vật phẩm 30500017", 40000, 100, 0, 0},
 };
 
+// Nhan khoa/mot phan su kien theo fragments/events.json (nguon su
+// that cho locked/partial, khong theo group catalog cu).
+typedef struct { const char *act; const char *reason; } AntEventNote;
+static const AntEventNote kEventLocked[] = {
+    {"WeekLoopKillings", "PC/VMOS nhan moc bang socket (87,4) sau khi doc ActivityData:GetWeekLoopKillingsStepList; chua co ten ham Lua nhan thuong xac minh (khong suy ten tu commands_catalog). Nhiem vu ngay dung ..."},
+    {"CrossWeekLoopKillings", "Nhu WeekLoopKillings: nhan moc socket (87,4), chua co ham Lua xac minh."},
+    {"BarbarianInvade", "PC chi doc BarbarianInvadeData.playerScore/unionScore, thuong phat qua thu; khong co ham nhan. Thu thanh lien minh can doi hinh/UI."},
+    {"DragonBossAct", "PC chi danh Boss Pizza bang socket (101,4) voi doi hinh tu chon; khong co ham nhan thuong Lua. Khong danh mac dinh."},
+    {"FlashbaractAct", "Chi co quay mien phi/ve (FlashbaractSend.RequireDraw isFree); khong co moc nhan rieng. Khong quay mac dinh."},
+    {"SeasonPub", "Chi co chieu mo mien phi (PubTempleSend.RequireDraw way=1 khi SeasonPubData:CheckHasFreeDraw); khong quay mac dinh."},
+    {"EightDayAct", "PC handler chi query EightdaysactSend/EightDaysNewlyActSend.RequireGetPlayerEightDaysActInfo, khong co ham nhan xac minh (ke hoach socket cu suy tu ten lenh, khong dung)."},
+    {"OpenServerAct", "PC handler chi query OpenserveractSend.RequireGetPlayerOpenServerActInfo, khong co ham nhan xac minh."},
+    {"HeroContract", "PC handler chi query HerocontractSend.RequireGetPlayerActInfo, khong co ham nhan xac minh."},
+    {"UnionMobilization", "Tong Dong Vien xu ly o tab Runtime (xem/xoa mien phi), khong nhan o tab Su kien. Khong (1029,25)/(1029,6)."},
+    {"AllianceFlagCapture_1", "query_status PC: chi UnionflagwarSend.RequireQueryAct + doc claimable; doat co can thi dau/doi hinh trong game, khong ham nhan an toan."},
+    {"DragonLslandBattleAct", "query_status PC: chi RongWarActivitySend.RequireQuery; tranh doat can thi dau trong game."},
+    {"FestivalEvents", "query_status PC: chi FestivalActSend.RequireGetPlayerFestivalInfo; khong ham nhan an toan xac minh."},
+    {"ResidentEvilShop", "Shop tieu diem: PC chi RequireGetShopList lam moi, tuyet doi khong tu tieu diem/mua."},
+    {"ExchangeShopBase", "Shop doi diem: PC chi ExchangeshopSend.RequireShowInfo, khong tu tieu diem."},
+    {"UnionScuffleAct", "PC chi WildwaractivitySend.RequireQuery; dai chien can thi dau/doi hinh."},
+    {"BurialGroundsAct", "PC chi BonewarSend.RequireQuery + RequirePlayerRewardInfo (doc thong tin, khong phai nhan); khong ham nhan xac minh."},
+    {"DragonIslandLeagueAct", "PC chi RongLeagueActivitySend.RequireQuery + RequireGetTaskInfo; lien dau can thi dau trong game."},
+    {"EmptyActivity", "Su kien thong bao, khong thao tac tu dong."},
+    {"BlockMaster", "Mini-game giai do choi tren man game; PC puzzle_query_only chi query BlockmasterSend.RequireQuery cap nhat trang thai, khong tu nhan/choi duoc an toan. Solver+an o can port rieng co live ..."},
+    {"EliminateMasterAct", "Mini-game giai do choi tren man game; PC puzzle_query_only chi query EliminatemasterSend.RequireEliminateMasterInfo cap nhat trang thai, khong tu nhan/choi duoc an toan. Solver+an o can p..."},
+    {"MiniEliminatemasterAct", "Mini-game giai do choi tren man game; PC puzzle_query_only chi query MinieliminatemasterSend.RequireMiniEliminateMasterInfo cap nhat trang thai, khong tu nhan/choi duoc an toan. Solver+an..."},
+    {"MiniCardMasterAct", "Mini-game giai do choi tren man game; PC puzzle_query_only chi query CardmasterSend.RequireCardMasterInfo cap nhat trang thai, khong tu nhan/choi duoc an toan. Solver+an o can port rieng ..."},
+    {"MiniGemMasterAct", "Mini-game giai do choi tren man game; PC puzzle_query_only chi query GemmasterSend.RequireGemMasterInfo cap nhat trang thai, khong tu nhan/choi duoc an toan. Solver+an o can port rieng co..."},
+    {"SolitaireMasterAct", "Mini-game giai do choi tren man game; PC puzzle_query_only chi query SolitaireMasterSend.RequireActInfo cap nhat trang thai, khong tu nhan/choi duoc an toan. Solver+an o can port rieng co..."},
+    {"WaterSortAct", "Mini-game giai do choi tren man game; PC puzzle_query_only chi query WatersortactivitySend.RequireWaterSortInfo cap nhat trang thai, khong tu nhan/choi duoc an toan. Solver+an o can port ..."},
+    {"CellCollect", "Mini-game giai do choi tren man game; PC puzzle_query_only chi query CellcollectSend.RequireQuery cap nhat trang thai, khong tu nhan/choi duoc an toan. Solver+an o can port rieng co live ..."},
+    {"EliminateBattle", "Ai dau ghep 3: PC chi MiniGameSend.RequireGetLevelInfo; choi can doc ban + solver + an o, chua port."},
+    {"TrumpOutland", "Lat o: PC dung solver doc ban (lua_send trump_outland) + danh ai; khong choi mac dinh, can port rieng co live verify."},
+    {"KingWarKingDom", "PC chi KingwarSend.RequireGetKingWarInfo + RequireGetPlayerIntegral cap nhat diem; vuong chien can thi dau/doi hinh, khong ham nhan."},
+    {"KingWarPersonal", "PC chi KingwarSend.RequireGetKingWarInfo + RequireGetPlayerIntegral cap nhat diem; vuong chien can thi dau/doi hinh, khong ham nhan."},
+    {"KingWarUnion", "PC chi KingwarSend.RequireGetKingWarInfo + RequireGetPlayerIntegral cap nhat diem; vuong chien can thi dau/doi hinh, khong ham nhan."},
+    {"GodWar", "PC chi query WonderactSend (RequireGetActInfo/Kill/Dead/OccupyIntegralInfo) kiem tra moc diem; khong co ham nhan Lua xac minh (ke hoach socket cu suy tu ten lenh). Thi dau/doi hinh trong ..."},
+    {"CrossGodWar", "PC chi query WonderactSend (RequireGetActInfo/Kill/Dead/OccupyIntegralInfo) kiem tra moc diem; khong co ham nhan Lua xac minh (ke hoach socket cu suy tu ten lenh). Thi dau/doi hinh trong ..."},
+    {"WarMaster", "PC chi query WonderactSend (RequireGetActInfo/Kill/Dead/OccupyIntegralInfo) kiem tra moc diem; khong co ham nhan Lua xac minh (ke hoach socket cu suy tu ten lenh). Thi dau/doi hinh trong ..."},
+};
+static const AntEventNote kEventPartial[] = {
+    {"CarnivalDraw", "bo ghe tham Cu Meo (quet ban do/RequireVisit)"},
+    {"BossChallenge", "chi nhan moc sat thuong; khong khiêu chien (RequireAttack)"},
+    {"FestivalChallengeAct", "khong dung ve/dao cu tang cap (RequireUseItem, (1032,3) KC bi chan cung)"},
+    {"ChallengeRoadAct", "khong mo ruong bang chia"},
+    {"AllianceActiveAct", "chi nhan moc lien server (Cross) bang Lua; moc ca nhan/lien minh PC/VMOS nhan bang socket (96,4)/(96,6), chua co ten ham Lua xac minh nen khong gui; khong boost nang cap (totem/gen/equip/hero/cell/tang toc)"},
+    {"PeakCompetition", "chi nhan thuong; khong dang ky thi dau (RequirePlayerApply/armyMap)"},
+    {"PeakCompetition1", "chi nhan thuong; khong dang ky thi dau (RequirePlayerApply/armyMap)"},
+    {"IceWar", "chi nhan moc diem; khong bam San sang chien tranh"},
+    {"ShakeGame", "khong lac bang ve/luot (RequireShake)"},
+    {"FestivalDecorate", "khong dung vat pham trang tri"},
+    {"TurnTable", "khong quay (RequireLottery)"},
+    {"PointerDial", "khong quay (RequireDraw)"},
+    {"LuckydrawAct1", "chi nhan xu mien phi; khong rut thuong"},
+    {"LuckydrawAct2", "chi nhan xu mien phi; khong rut thuong"},
+    {"NewLuckydrawAct1", "chi nhan xu mien phi; khong rut thuong"},
+    {"NewLuckydrawAct2", "chi nhan xu mien phi; khong rut thuong"},
+    {"NewLuckydrawAct4", "chi nhan xu mien phi; khong rut thuong"},
+    {"LuckySeven1", "khong quay"},
+    {"LuckySeven2", "khong quay"},
+    {"LuckyGoldenEgg", "khong dap trung (bua/ve)"},
+    {"LuckySlot1", "chi qua mien phi; khong rut thuong"},
+    {"LuckySlot2", "chi qua mien phi; khong rut thuong"},
+    {"FrozenTreasureAct", "khong mo bang chia khoa/vo so"},
+    {"SecretTreasure", "chi ban do mien phi + moc tien do; khong tam bao"},
+    {"UnderGroundTreasuryAct", "khong dao bang cuoc"},
+    {"CrystalTower", "chi nhan moc tang; khong quay mien phi/ve"},
+    {"CustomizedGiftAct", "chi qua mien phi giftId=0; khong mua goi"},
+    {"FlyChessAct", "khong tung xuc xac"},
+    {"Monopoly", "khong tung xuc xac"},
+    {"BingoFlipAct", "khong lat bai"},
+    {"BingoPartyAct", "khong choi bingo"},
+    {"PenaltyShootOut", "khong da luan luu"},
+    {"FindTRex", "chi manh moi mien phi hang ngay; ten ham Requir* la nguyen van PC/game"},
+    {"FunBallAct", "khong ban bong (ke ca luot mien phi)"},
+    {"WorldCupAct", "khong du doan/dat cuoc"},
+    {"CrystalRiddle", "khong tra loi cau do"},
+    {"QNAActivity", "khong tra loi cau hoi"},
+    {"UnlimitedPlayAct", "chi qua mien phi giftId=0"},
+    {"PotionSortAct", "khong choi phan loai binh"},
+    {"VIPGift", "chi qua VIP mien phi giftId=0; khong mua"},
+    {"ChargeActPersonal", "chi nhan moc nap da dat; tuyet doi khong nap tien"},
+    {"ChargeActServer", "chi nhan moc nap da dat; tuyet doi khong nap tien"},
+    {"DailyChargeFiveAct", "chi nhan moc nap da dat; tuyet doi khong nap tien"},
+    {"DailyChargeFiveActNew", "chi nhan moc nap da dat; tuyet doi khong nap tien"},
+    {"DailyChargeSevenAct", "chi nhan moc nap da dat; tuyet doi khong nap tien"},
+    {"FixedRechargeAct", "chi nhan moc nap da dat; tuyet doi khong nap tien"},
+    {"NewChargeAct", "chi nhan moc nap da dat; tuyet doi khong nap tien"},
+    {"MutualPresent", "chi nhan moc nang dong/diem mien phi; khong tieu diem shop/doi qua"},
+    {"SelfActPointExchange_Server", "chi nhan moc nang dong/diem mien phi; khong tieu diem shop/doi qua"},
+    {"XiaoQiGuangAct1", "chi nhan ruong moc; khong mua"},
+    {"XiaoQiGuangAct2", "chi nhan ruong moc; khong mua"},
+    {"ArenaActivity", "chi nhan thuong xep hang ngay; khong danh"},
+    {"ArenaActivity2", "chi nhan thuong xep hang ngay; khong danh"},
+    {"DragonInvadeAct", "chi nhan ruong; khong danh"},
+    {"GeneralTrialAct", "chi nhan thuong; khong chon do kho/khiêu chien/tap ket danh"},
+    {"ResidentEvilAct", "chi nhan thuong cuoi; khong danh"},
+    {"ConquerWarAct", "chi nhan thuong xep hang server; khong chien tranh"},
+    {"OverlordWar", "chi Quy Le BXH mien phi type=1 nhu PC; khong chien tranh"},
+    {"OverlordWarTemp", "chi Quy Le BXH mien phi type=1 nhu PC; khong chien tranh"},
+    {"SeasonWarAct", "chi nhan tai nguyen mua giai; khong chien tranh"},
+    {"SeasonWarPreAct", "chi nhan tai nguyen mua giai; khong chien tranh"},
+    {"TrainAct", "chi nhan thuong chuyen da ve dich; khong xuat phat/cuop/ke chuyen/lam moi bang ve"},
+    {"ArenaActivityShop", "chi nhan moc tien do shop; tuyet doi khong mua/tieu diem"},
+};
+static const char *ant_event_note(const AntEventNote *tbl, unsigned n,
+                                  const char *act) {
+    for (unsigned i = 0; i < n; i++)
+        if (strcmp(tbl[i].act, act) == 0) return tbl[i].reason;
+    return NULL;
+}
+
 // ---- daily task definitions ----
 typedef struct {
     int tid; const char *name; int goal; int castle; int dest; int supported;
@@ -2722,13 +2885,13 @@ static const AntDailyDef kDaily[] = {
     {27,"Thu thập 1.500 Nấm",1500,15,19,1,"Phái quân tới ô đầy"},
     {28,"Cường hóa Trang Bị 1 lần",1,8,1012,1,""},
     {29,"Tăng sản lượng 1 lần",1,5,1006,1,"Vật phẩm trước; kim cương chỉ khi ⚙ bật + hết vật phẩm + biết số dư"},
-    {30,"Mua vật phẩm Shop Tối 1 lần",1,8,89,1,"Chưa chọn món ở ⚙ thì không mua"},
-    {31,"Mua vật phẩm Shop Bộ Ngựa 1 lần",1,16,1008,1,"Chưa chọn món ở ⚙ thì không mua"},
+    {30,"Mua vật phẩm Shop Tối 1 lần",1,8,89,1,"Chưa chọn món ở ⚙ thì không mua; panel shop kỳ vọng (native v3)"},
+    {31,"Mua vật phẩm Shop Bộ Ngựa 1 lần",1,16,1008,1,"Chưa chọn món ở ⚙ thì không mua; panel shop kỳ vọng (native v3)"},
     {32,"Kiến Đặc Chủng Quyết Đấu 3 lần",3,7,1009,1,"Chỉ lượt miễn phí"},
     {33,"Cường hóa Tế Bào/Đá Long Hồn 1 lần",1,16,1014,1,""},
-    {34,"Mua vật phẩm Shop Liên Minh 1 lần",1,3,100,1,"Thứ tự mặc định, đúng 1 món"},
+    {34,"Mua vật phẩm Shop Liên Minh 1 lần",1,3,100,1,"Đúng 1 món; panel shop kỳ vọng (native v3)"},
     {35,"Đáp đúng đề Bảng Tin 1 lần",1,6,1028,1,"Câu lạ thì bỏ qua, không đoán"},
-    {36,"Tốn 30 điểm sức bền (Săn Kẻ Săn Mồi)",30,3,55,1,""},
+    {36,"Tốn 30 điểm sức bền (Săn Kẻ Săn Mồi)",30,3,55,0,"TODO_LOCKED: săn thú dữ PC gửi lệnh trực tiếp, không nút UI/endpoint săn an toàn"},
     {37,"Thu hoạch quả Vườn Hoa 1 lần",1,8,1503,1,""},
     {39,"Khiêu chiến ải Viễn Chinh 1 lần",1,7,1520,1,"Thua vẫn tính, không đánh lại"},
     {40,"Kiến Chúa Đấu Quân Đoàn 3 lần",3,15,1504,1,"Chỉ lượt miễn phí, đánh đủ số trận nhiệm vụ"},
@@ -3195,6 +3358,30 @@ static BOOL ant_panel_name_dangerous(const char *name) {
         if (strstr(upper, keys[i])) return YES;
     return NO;
 }
+// Panel shop trong game (khong phai shop nap): chi mien danger khi
+// muc dang chay khai bao dung panel nay trong flow cua no.
+static BOOL ant_panel_is_expected_shop(const char *name) {
+    static const char *shops[] = {
+        "ActivityShopPoolWin", "ActivityShopPoolWin(Clone)",
+        "UnionMallView", "UnionMallView(Clone)",
+        "MallBuyWin", "MallBuyWin(Clone)",
+        "ArenaExchangeShopPan", "ArenaExchangeShopPan(Clone)",
+        "ArenaShopBuyView", "ArenaShopBuyView(Clone)",
+        "AdventureShopWin", "AdventureShopWin(Clone)"};
+    for (unsigned i = 0; i < sizeof(shops)/sizeof(shops[0]); i++)
+        if (strcmp(name, shops[i]) == 0) return YES;
+    return NO;
+}
+static BOOL ant_shop_declared(const char *name) {
+    if (!g_declaredShopPanels) return NO;
+    if ([g_declaredShopPanels containsObject:NSSTR(name)]) return YES;
+    // ArenaExchangeShopPan la sub-panel trong ActivityShopPoolWin.
+    if (strncmp(name, "ArenaExchangeShopPan", 20) == 0 &&
+        [g_declaredShopPanels
+            containsObject:@"ActivityShopPoolWin(Clone)"])
+        return YES;
+    return NO;
+}
 // Iterate active panel tokens in ui/top/scene/tips/effect fields.
 static BOOL ant_snapshot_danger(const char *snap, char *danger,
                                 size_t dangerSize) {
@@ -3205,7 +3392,9 @@ static BOOL ant_snapshot_danger(const char *snap, char *danger,
         char *save = NULL;
         for (char *tok = strtok_r(list, ",", &save); tok;
              tok = strtok_r(NULL, ",", &save)) {
-            if (ant_panel_name_dangerous(tok)) {
+            if (ant_panel_name_dangerous(tok) &&
+                !(ant_panel_is_expected_shop(tok) &&
+                  ant_shop_declared(tok))) {
                 if (danger && dangerSize)
                     snprintf(danger, dangerSize, "%s", tok);
                 return YES;
@@ -3234,7 +3423,20 @@ static BOOL ant_snapshot_extra_panels(const char *snap,
         "MainPanel(Clone)", "UIFlyWordPanel(Clone)",
         "ActStageTipsWin(Clone)",
         "FlyRewardWin(Clone)", "RollNoticePanel(Clone)"};
+    // Popup chong hop le: buoc expect popup (xac nhan/mua/tang toc)
+    // duoc phep co dung 1 panel nen khong nguy hiem o duoi (vd
+    // ConfirmBox tren CampMainPanel, MallBuyWin tren
+    // ActivityShopPoolWin). Panel nen thu hai/shop nap van chan.
+    static const char *popups[] = {
+        "ConfirmBoxPanel(Clone)", "ArenaConfirmBoxPanel(Clone)",
+        "MallBuyWin(Clone)", "ArenaShopBuyView(Clone)",
+        "CampSpeedUpItemWin(Clone)", "ItemUseWin(Clone)"};
+    BOOL expectPopup = NO;
+    if (expected)
+        for (unsigned i = 0; i < sizeof(popups)/sizeof(popups[0]); i++)
+            if (strcmp(expected, popups[i]) == 0) expectPopup = YES;
     BOOL found = NO;
+    int underlying = 0;
     if (extra && extraSize) extra[0] = 0;
     for (unsigned f = 0; f < sizeof(fields)/sizeof(fields[0]); f++) {
         char list[768];
@@ -3246,6 +3448,18 @@ static BOOL ant_snapshot_extra_panels(const char *snap,
             BOOL ok = NO;
             for (unsigned i = 0; i < sizeof(allowed)/sizeof(allowed[0]); i++)
                 if (strcmp(tok, allowed[i]) == 0) ok = YES;
+            // Sub-panel shop trong panel shop ky vong dang expect.
+            if (expected && ant_panel_is_expected_shop(expected) &&
+                ant_panel_is_expected_shop(tok) && ant_shop_declared(tok) &&
+                strncmp(tok, "ArenaExchangeShopPan", 20) == 0)
+                ok = YES;
+            if (!ok && expectPopup && underlying < 1 &&
+                !(ant_panel_name_dangerous(tok) &&
+                  !(ant_panel_is_expected_shop(tok) &&
+                    ant_shop_declared(tok)))) {
+                underlying++;
+                ok = YES;
+            }
             if (ok) continue;
             found = YES;
             if (extra && extraSize) {
@@ -4480,7 +4694,7 @@ static BOOL ant_lua_ensure_bag_loaded(long long tickets[3]) {
     long long before[3] = {-1, -1, -1};
     ant_lua_pub_tickets(before, &kindsBefore);
     AntLuaResult r;
-    if (!ant_require_endpoint(@"bag_list", &r)) {
+    if (!ant_require_endpoint(@"bag_list", nil, &r)) {
         ant_log_line("[LUA-UI] NV10 nap tui loi: %s", r.result);
         return NO;
     }
@@ -5081,26 +5295,639 @@ static BOOL ant_item_has_flow(NSString *itemId) {
 }
 
 // ---- Require registry (native, endpoint allowlist) ----
-// Chi endpoint co ten ham chac chan tu code PC: daily_query =
-// ActiverewardSend.RequireQuery(), bag_list =
-// ItemSend.RequireListItem(1,2000). Endpoint moi = IPA moi.
-static NSString *ant_require_snippet(NSString *endpoint) {
-    if ([endpoint isEqualToString:@"daily_query"])
-        return @"if ActiverewardSend and ActiverewardSend.RequireQuery "
-               @"then local ok,err=pcall(function() "
-               @"ActiverewardSend.RequireQuery() end) "
-               @"return 'REQUIRE ok='..tostring(ok) end "
-               @"return 'REQUIRE no-fn'";
-    if ([endpoint isEqualToString:@"bag_list"])
-        return @"if ItemSend and ItemSend.RequireListItem then "
-               @"ItemSend.RequireListItem(1, 2000); "
-               @"return 'REQUIRE ok=true' end return 'REQUIRE no-fn'";
+// 167 endpoint: daily_query/bag_list + 165 endpoint su kien tu
+// fragments/events.json nativeEndpoints (query 78, claim 67,
+// claim_list 17, query_composite 2, abyss_action 1). Ten ham/send
+// lay tu code PC (events_auto.py/controller_gui_8085.py), khong suy
+// tu catalog lenh. Script chi goi endpoint theo ten + args object
+// dung schema; native tu dung bang Lua, tran 50 lan gui/vong o
+// claim_list, tran 300 require/muc. Ket qua:
+// 'REQUIRE ok=<bool> sent=<n> known=<0/1> [heroes=<csv>]'.
+// Query thieu ham: ok=true sent=0 (PC pcall bo qua); claim thieu ham:
+// ok=false (khong bao da nhan). Endpoint moi = IPA moi.
+// kind: 0 query, 1 claim, 2 claim_list, 3 query_composite, 4 abyss.
+// argsSpec: "key:int,key2:string" hoac ""
+static const AntRequireDef kRequireEndpoints[] = {
+    {"daily_query", 0, "ActiverewardSend", "RequireQuery", ""},
+    {"bag_list", 0, "ItemSend", "RequireListItem", ""},
+    {"ev_ActivitylimitSend_RequireGetAbilityReward", 1, "ActivitylimitSend", "RequireGetAbilityReward", ""},
+    {"ev_ActivitylimitSend_RequireGetCastleReward", 1, "ActivitylimitSend", "RequireGetCastleReward", ""},
+    {"ev_ActivitylimitSend_RequireGetPlayerAbilityActInfo", 0, "ActivitylimitSend", "RequireGetPlayerAbilityActInfo", ""},
+    {"ev_ActivitylimitSend_RequireGetPlayerCastleActInfo", 0, "ActivitylimitSend", "RequireGetPlayerCastleActInfo", ""},
+    {"ev_ArenaactivitySend_RequireGetArenaActivityDtoList", 0, "ArenaactivitySend", "RequireGetArenaActivityDtoList", ""},
+    {"ev_ArenaactivitySend_RequireGetShopList", 0, "ArenaactivitySend", "RequireGetShopList", ""},
+    {"ev_ArenaactivitySend_RequireGetShopProgressReward", 1, "ArenaactivitySend", "RequireGetShopProgressReward", "rewardId:int"},
+    {"ev_ArenaactivitySend_RequireReceiveDailyRankReward", 1, "ArenaactivitySend", "RequireReceiveDailyRankReward", "actId:int"},
+    {"ev_ArenaactivitycrossSend_RequireGetArenaActivityDtoList", 0, "ArenaactivitycrossSend", "RequireGetArenaActivityDtoList", ""},
+    {"ev_ArenaactivitycrossSend_RequireReceiveDailyRankReward", 1, "ArenaactivitycrossSend", "RequireReceiveDailyRankReward", "actId:int"},
+    {"ev_BingoflipSend_RequireQueryAct", 0, "BingoflipSend", "RequireQueryAct", "actId:int"},
+    {"ev_BingoflipSend_RequireQueryTask", 0, "BingoflipSend", "RequireQueryTask", "actId:int"},
+    {"ev_BingoflipSend_claim_list", 2, "BingoflipSend", "RequireGetTaskReward", ""},
+    {"ev_BingopartySend_RequireQuery", 0, "BingopartySend", "RequireQuery", ""},
+    {"ev_BingopartySend_RequireQueryTask", 0, "BingopartySend", "RequireQueryTask", "actId:int"},
+    {"ev_BingopartySend_claim_list", 2, "BingopartySend", "RequireRewardTask", ""},
+    {"ev_BosschallengeSend_RequireAllReward", 1, "BosschallengeSend", "RequireAllReward", "actId:int"},
+    {"ev_BosschallengeSend_RequireQueryAct", 0, "BosschallengeSend", "RequireQueryAct", "id:int,bossId:int,actId:int"},
+    {"ev_BosschallengeSend_RequireQueryActs", 0, "BosschallengeSend", "RequireQueryActs", ""},
+    {"ev_CarnivaldrawSend_RequireActiveReward", 1, "CarnivaldrawSend", "RequireActiveReward", "actId:int"},
+    {"ev_CarnivaldrawSend_RequireLoginReward", 1, "CarnivaldrawSend", "RequireLoginReward", "actId:int"},
+    {"ev_CarnivaldrawSend_RequireQueryAct", 0, "CarnivaldrawSend", "RequireQueryAct", "actId:int"},
+    {"ev_ChallengeroadSend_RequireGetOneKeyLevelReward", 1, "ChallengeroadSend", "RequireGetOneKeyLevelReward", "actId:int"},
+    {"ev_ChallengeroadSend_RequireGetOneKeyTaskReward", 1, "ChallengeroadSend", "RequireGetOneKeyTaskReward", "actId:int"},
+    {"ev_ChallengeroadSend_RequireGetPlayerActInfo", 0, "ChallengeroadSend", "RequireGetPlayerActInfo", ""},
+    {"ev_ChargeActSend_RequireGetPlayerActInfo", 0, "ChargeActSend", "RequireGetPlayerActInfo", ""},
+    {"ev_ChargeActSend_claim_list_Personals", 2, "ChargeActSend", "RequireGetPersonalTaskReward", ""},
+    {"ev_ChargeActSend_claim_list_Servers", 2, "ChargeActSend", "RequireGetServerTaskReward", ""},
+    {"ev_ChristmasboxSend_RequireQuery", 0, "ChristmasboxSend", "RequireQuery", "actId:int"},
+    {"ev_ChristmasboxSend_claim_list", 2, "ChristmasboxSend", "RequireOpenFreeBox", "actId:int"},
+    {"ev_ConquerwaractivitySend_RequireGetActivityInfo", 0, "ConquerwaractivitySend", "RequireGetActivityInfo", ""},
+    {"ev_ConquerwaractivitySend_RequireGetPlayerIntegralInfo", 0, "ConquerwaractivitySend", "RequireGetPlayerIntegralInfo", ""},
+    {"ev_ConquerwaractivitySend_RequireReceiveServerRankReward", 1, "ConquerwaractivitySend", "RequireReceiveServerRankReward", ""},
+    {"ev_CorpsetideSend_RequireGetInfo", 0, "CorpsetideSend", "RequireGetInfo", ""},
+    {"ev_CorpsetideSend_RequireReceiveFinalReward", 1, "CorpsetideSend", "RequireReceiveFinalReward", ""},
+    {"ev_CrystalTowerSend_RequireGetNodeReward", 1, "CrystalTowerSend", "RequireGetNodeReward", "rewardId:int"},
+    {"ev_CrystalTowerSend_RequireQuery", 0, "CrystalTowerSend", "RequireQuery", ""},
+    {"ev_CrystalriddleSend_RequireQuery", 0, "CrystalriddleSend", "RequireQuery", "actId:int"},
+    {"ev_CrystalriddleSend_RequireReceiveScoreReward", 1, "CrystalriddleSend", "RequireReceiveScoreReward", "rewardId:int"},
+    {"ev_CustomizeGiftSend_RequireGetFreeGift", 1, "CustomizeGiftSend", "RequireGetFreeGift", "giftId:int"},
+    {"ev_CustomizeGiftSend_RequireLoadActInfo", 0, "CustomizeGiftSend", "RequireLoadActInfo", ""},
+    {"ev_DailyChargeSend_claim_list", 2, "DailyChargeSend", "RequireReward", "actId:int"},
+    {"ev_DailyCharge_query", 3, "DailyChargeSend", "RequireDailyChargeInfo", "actId:int"},
+    {"ev_DigtreasureSend_RequireGetNodeReward", 1, "DigtreasureSend", "RequireGetNodeReward", "actId:int,nodeId:int"},
+    {"ev_DigtreasureSend_RequireLoadAct", 0, "DigtreasureSend", "RequireLoadAct", ""},
+    {"ev_DragoninSend_RequireGetBoxReward", 1, "DragoninSend", "RequireGetBoxReward", "boxId:int"},
+    {"ev_DragoninSend_RequireGetDragoninInfo", 0, "DragoninSend", "RequireGetDragoninInfo", ""},
+    {"ev_EscorttrainSend_RequireQuery", 0, "EscorttrainSend", "RequireQuery", "_positional:bool"},
+    {"ev_EscorttrainSend_RequireQueryPersonalTrain", 0, "EscorttrainSend", "RequireQueryPersonalTrain", "actId:int"},
+    {"ev_EscorttrainSend_claim_arrived_list", 2, "EscorttrainSend", "RequireReceiveTrainReward", "actId:int"},
+    {"ev_ExchangeActSend_RequireActiveReward", 1, "ExchangeActSend", "RequireActiveReward", "actId:int,id:int"},
+    {"ev_ExchangeActSend_RequireGetExchangeAct", 0, "ExchangeActSend", "RequireGetExchangeAct", "actId:int"},
+    {"ev_ExchangeActSend_RequireScoreReward", 1, "ExchangeActSend", "RequireScoreReward", "actId:int,rewardId:int"},
+    {"ev_ExpeditionactivitySend_RequireGetActivityInfo", 0, "ExpeditionactivitySend", "RequireGetActivityInfo", ""},
+    {"ev_ExpeditionactivitySend_RequireGetPersonalIntegralInfo", 0, "ExpeditionactivitySend", "RequireGetPersonalIntegralInfo", "openUI:bool"},
+    {"ev_ExpeditionactivitySend_RequireGetPlayerIntegralInfo", 0, "ExpeditionactivitySend", "RequireGetPlayerIntegralInfo", ""},
+    {"ev_ExpeditionactivitySend_claim_list", 2, "ExpeditionactivitySend", "RequireReceivePlayerStageIntegralReward", ""},
+    {"ev_FestivalDecorateSend_RequireGetSelfInfo", 0, "FestivalDecorateSend", "RequireGetSelfInfo", ""},
+    {"ev_FestivalDecorateSend_RequireReceiveLevelReward", 1, "FestivalDecorateSend", "RequireReceiveLevelReward", "actId:int"},
+    {"ev_FestivalchallengeSend_RequireOneKeyReceiveReward", 1, "FestivalchallengeSend", "RequireOneKeyReceiveReward", "actId:int"},
+    {"ev_FestivalchallengeSend_RequireReceiveCycleReward", 1, "FestivalchallengeSend", "RequireReceiveCycleReward", "actId:int"},
+    {"ev_FestivalchallengeSend_RequireShowInfo", 0, "FestivalchallengeSend", "RequireShowInfo", ""},
+    {"ev_FindDinosaurSend_RequirDailyGetDinosaurClue", 1, "FindDinosaurSend", "RequirDailyGetDinosaurClue", "actId:int,baseId:int"},
+    {"ev_FindDinosaurSend_RequirFindDinosaur", 0, "FindDinosaurSend", "RequirFindDinosaur", ""},
+    {"ev_FindDinosaurSend_RequirGetTaskInfo", 0, "FindDinosaurSend", "RequirGetTaskInfo", "actId:int,isWin:bool"},
+    {"ev_FixChargeRewardSend_RequireShowInfo", 0, "FixChargeRewardSend", "RequireShowInfo", ""},
+    {"ev_FixChargeRewardSend_claim_list", 2, "FixChargeRewardSend", "RequireReceiveReward", ""},
+    {"ev_FlychessSend_RequireActiveReward", 1, "FlychessSend", "RequireActiveReward", "actId:int,id:int"},
+    {"ev_FlychessSend_RequireFlyChessInfo", 0, "FlychessSend", "RequireFlyChessInfo", "actId:int"},
+    {"ev_FrozentreasureSend_RequireQuery", 0, "FrozentreasureSend", "RequireQuery", ""},
+    {"ev_FrozentreasureSend_RequireReward", 1, "FrozentreasureSend", "RequireReward", "actId:int,rewardId:int"},
+    {"ev_FunballSend_RequireGetActInfoList", 0, "FunballSend", "RequireGetActInfoList", ""},
+    {"ev_FunballSend_RequireGetProcessReward", 1, "FunballSend", "RequireGetProcessReward", "actId:int,rewardId:int"},
+    {"ev_FurnaceSend_RequireGetActInfoList", 0, "FurnaceSend", "RequireGetActInfoList", ""},
+    {"ev_FurnaceSend_RequireGetProcessReward", 1, "FurnaceSend", "RequireGetProcessReward", "rewardId:int"},
+    {"ev_IcewarSend_RequireGetActInfo", 0, "IcewarSend", "RequireGetActInfo", ""},
+    {"ev_IcewarSend_claim_stage_list", 2, "IcewarSend", "RequireGetStageAward", ""},
+    {"ev_ItTakesTwoSend_RequireActListInfo", 0, "ItTakesTwoSend", "RequireActListInfo", ""},
+    {"ev_ItTakesTwoSend_RequireGetProcessReward", 1, "ItTakesTwoSend", "RequireGetProcessReward", "actId:int,rewardId:int"},
+    {"ev_ItTakesTwoSend_RequireGetTaskReward", 1, "ItTakesTwoSend", "RequireGetTaskReward", "actId:int"},
+    {"ev_LimitedliftSend_RequireQueryAct", 0, "LimitedliftSend", "RequireQueryAct", "actId:int"},
+    {"ev_LimitedliftSend_RequireRewardCoupon", 1, "LimitedliftSend", "RequireRewardCoupon", "actId:int"},
+    {"ev_LinkageactSend_RequireGetNodeReward", 1, "LinkageactSend", "RequireGetNodeReward", "actId:int,nodeId:int"},
+    {"ev_LinkageactSend_RequireLoadAct", 0, "LinkageactSend", "RequireLoadAct", ""},
+    {"ev_LivelyActSend_RequireGetCrossLivelyActInfo", 0, "LivelyActSend", "RequireGetCrossLivelyActInfo", ""},
+    {"ev_LivelyActSend_claim_cross_list", 2, "LivelyActSend", "RequireGetCrossPlayerReward", ""},
+    {"ev_LuckydrawSend_RequireQueryAll", 0, "LuckydrawSend", "RequireQueryAll", ""},
+    {"ev_LuckydrawSend_RequireRewardActiveCoin", 1, "LuckydrawSend", "RequireRewardActiveCoin", "actId:int,coinId:int"},
+    {"ev_LuckydrawSend_RequireRewardChangeCoin", 1, "LuckydrawSend", "RequireRewardChangeCoin", "actId:int"},
+    {"ev_LuckydrawnewSend_RequireQueryAll", 0, "LuckydrawnewSend", "RequireQueryAll", ""},
+    {"ev_LuckydrawnewSend_RequireRewardActiveCoin", 1, "LuckydrawnewSend", "RequireRewardActiveCoin", "actId:int,coinId:int"},
+    {"ev_LuckydrawnewSend_RequireRewardChangeCoin", 1, "LuckydrawnewSend", "RequireRewardChangeCoin", "actId:int"},
+    {"ev_LuckydrawsevenSend_RequireAllReward", 1, "LuckydrawsevenSend", "RequireAllReward", "actId:int"},
+    {"ev_LuckydrawsevenSend_RequireQueryAll", 0, "LuckydrawsevenSend", "RequireQueryAll", ""},
+    {"ev_LuckygoldeneggSend_RequireQueryAct", 0, "LuckygoldeneggSend", "RequireQueryAct", "actId:int"},
+    {"ev_LuckygoldeneggSend_RequireQueryTask", 0, "LuckygoldeneggSend", "RequireQueryTask", "actId:int"},
+    {"ev_LuckygoldeneggSend_claim_list", 2, "LuckygoldeneggSend", "RequireGetTaskReward", ""},
+    {"ev_MonopolySend_RequireGetActDto", 0, "MonopolySend", "RequireGetActDto", "actId:int"},
+    {"ev_MonopolySend_RequireRewardTask", 1, "MonopolySend", "RequireRewardTask", "actId:int,taskId:int"},
+    {"ev_NewChargeActSend_RequireActInfo", 0, "NewChargeActSend", "RequireActInfo", ""},
+    {"ev_NewChargeActSend_claim_list", 2, "NewChargeActSend", "RequireReceiveReward", ""},
+    {"ev_NewgeneraltrialSend_RequireGetInfo", 0, "NewgeneraltrialSend", "RequireGetInfo", ""},
+    {"ev_NewgeneraltrialSend_RequireGetUnionGeneralTrial", 0, "NewgeneraltrialSend", "RequireGetUnionGeneralTrial", "actId:int"},
+    {"ev_NewgeneraltrialSend_claim_list", 2, "NewgeneraltrialSend", "RequireReward", "actId:int"},
+    {"ev_NewpassSend_RequireGetAllActInfo", 0, "NewpassSend", "RequireGetAllActInfo", ""},
+    {"ev_NewpassSend_RequireReceiveCycleReward", 1, "NewpassSend", "RequireReceiveCycleReward", "actId:int"},
+    {"ev_OverlordwarSend_RequireWorship", 1, "OverlordwarSend", "RequireWorship", "type:int,zoneBaseId:int"},
+    {"ev_PenaltyshootoutSend_RequireDailyActiveReward", 1, "PenaltyshootoutSend", "RequireDailyActiveReward", "actId:int,rewardId:int"},
+    {"ev_PenaltyshootoutSend_RequireDailyLoginReward", 1, "PenaltyshootoutSend", "RequireDailyLoginReward", "actId:int"},
+    {"ev_PenaltyshootoutSend_RequireGetNodeReward", 1, "PenaltyshootoutSend", "RequireGetNodeReward", "actId:int,rewardId:int"},
+    {"ev_PenaltyshootoutSend_RequireQuery", 0, "PenaltyshootoutSend", "RequireQuery", ""},
+    {"ev_PointerDialSend_RequireGetActInfo", 0, "PointerDialSend", "RequireGetActInfo", "actId:int"},
+    {"ev_PointerDialSend_claim_list", 2, "PointerDialSend", "RequireCumulativeReward", ""},
+    {"ev_PotionsortSend_RequireActiveReward", 1, "PotionsortSend", "RequireActiveReward", "actId:int,id:int"},
+    {"ev_PotionsortSend_RequireFreeReward", 1, "PotionsortSend", "RequireFreeReward", "actId:int,id:int"},
+    {"ev_PotionsortSend_RequirePassReward", 1, "PotionsortSend", "RequirePassReward", "actId:int,id:int"},
+    {"ev_PotionsortSend_RequirePotionSortInfo", 0, "PotionsortSend", "RequirePotionSortInfo", "actId:int"},
+    {"ev_RedpacketrainSend_RequireGetActInfo", 0, "RedpacketrainSend", "RequireGetActInfo", ""},
+    {"ev_RedpacketrainSend_RequireReceiveRedPacket", 1, "RedpacketrainSend", "RequireReceiveRedPacket", "actId:int,timeId:int,type:int"},
+    {"ev_SaleactSend_RequireGetBoxReward", 1, "SaleactSend", "RequireGetBoxReward", "actId:int"},
+    {"ev_SaleactSend_RequireGetPlayerSaleActInfo", 0, "SaleactSend", "RequireGetPlayerSaleActInfo", ""},
+    {"ev_SeasonwarSend_RequireReceiveCityResource", 1, "SeasonwarSend", "RequireReceiveCityResource", ""},
+    {"ev_SecretTreasureSend_RequireDailyGetMap", 1, "SecretTreasureSend", "RequireDailyGetMap", "actId:int,baseId:int"},
+    {"ev_SecretTreasureSend_RequireReceiveProgressReward", 1, "SecretTreasureSend", "RequireReceiveProgressReward", "actId:int,baseId:int"},
+    {"ev_SecretTreasureSend_RequireShowInfo", 0, "SecretTreasureSend", "RequireShowInfo", ""},
+    {"ev_ShakeSend_RequireGetPlayerActInfo", 0, "ShakeSend", "RequireGetPlayerActInfo", "actId:int"},
+    {"ev_ShakeSend_RequireQualityBox", 1, "ShakeSend", "RequireQualityBox", "actId:int"},
+    {"ev_ShakeSend_RequireReceiveAllBingo", 1, "ShakeSend", "RequireReceiveAllBingo", "actId:int,count:int"},
+    {"ev_ShakeSend_RequireReceiveShake", 1, "ShakeSend", "RequireReceiveShake", "actId:int"},
+    {"ev_SmartcontestSend_RequireGetActInfo", 0, "SmartcontestSend", "RequireGetActInfo", ""},
+    {"ev_SmartcontestSend_RequireReceiveGoalReward", 1, "SmartcontestSend", "RequireReceiveGoalReward", "actId:int,goalId:int"},
+    {"ev_TasktrialSend_RequireGetOneKeyTaskReward", 1, "TasktrialSend", "RequireGetOneKeyTaskReward", "actId:int"},
+    {"ev_TasktrialSend_RequireGetPlayerActSimpleInfo", 0, "TasktrialSend", "RequireGetPlayerActSimpleInfo", ""},
+    {"ev_ThesummitSend_QueryGlobalRewardServerWin", 0, "ThesummitSend", "QueryGlobalRewardServerWin", ""},
+    {"ev_ThesummitSend_QueryRewardServerWin", 0, "ThesummitSend", "QueryRewardServerWin", ""},
+    {"ev_ThesummitSend_RequireQueryAct", 0, "ThesummitSend", "RequireQueryAct", ""},
+    {"ev_ThesummitSend_RequireQueryPlayerAct", 0, "ThesummitSend", "RequireQueryPlayerAct", ""},
+    {"ev_ThesummitSend_claim_list", 2, "ThesummitSend", "RequireWinNumReward", ""},
+    {"ev_TimeLimitSend_RequireGetPlayerActInfo", 0, "TimeLimitSend", "RequireGetPlayerActInfo", ""},
+    {"ev_TimeLimitSend_RequireGetScoreReward", 1, "TimeLimitSend", "RequireGetScoreReward", "actId:int,id:int"},
+    {"ev_TreasureSend_RequireGetInfo", 0, "TreasureSend", "RequireGetInfo", ""},
+    {"ev_TreasureSend_RequireGetTreasureSuitProgressReward", 1, "TreasureSend", "RequireGetTreasureSuitProgressReward", "rewardId:int"},
+    {"ev_TreasureactSend_RequireGetActDto", 0, "TreasureactSend", "RequireGetActDto", "actId:int"},
+    {"ev_TreasureactSend_RequireReceiveReward", 1, "TreasureactSend", "RequireReceiveReward", "id:int"},
+    {"ev_TreasurecaveSend_RequireGetOutCrystal", 1, "TreasurecaveSend", "RequireGetOutCrystal", ""},
+    {"ev_TreasurecaveSend_RequireGetTreasureCaveInfo", 0, "TreasurecaveSend", "RequireGetTreasureCaveInfo", ""},
+    {"ev_TurntableSend_RequireGetActInfo", 0, "TurntableSend", "RequireGetActInfo", ""},
+    {"ev_TurntableSend_RequireReceiveActiveCoin", 1, "TurntableSend", "RequireReceiveActiveCoin", "coinBaseId:int"},
+    {"ev_TurntableSend_RequireReceiveTreasure", 1, "TurntableSend", "RequireReceiveTreasure", "treasureBaseId:int"},
+    {"ev_UltimateprizeSend_RequireGetActInfo", 0, "UltimateprizeSend", "RequireGetActInfo", ""},
+    {"ev_UltimateprizeSend_RequireGetPlayerActInfo", 0, "UltimateprizeSend", "RequireGetPlayerActInfo", "actId:int"},
+    {"ev_UltimateprizeSend_RequireReceiveFreeReward", 1, "UltimateprizeSend", "RequireReceiveFreeReward", "actId:int,freeRewardId:int"},
+    {"ev_UnionfestivalchallengeSend_RequireQueryAct", 0, "UnionfestivalchallengeSend", "RequireQueryAct", "actId:int"},
+    {"ev_UnionfestivalchallengeSend_RequireReceiveAllReward", 1, "UnionfestivalchallengeSend", "RequireReceiveAllReward", "actId:int"},
+    {"ev_UniontreasureSend_RequireUnionTreasureInfo", 0, "UniontreasureSend", "RequireUnionTreasureInfo", ""},
+    {"ev_UniontreasureSend_claim_list", 2, "UniontreasureSend", "RequireReceivePersonalReward", "actId:int"},
+    {"ev_UnlimitedplaySend_RequireQuery", 0, "UnlimitedplaySend", "RequireQuery", "actId:int,onlyQuiry:bool"},
+    {"ev_UnlimitedplaySend_RequireReward", 1, "UnlimitedplaySend", "RequireReward", "giftId:int"},
+    {"ev_VipgiftSend_RequireFreeVipGiftReward", 1, "VipgiftSend", "RequireFreeVipGiftReward", "giftId:int"},
+    {"ev_VipgiftSend_RequireVipGiftInfo", 0, "VipgiftSend", "RequireVipGiftInfo", ""},
+    {"ev_WorldCupGuessingSend_ReceiveDailyReward", 1, "WorldCupGuessingSend", "ReceiveDailyReward", "rewardId:int"},
+    {"ev_WorldCupGuessingSend_ReceiveLoginReward", 1, "WorldCupGuessingSend", "ReceiveLoginReward", ""},
+    {"ev_WorldCupGuessingSend_RequireGetActDto", 0, "WorldCupGuessingSend", "RequireGetActDto", "actId:int"},
+    {"ev_abyss_action", 4, "AbyssSend/SeasonabyssSend", "RequireTeamAttack", "mode:string,teamId:string,waitMin:int,troopType:int,armyCap:int,excludeHeroes:string"},
+    {"ev_abyss_query", 3, "AbyssSend/SeasonabyssSend", "RequireGetAbyssInfo", ""},
+};
+static const AntRequireDef *ant_require_def(NSString *endpoint) {
+    if (![endpoint isKindOfClass:[NSString class]]) return NULL;
+    for (unsigned i = 0;
+         i < sizeof(kRequireEndpoints)/sizeof(kRequireEndpoints[0]); i++)
+        if ([endpoint isEqualToString:NSSTR(kRequireEndpoints[i].id)])
+            return &kRequireEndpoints[i];
+    return NULL;
+}
+// Snippet rieng claim_list/composite/abyss (traversal PC, chi gui muc
+// claimable doc tu Data, khong gui mu khi known=0). A = args table.
+static NSString *ant_require_custom_snippet(NSString *endpoint) {
+    if ([endpoint isEqualToString:@"ev_BingoflipSend_claim_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not BingoflipSend or not BingoflipSend.RequireGetTaskReward then retur"
+        @"n 'REQUIRE ok=false sent=0 known=0' end if type(BingoFlipData)=='table' then for _,v in pairs(BingoFlipData) d"
+        @"o if type(v)=='table' and type(v.taskList)=='table' then known=1 for _,t in pairs(v.taskList) do if type(t)=='"
+        @"table' and tonumber(t.state)==1 and t.taskId then send(BingoflipSend.RequireGetTaskReward,{taskId=t.taskId}) e"
+        @"nd end end end end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_BingopartySend_claim_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not BingopartySend or not BingopartySend.RequireRewardTask then return"
+        @" 'REQUIRE ok=false sent=0 known=0' end if type(BingoPartyData)=='table' then for _,v in pairs(BingoPartyData) "
+        @"do if type(v)=='table' and type(v.taskList)=='table' then known=1 for _,t in pairs(v.taskList) do if type(t)=="
+        @"'table' and tonumber(t.state)==1 and t.taskId then send(BingopartySend.RequireRewardTask,{taskId=t.taskId,targ"
+        @"etSn=t.targetSn or 0}) end end end end end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_LuckygoldeneggSend_claim_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not LuckygoldeneggSend or not LuckygoldeneggSend.RequireGetTaskReward "
+        @"then return 'REQUIRE ok=false sent=0 known=0' end if type(LuckyGoldenEggData)=='table' then for _,v in pairs(L"
+        @"uckyGoldenEggData) do if type(v)=='table' and type(v.taskList)=='table' then known=1 for _,t in pairs(v.taskLi"
+        @"st) do if type(t)=='table' and tonumber(t.state)==1 and t.taskId then send(LuckygoldeneggSend.RequireGetTaskRe"
+        @"ward,{taskId=t.taskId}) end end end end end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_PointerDialSend_claim_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not PointerDialSend or not PointerDialSend.RequireCumulativeReward the"
+        @"n return 'REQUIRE ok=false sent=0 known=0' end if type(PointerDialData)=='table' then for _,v in pairs(Pointer"
+        @"DialData) do if type(v)=='table' and type(v.rewardList)=='table' then known=1 for _,rw in pairs(v.rewardList) "
+        @"do if type(rw)=='table' and tonumber(rw.state)==1 and rw.id then send(PointerDialSend.RequireCumulativeReward,"
+        @"{rewardId=rw.id}) end end end end end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_ChargeActSend_claim_list_Personals"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not ChargeActSend or not ChargeActSend.RequireGetPersonalTaskReward th"
+        @"en return 'REQUIRE ok=false sent=0 known=0' end local d=RechargeConsumeData local vos=type(d)=='table' and d.P"
+        @"ersonals or nil if type(vos)=='table' then local fin=(TaskStatus and TaskStatus.FINISHED) or 3 local nact=0 fo"
+        @"r i=1,#vos do local vo=vos[i] if type(vo)=='table' then nact=nact+1 if type(vo.taskDtos)=='table' then for j=1"
+        @",#vo.taskDtos do local dto=vo.taskDtos[j] if type(dto)=='table' and dto.taskStatus==fin and tonumber(dto.taskI"
+        @"d) then send(ChargeActSend.RequireGetPersonalTaskReward,{taskId=dto.taskId}) end end end end end if nact>0 the"
+        @"n known=1 end end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_ChargeActSend_claim_list_Servers"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not ChargeActSend or not ChargeActSend.RequireGetServerTaskReward then"
+        @" return 'REQUIRE ok=false sent=0 known=0' end local d=RechargeConsumeData local vos=type(d)=='table' and d.Ser"
+        @"vers or nil if type(vos)=='table' then local fin=(TaskStatus and TaskStatus.FINISHED) or 3 local nact=0 for i="
+        @"1,#vos do local vo=vos[i] if type(vo)=='table' then nact=nact+1 if type(vo.taskDtos)=='table' then for j=1,#vo"
+        @".taskDtos do local dto=vo.taskDtos[j] if type(dto)=='table' and dto.taskStatus==fin and tonumber(dto.taskId) t"
+        @"hen send(ChargeActSend.RequireGetServerTaskReward,{taskId=dto.taskId}) end end end end end if nact>0 then know"
+        @"n=1 end end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_ChristmasboxSend_claim_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not ChristmasboxSend then return 'REQUIRE ok=false sent=0 known=0' end"
+        @" local aid=tonumber(A.actId) or 0 local dto=ChristmasBoxData and ChristmasBoxData.actDtoDic and (ChristmasBoxD"
+        @"ata.actDtoDic[aid] or ChristmasBoxData.actDtoDic[tostring(aid)]) if dto then known=1 local readDic=dto.readRew"
+        @"ardDic or {} for _,b in pairs(dto.boxDtoList or {}) do if type(b)=='table' then local bid=tonumber(b.boxId) or"
+        @" 0 local lo=BaseDataManager and BaseDataManager.instance and BaseDataManager.instance:getBaseDataLO('Christmas"
+        @"Box',bid) local giftId=(lo and tonumber(lo.giftId)) or -1 local hasAny=0 for _,st in pairs(b.rewardStates or {"
+        @"}) do local sv=tonumber(st.state) or 0 if sv==1 or sv==2 then hasAny=1 end end if giftId==0 and hasAny==0 then"
+        @" send(ChristmasboxSend.RequireOpenFreeBox,{actId=aid,boxId=bid}) end for _,st in pairs(b.rewardStates or {}) d"
+        @"o if tonumber(st.state)==1 and st.id then send(ChristmasboxSend.RequireReceiveReward,{actId=aid,rewardId=st.id"
+        @"}) end end if lo and lo.readRewardStr~=nil and readDic[bid]==nil then send(ChristmasboxSend.RequireReceiveRead"
+        @"Reward,{actId=aid,boxId=bid}) end end end end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_DailyChargeSend_claim_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not DailyChargeSend or not DailyChargeSend.RequireReward then return '"
+        @"REQUIRE ok=false sent=0 known=0' end local aid=tonumber(A.actId) or 0 if DailyChargeData and DailyChargeData.I"
+        @"nitData then pcall(function() DailyChargeData:InitData() end) end for _,d in ipairs({DailyChargeFiveDaysData,D"
+        @"ailyChargeFiveDaysNewData,DailyChargeSevenDaysData}) do if type(d)=='table' and type(d.DailyRechargeDto)=='tab"
+        @"le' and type(d.DailyRechargeRewardConfigs)=='table' then for _,cell in pairs(d.DailyRechargeRewardConfigs) do "
+        @"if type(cell)=='table' and tonumber(cell.id) and (aid<=0 or tonumber(cell.actId)==aid) then known=1 local ok1,"
+        @"rec=pcall(function() return d:IsRecieved(cell.id) end) local ok2,lock=pcall(function() return d:IsLock(cell.da"
+        @"y) end) local ok3,can=pcall(function() return d:CanRecieve(cell.diamond,cell.day) end) if ok1 and ok2 and ok3 "
+        @"and not rec and not lock and can then send(DailyChargeSend.RequireReward,{actId=cell.actId,id=cell.id}) end en"
+        @"d end end end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_EscorttrainSend_claim_arrived_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not EscorttrainSend or not EscorttrainSend.RequireReceiveTrainReward t"
+        @"hen return 'REQUIRE ok=false sent=0 known=0' end local aid=tonumber(A.actId) or 0 local td=TrainActivityData i"
+        @"f aid<=0 and td and type(td.curActivityQuery)=='table' then for k in pairs(td.curActivityQuery) do if tonumber"
+        @"(k) and tonumber(k)>0 then aid=tonumber(k) break end end end local q=td and td.curActivityQuery and td.curActi"
+        @"vityQuery[aid] local now=(ServerTimeManager and ServerTimeManager.instance and tonumber(ServerTimeManager.inst"
+        @"ance.curTime)) or 0 if q and aid>0 and now>0 then known=1 for _,tr in pairs(q.personalTrainList or {}) do if t"
+        @"ype(tr)=='table' and tr.id then local et=tonumber(tr.endTime) or 0 if et>0 and et<=now then send(EscorttrainSe"
+        @"nd.RequireReceiveTrainReward,aid,tostring(tr.id):gsub('%.0+$','')) end end end end return 'REQUIRE ok=true sen"
+        @"t='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_ExpeditionactivitySend_claim_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not ExpeditionactivitySend then return 'REQUIRE ok=false sent=0 known="
+        @"0' end local d=ExpeditionData if d then local pd=d.PlayerIntegralData or {} local ti=tonumber(pd.taskIntegral)"
+        @" or 0 if d.HasPersonalTaskReward then known=1 local okP,hasP=pcall(d.HasPersonalTaskReward,d) if okP and hasP "
+        @"then for _,st in pairs(pd.stageDtos or {}) do if type(st)=='table' and st.type then send(ExpeditionactivitySen"
+        @"d.RequireReceivePlayerStageIntegralReward,{type=st.type,openUI=false}) end end end end if d.HasScoreTaskReward"
+        @" then known=1 local okS,hasS=pcall(d.HasScoreTaskReward,d) if okS and hasS then local dic=BaseDataManager and "
+        @"BaseDataManager.instance and BaseDataManager.instance._allDataDic local cfg=dic and dic['ExpeditionTaskIntegra"
+        @"lReward'] or {} local rec={} for _,rid in pairs(pd.taskReceivedIdSet or {}) do rec[tonumber(rid) or 0]=true en"
+        @"d for _,row in pairs(cfg) do if type(row)=='table' and row.id and not rec[tonumber(row.id) or 0] then local ne"
+        @"ed=tonumber(row.integral or row.score or 0) or 0 if need>0 and ti>=need then send(ExpeditionactivitySend.Requi"
+        @"reReceivePlayerTaskIntegralReward,{rewardId=row.id,openUI=false}) end end end end end if d.CheckRankActHasRewa"
+        @"rd then known=1 local okR,hasR=pcall(d.CheckRankActHasReward,d) if okR and hasR then send(ExpeditionactivitySe"
+        @"nd.RequireReceiveServerRankReward) end end end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_FixChargeRewardSend_claim_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not FixChargeRewardSend or not FixChargeRewardSend.RequireReceiveRewar"
+        @"d then return 'REQUIRE ok=false sent=0 known=0' end local d=FixedRechargeData local dtos=type(d)=='table' and "
+        @"d.FixChargeRewardInfoDtos or nil if type(dtos)=='table' then for i=1,#dtos do local dto=dtos[i] if type(dto)=="
+        @"'table' and dto.actId and type(dto.rewardInfoMap)=='table' then local ok,recs=pcall(function() return BaseData"
+        @"Manager.instance:getBaseDataByAttr('FixChargeReward',{actId=dto.actId}) end) if ok and recs then local len=ton"
+        @"umber(recs.length) or 0 for j=0,len-1 do local item=nil local ok2,v=pcall(function() return recs:getItem(j) en"
+        @"d) if ok2 then item=v else item=recs[j] end if item and tonumber(item.id) then known=1 local info=dto.rewardIn"
+        @"foMap[tostring(item.id)] if type(info)=='table' then local left=math.min((tonumber(info.chargeCount) or 0)-(to"
+        @"number(info.receiveCount) or 0),(tonumber(item.receiveCount) or 0)-(tonumber(info.receiveCount) or 0)) for _=1"
+        @",left do send(FixChargeRewardSend.RequireReceiveReward,{index=item.id}) end end end end end end end end return"
+        @" 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_IcewarSend_claim_stage_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not IcewarSend or not IcewarSend.RequireGetStageAward then return 'REQ"
+        @"UIRE ok=false sent=0 known=0' end local d=IceWarData local pd=d and d.playerDto or nil if pd then known=1 loca"
+        @"l sc=tonumber(pd.score) or 0 local hasR=false if d.UpdateStageAwardRedNode then local okR,v=pcall(d.UpdateStag"
+        @"eAwardRedNode,d) if okR and v then hasR=true end end if hasR then local rec={} for _,x in pairs(pd.stepRewardI"
+        @"dSet or {}) do rec[tonumber(x) or 0]=true end local dic=BaseDataManager and BaseDataManager.instance and BaseD"
+        @"ataManager.instance._allDataDic local cfg=dic and (dic['IceWarStageReward'] or dic['IceWarStepReward']) or {} "
+        @"for _,row in pairs(cfg) do if type(row)=='table' and row.id and not rec[tonumber(row.id) or 0] then local need"
+        @"=tonumber(row.score or row.needScore or 0) or 0 if need>0 and sc>=need then send(IcewarSend.RequireGetStageAwa"
+        @"rd,row.id) end end end end end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_LivelyActSend_claim_cross_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not LivelyActSend or not LivelyActSend.RequireGetCrossPlayerReward the"
+        @"n return 'REQUIRE ok=false sent=0 known=0' end local lst=AllianceActiveData and AllianceActiveData.CrossLively"
+        @"ActDtos or nil if type(lst)=='table' then known=1 local dic=BaseDataManager and BaseDataManager.instance and B"
+        @"aseDataManager.instance._allDataDic local srTbl=(dic and dic['LivelyActScoreReward']) or {} for _,d in pairs(l"
+        @"st) do if type(d)=='table' and d.id then local bid=tonumber(d.actBaseId or d.baseId) or tonumber(tostring(d.id"
+        @"):match('^(%d+)')) or 0 if bid>0 then local sc=tonumber(d.score or d.selfScore) or 0 local clv=tonumber(d.cast"
+        @"leLevel) or 37 local got={} if type(d.rewardIds)=='table' then for _,rid in pairs(d.rewardIds) do got[tonumber"
+        @"(rid) or 0]=true end end for _,r in pairs(srTbl) do if type(r)=='table' and (tonumber(r.actId) or tonumber(r.l"
+        @"ivelyActId) or 0)==bid then local lvMin=tonumber(r.minLevel or r.castleLevelMin or 0) or 0 local lvMax=tonumbe"
+        @"r(r.maxLevel or r.castleLevelMax or 999) or 999 if clv>=lvMin and clv<=lvMax then local req=tonumber(r.score o"
+        @"r r.needScore or 0) or 0 local rid=tonumber(r.id or r.rewardId or 0) or 0 if req>0 and sc>=req and rid>0 and n"
+        @"ot got[rid] then send(LivelyActSend.RequireGetCrossPlayerReward,{id=tostring(d.id),rewardId=rid}) end end end "
+        @"end end end end end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_NewChargeActSend_claim_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not NewChargeActSend or not NewChargeActSend.RequireReceiveReward then"
+        @" return 'REQUIRE ok=false sent=0 known=0' end local vos=NewChargeActData and NewChargeActData.actDtoList or ni"
+        @"l if type(vos)=='table' then local fin=(TaskStatus and TaskStatus.FINISHED) or 3 local nact=0 for i=1,#vos do "
+        @"local vo=vos[i] if type(vo)=='table' then nact=nact+1 if type(vo.taskDtos)=='table' then for j=1,#vo.taskDtos "
+        @"do local dto=vo.taskDtos[j] if type(dto)=='table' and dto.taskStatus==fin and tonumber(dto.taskId) then send(N"
+        @"ewChargeActSend.RequireReceiveReward,dto.taskId) end end end end end if nact>0 then known=1 end end return 'RE"
+        @"QUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_NewgeneraltrialSend_claim_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not NewgeneraltrialSend then return 'REQUIRE ok=false sent=0 known=0' "
+        @"end local aid=tonumber(A.actId) or 0 local gd=GeneralTrialActData if gd then if aid<=0 and gd.GetCurActId then"
+        @" local ok,ca=pcall(function() return gd:GetCurActId() end) if ok and tonumber(ca) then aid=tonumber(ca) end en"
+        @"d local dto=gd.GetPersonActDto and gd:GetPersonActDto(aid) or (gd.personActDtoMap and gd.personActDtoMap[aid])"
+        @" if dto then known=1 if NewgeneraltrialSend.RequireReward then local diff=tonumber(dto.difficulty) or 0 local "
+        @"curLv=tonumber(dto.trialLevel) or 0 if diff>0 and curLv>0 and gd.GetRewardLoArr then local ok,rarr=pcall(funct"
+        @"ion() return gd:GetRewardLoArr(aid,diff) end) if ok and type(rarr)=='table' then local seen={} local function "
+        @"try_lo(lo) if type(lo)~='table' then return end local rid=tonumber(lo.id) or 0 local needLv=tonumber(lo.trialL"
+        @"evel) or 0 if rid<=0 or seen[rid] or needLv>curLv then return end seen[rid]=true local got=false if gd.IsGotPe"
+        @"rsonReward then local ok2,g=pcall(function() return gd:IsGotPersonReward(aid,rid) end) if ok2 and g then got=t"
+        @"rue end end if not got then send(NewgeneraltrialSend.RequireReward,{id=rid}) end end local len=(rarr.GetLength"
+        @" and rarr:GetLength()) or (rarr.__otherInfo and rarr.__otherInfo.length) or 0 if len>0 and rarr.getItem then f"
+        @"or i=0,len-1 do local ok3,lo=pcall(function() return rarr:getItem(i) end) if ok3 then try_lo(lo) end end elsei"
+        @"f type(rarr.__attributes)=='table' then for _,lo in pairs(rarr.__attributes) do try_lo(lo) end else for _,lo i"
+        @"n pairs(rarr) do try_lo(lo) end end end end end end local udto=gd.GetUnionActDto and gd:GetUnionActDto(aid) or"
+        @" (gd.unionActDtoMap and gd.unionActDtoMap[aid]) if udto then known=1 if NewgeneraltrialSend.RequireRecUnionCha"
+        @"llengeReward and type(udto.canChallengeRewardIdSet)=='table' then local gotMap={} if type(udto.challengeReward"
+        @"IdSet)=='table' then for k,v in pairs(udto.challengeRewardIdSet) do if type(v)=='number' and v>0 then gotMap[v"
+        @"]=true elseif v==true and tonumber(k) then gotMap[tonumber(k)]=true end end end local sentU={} for k,v in pair"
+        @"s(udto.canChallengeRewardIdSet) do local ucid=(type(v)=='number' and v>0) and v or ((v==true and tonumber(k)) "
+        @"and tonumber(k) or 0) if ucid>0 and not gotMap[ucid] and not sentU[ucid] then sentU[ucid]=true send(Newgeneral"
+        @"trialSend.RequireRecUnionChallengeReward,{actId=aid,unionChallengeId=ucid}) end end end end end return 'REQUIR"
+        @"E ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_ThesummitSend_claim_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not ThesummitSend then return 'REQUIRE ok=false sent=0 known=0' end lo"
+        @"cal d=PeakCompetitionData if d and d.PlayerTheSummitActDto then known=1 local pd=d.PlayerTheSummitActDto if d."
+        @"CheckWinNumReward and ThesummitSend.RequireWinNumReward then local okW,canW=pcall(d.CheckWinNumReward,d) if ok"
+        @"W and canW then local clv=tonumber(pd.castleLevel) or 38 local ary=BaseDataManager and BaseDataManager.instanc"
+        @"e and BaseDataManager.instance:getBaseDataLOAry('TheSummitWinNumReward') if ary then local n=tonumber(ary.leng"
+        @"th) or #ary for i=1,n do local tpl=(ary.GetItem and ary:GetItem(i-1)) or ary[i] if type(tpl)=='table' and clv>"
+        @"=(tonumber(tpl.minCastleLevel) or 0) and clv<=(tonumber(tpl.maxCastleLevel) or 999) then local okSt,st=pcall(d"
+        @".CheckStageRewardState,d,tpl) if okSt and st==1 and tpl.id then send(ThesummitSend.RequireWinNumReward,{reward"
+        @"Id=tpl.id}) end end end end end end if d.CheckCanFetchServerChampionReward and ThesummitSend.RewardServerWin t"
+        @"hen local okC,canC=pcall(d.CheckCanFetchServerChampionReward,d) if okC and canC then send(ThesummitSend.Reward"
+        @"ServerWin) end end if d.CheckCanFetchGlobalServerChampionReward and ThesummitSend.GlobalRewardServerWin then l"
+        @"ocal okG,canG=pcall(d.CheckCanFetchGlobalServerChampionReward,d) if okG and canG then send(ThesummitSend.Globa"
+        @"lRewardServerWin) end end end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_UniontreasureSend_claim_list"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end if not UniontreasureSend then return 'REQUIRE ok=false sent=0 known=0' en"
+        @"d local aid=tonumber(A.actId) or 0 local d=UnionTreasureActData if type(d)=='table' then if aid<=0 then for _,"
+        @"v in pairs(d) do if type(v)=='table' and tonumber(v.actId) then aid=tonumber(v.actId) break end end end if aid"
+        @">0 then if UniontreasureSend.RequireReceivePersonalReward then for _,v in pairs(d) do if type(v)=='table' and "
+        @"type(v.personalRewards)=='table' then known=1 for _,r in pairs(v.personalRewards) do if type(r)=='table' and t"
+        @"onumber(r.state)==1 and r.id then send(UniontreasureSend.RequireReceivePersonalReward,{actId=aid,rewardId=r.id"
+        @"}) end end end end end if UniontreasureSend.RequireReceiveBoxReward then for _,v in pairs(d) do if type(v)=='t"
+        @"able' and type(v.boxRewards)=='table' then known=1 for _,r in pairs(v.boxRewards) do if type(r)=='table' and t"
+        @"onumber(r.state)==1 and r.id then send(UniontreasureSend.RequireReceiveBoxReward,{actId=aid,boxId=r.id}) end e"
+        @"nd end end end end end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_DailyCharge_query"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end local aid=tonumber(A.actId) or 0 if DailyChargeData and DailyChargeData.R"
+        @"equestAllData then local ok=pcall(function() DailyChargeData:RequestAllData() end) if ok then sent=1 known=1 e"
+        @"nd elseif DailyChargeSend and DailyChargeSend.RequireDailyChargeInfo then send(DailyChargeSend.RequireDailyCha"
+        @"rgeInfo,aid) known=1 end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_abyss_query"])
+        return
+        @"local sent=0 local known=0 local function send(fn,...) if sent>=50 or not fn then return end local ok=pcall(fn"
+        @",...) if ok then sent=sent+1 end end local isSeason=0 if MapData and MapData.IsSeasonMap then local ok,s=pcall"
+        @"(function() return MapData:IsSeasonMap() end) if ok and s then isSeason=1 end end local snd=(isSeason==1) and "
+        @"SeasonabyssSend or AbyssSend if snd and snd.RequireGetAbyssInfo then send(snd.RequireGetAbyssInfo) known=1 end"
+        @" if WarlistSend and WarlistSend.RequireGetAttackList then send(WarlistSend.RequireGetAttackList) end if Armyte"
+        @"mpSend and ArmytempSend.RequireGetPlayerArmyTempInfo and (not ArmyTempData or not ArmyTempData.hasRequest) the"
+        @"n send(ArmytempSend.RequireGetPlayerArmyTempInfo) end return 'REQUIRE ok=true sent='..sent..' known='..known";
+    if ([endpoint isEqualToString:@"ev_abyss_action"])
+        return
+        @"local mode=tostring(A.mode or 'initiate') local teamId=tostring(A.teamId or '') local waitMin=math.max(1,math."
+        @"min(60,tonumber(A.waitMin) or 5)) local skipRank=0 local heroCap=0 local troopCap=0 local troopType=math.max(0"
+        @",math.min(4,tonumber(A.troopType) or 0)) local armyCapParam=math.max(0,tonumber(A.armyCap) or 0) local exclStr"
+        @"=tostring(A.excludeHeroes or '') local joinLimit=0 if mode=='join' and UnionData and type(UnionData.WarListDto"
+        @")=='table' then for _,t in pairs(UnionData.WarListDto) do if type(t)=='table' and tostring(t.teamId):gsub('%.0"
+        @"+$','')==teamId then local ad=type(t.attackDto)=='table' and t.attackDto or {} local scope,launch=0,0 if type("
+        @"ad.warArmyDtos)=='table' then for _,wa in pairs(ad.warArmyDtos) do if type(wa)=='table' and type(wa.warFighter"
+        @"Dtos)=='table' then for _,wf in pairs(wa.warFighterDtos) do local c=tonumber(wf.fighterCount) or 0 scope=scope"
+        @"+c if tostring(wa.playerId)==tostring(ad.playerId) then launch=launch+c end end end end end local limit=(tonum"
+        @"ber(ad.warHallCap) or 0)+launch if limit>scope then joinLimit=limit-scope end break end end end if mode=='init"
+        @"iate' then local um=UnionMassData local dto=um and um.AbyssDto or nil local now=(ServerTimeManager and ServerT"
+        @"imeManager.instance and tonumber(ServerTimeManager.instance.curTime)) or 0 if dto and now>0 and tonumber(dto.e"
+        @"ndTime) and (tonumber(dto.endTime)-now)/1000<=waitMin*60+120 then return 'REQUIRE ok=true sent=0 known=1 heroe"
+        @"s='..exclStr..' err=remain' end end local isSeason = 0 if MapData and MapData.IsSeasonMap then local ok, s = p"
+        @"call(function() return MapData:IsSeasonMap() end) if ok and s then isSeason = 1 end end local snd = (isSeason "
+        @"== 1) and SeasonabyssSend or AbyssSend if not snd then return 'REQUIRE ok=true sent=0 known=1 heroes='..exclSt"
+        @"r..' err=NO_SEND' end local excl = {} for h in string.gmatch(exclStr, '[^,]+') do excl[tonumber(h)] = true end"
+        @" local freeMap = {} if CampData and type(CampData.FighterVoMap) == 'table' then   for k, v in pairs(CampData.F"
+        @"ighterVoMap) do     if type(v) == 'table' then       local fid = tonumber(v.fighterId or k) or 0       local f"
+        @"c = tonumber(v.freeCount) or 0       if fid > 0 and fc > 0 then freeMap[fid] = fc end     end   end end local "
+        @"function extract_heros(hl)   local res = {} if not hl then return res end   local n = tonumber(hl.length or hl"
+        @".Count or #hl) or 0   if n > 0 then     for i = 0, n - 1 do       local h = nil       if hl.GetItem then pcall"
+        @"(function() h = hl:GetItem(i) end) end       if h == nil then h = hl[i + 1] end       if h == nil then h = hl["
+        @"i] end       local hn = tonumber(h) if hn and hn > 0 then res[#res + 1] = hn end     end   else     for _, h i"
+        @"n pairs(hl) do local hn = tonumber(h) if hn and hn > 0 then res[#res + 1] = hn end end   end   return res end "
+        @"local cands = {} if ArmyTempData and type(ArmyTempData.armyTempDetail) == 'table' then   for _, pr in ipairs(A"
+        @"rmyTempData.armyTempDetail) do     if type(pr) == 'table' then       local hs = extract_heros(pr.heros)       "
+        @"local busy = false for _, h in ipairs(hs) do if excl[h] then busy = true end end       if not busy then       "
+        @"  local armys = {}; local tot = 0; local score = 0         if type(pr.armys) == 'table' then           for fk,"
+        @" cnt in pairs(pr.armys) do             local fid = tonumber(fk) or 0; local want = tonumber(cnt) or 0         "
+        @"    if fid > 0 and want > 0 then               local avail = freeMap[fid] or 0               local take = (nex"
+        @"t(freeMap) ~= nil) and math.min(want, avail) or want               if take > 0 then armys[tostring(fid)] = tak"
+        @"e; tot = tot + take; score = score + take * (1 + (fid % 1000)) end             end           end         end  "
+        @"       if tot > 0 then cands[#cands + 1] = {pos=tonumber(pr.pos) or 0, lineup=tonumber(pr.lineup) or 0, heros="
+        @"hs, armys=armys, tot=tot, score=score + (#hs * 100000)} end       end     end   end end table.sort(cands, func"
+        @"tion(a, b) if a.score ~= b.score then return a.score > b.score end return a.pos < b.pos end) local pick = cand"
+        @"s[skipRank + 1] or cands[1] if not pick then return 'REQUIRE ok=true sent=0 known=1 heroes='..exclStr..' err=N"
+        @"O_TROOPS' end local trueCap = armyCapParam if trueCap <= 0 and MainData and MainData.GetArmyNumber then   loca"
+        @"l ok, v = pcall(function() return MainData.GetArmyNumber() end)   if ok and tonumber(v) then trueCap = tonumbe"
+        @"r(v) end   if trueCap > 0 and HeroData and HeroData.GetArmyCount      and HeroData.getHeroEntityByBaseId then "
+        @"    local hn = #(pick.heros or {})     if heroCap > 0 then hn = math.min(hn, heroCap) end     for i = 1, hn do"
+        @"       local ok2, ent = pcall(function() return HeroData:getHeroEntityByBaseId(pick.heros[i]) end)       if ok"
+        @"2 and ent then         local ok3, add = pcall(function() return HeroData:GetArmyCount(ent) end)         if ok3"
+        @" and tonumber(add) then trueCap = trueCap + tonumber(add) end       end     end   end end if mode == 'initiate"
+        @"' and troopType >= 1 and troopType <= 4 then   local target = (troopCap > 0) and troopCap or ((trueCap > 0) an"
+        @"d trueCap or pick.tot)   local src = {}   if next(freeMap) ~= nil then     for fid, fc in pairs(freeMap) do   "
+        @"    if math.floor(fid / 1000) == troopType and fc > 0 then src[#src + 1] = {fid=fid, cnt=fc} end     end   els"
+        @"e     for fidS, cnt in pairs(pick.armys) do       local fid = tonumber(fidS) or 0       if math.floor(fid / 10"
+        @"00) == troopType and cnt > 0 then src[#src + 1] = {fid=fid, cnt=cnt} end     end   end   table.sort(src, funct"
+        @"ion(a, b) return (a.fid % 1000) > (b.fid % 1000) end)   local armys = {}; local tot = 0   for _, e in ipairs(s"
+        @"rc) do     if tot >= target then break end     local take = math.min(e.cnt, target - tot)     if take > 0 then"
+        @" armys[tostring(e.fid)] = take; tot = tot + take end   end   if tot <= 0 then return 'REQUIRE ok=true sent=0 k"
+        @"nown=1 heroes='..exclStr..' err=NO_TROOP_TYPE' end   pick.armys = armys; pick.tot = tot end if mode == 'join' "
+        @"and next(freeMap) ~= nil then   local typeOrder = {[2]=0, [3]=1, [1]=2, [4]=3}   local src = {} local freeTot "
+        @"= 0   for fid, fc in pairs(freeMap) do     if fid >= 1000 and fid < 5000 and fc > 0 then       src[#src + 1] ="
+        @" {fid=fid, cnt=fc} freeTot = freeTot + fc     end   end   table.sort(src, function(a, b)     local la, lb = a."
+        @"fid % 1000, b.fid % 1000     if la ~= lb then return la > lb end     return (typeOrder[math.floor(a.fid / 1000"
+        @")] or 9) < (typeOrder[math.floor(b.fid / 1000)] or 9)   end)   local target = freeTot   if trueCap > 0 then ta"
+        @"rget = math.min(target, trueCap)   elseif pick.tot and pick.tot > 0 then target = math.min(target, pick.tot) e"
+        @"nd   if joinLimit > 0 then target = math.min(target, joinLimit) end   if troopCap > 0 then target = math.min(t"
+        @"arget, troopCap) end   local armys = {}; local tot = 0   for _, e in ipairs(src) do     if tot >= target then "
+        @"break end     local take = math.min(e.cnt, target - tot)     if take > 0 then armys[tostring(e.fid)] = take; t"
+        @"ot = tot + take end   end   if tot > 0 then pick.armys = armys; pick.tot = tot end end if heroCap > 0 and pick"
+        @".heros and #pick.heros > heroCap then   local hs = {} for i = 1, heroCap do hs[i] = pick.heros[i] end pick.her"
+        @"os = hs end local effCap = troopCap if effCap <= 0 and mode == 'initiate' and trueCap > 0 then effCap = trueCa"
+        @"p end if effCap > 0 and pick.tot > effCap then   local scaled = {}; local newTot = 0; local bigFid = nil; loca"
+        @"l bigCnt = 0   for fid, cnt in pairs(pick.armys) do     local v = math.floor(cnt * effCap / pick.tot)     if v"
+        @" > 0 then scaled[fid] = v; newTot = newTot + v end     if cnt > bigCnt then bigCnt = cnt; bigFid = fid end   e"
+        @"nd   if newTot == 0 and bigFid then scaled[bigFid] = effCap; newTot = effCap end   if bigFid and scaled[bigFid"
+        @"] and newTot < effCap then     local add = math.min(effCap - newTot, pick.armys[bigFid] - scaled[bigFid])     "
+        @"if add > 0 then scaled[bigFid] = scaled[bigFid] + add; newTot = newTot + add end   end   if newTot > 0 then pi"
+        @"ck.armys = scaled; pick.tot = newTot end end local _h = ArrayList() for _, hid in ipairs(pick.heros or {}) do "
+        @"_h:Add(hid) end local heroCsv = table.concat(pick.heros or {}, ',') local bdParts = {} local bdFids = {} for f"
+        @"idS in pairs(pick.armys) do bdFids[#bdFids + 1] = tonumber(fidS) or 0 end table.sort(bdFids, function(a, b)   "
+        @"if (a % 1000) ~= (b % 1000) then return (a % 1000) > (b % 1000) end return a < b end) for _, fid in ipairs(bdF"
+        @"ids) do bdParts[#bdParts + 1] = tostring(fid) .. ':' .. tostring(pick.armys[tostring(fid)]) end local breakdow"
+        @"n = table.concat(bdParts, ',') local sentType = (mode == 'initiate') and troopType or 0 if mode == 'initiate' "
+        @"then   if not snd.RequireTeamAttack then return 'REQUIRE ok=true sent=0 known=1 heroes='..exclStr..' err=NO_FN"
+        @"' end   local waitId, waitSec = 0, 0   local lst = nil   if BaseDataManager and BaseDataManager.getBaseDataByA"
+        @"ttr then     local mt = 0     if isSeason ~= 1 and MapData and MapData.GetMapType then local ok, v = pcall(fun"
+        @"ction() return MapData:GetMapType() end) if ok and tonumber(v) then mt = tonumber(v) end end     local ok, v ="
+        @" pcall(function() return BaseDataManager:getBaseDataByAttr('TeamWaiting', {mapType = mt}) end)     if ok then "
+        @"lst = v end   end   local entries = {}   if lst then     local n = tonumber(lst.length or lst.Count or #lst) o"
+        @"r 0     for i = 0, n - 1 do       local lo = nil       if lst.GetItem then pcall(function() lo = lst:GetItem(i"
+        @") end) end       if lo == nil then lo = lst[i + 1] end       if lo == nil then lo = lst[i] end       if type(l"
+        @"o) == 'table' and tonumber(lo.id) then         entries[#entries + 1] = {id=tonumber(lo.id), sec=(tonumber(lo.w"
+        @"aitingTime) or 0) / 1000}       end     end     if #entries == 0 then for _, lo in pairs(lst) do if type(lo) ="
+        @"= 'table' and tonumber(lo.id) then entries[#entries + 1] = {id=tonumber(lo.id), sec=(tonumber(lo.waitingTime) "
+        @"or 0) / 1000} end end end   end   if #entries == 0 then return 'REQUIRE ok=true sent=0 known=1 heroes='..exclS"
+        @"tr..' err=NO_TEAMWAITING' end   table.sort(entries, function(a, b) return a.sec < b.sec end)   local chosen = "
+        @"entries[1]   for _, e in ipairs(entries) do if e.sec <= waitMin * 60 then chosen = e end end   waitId, waitSec"
+        @" = chosen.id, chosen.sec   local ok, err = pcall(snd.RequireTeamAttack, {teamWaitingId=waitId, heros=_h, armys"
+        @"=pick.armys, armyTempId=pick.pos, lineup=pick.lineup})   if not ok then return 'REQUIRE ok=true sent=0 known=1"
+        @" heroes='..exclStr..' err=SEND' end   return 'REQUIRE ok=true sent=1 known=1 heroes='..((exclStr~='' and heroC"
+        @"sv~='') and (exclStr..','..heroCsv) or (exclStr..heroCsv))..' troops='..pick.tot else   if not snd.RequireJion"
+        @"Team then return 'REQUIRE ok=true sent=0 known=1 heroes='..exclStr..' err=NO_FN' end   local ok, err = pcall(s"
+        @"nd.RequireJionTeam, {teamId=tonumber(teamId), heros=_h, armys=pick.armys, armyTempId=pick.pos, lineup=pick.lin"
+        @"eup})   if not ok then return 'REQUIRE ok=true sent=0 known=1 heroes='..exclStr..' err=SEND' end   return 'REQ"
+        @"UIRE ok=true sent=1 known=1 heroes='..((exclStr~='' and heroCsv~='') and (exclStr..','..heroCsv) or (exclStr.."
+        @"heroCsv))..' troops='..pick.tot end";
     return nil;
 }
-// Snapshot truoc/sau + do KC sau require, nhu press.
-static BOOL ant_require_endpoint(NSString *endpoint, AntLuaResult *out) {
-    NSString *code = ant_require_snippet(endpoint);
-    if (!code) return NO;
+// Kiem args theo schema + dung literal bang Lua A={...} (escape day
+// du). Khoa la/sai kieu/chuoi dai -> nil (tu choi gui).
+static NSString *ant_require_args_lua(const AntRequireDef *def,
+                                      NSDictionary *args) {
+    NSMutableDictionary *schema = [NSMutableDictionary dictionary];
+    if (def->argsSpec[0])
+        for (NSString *pair in [NSSTR(def->argsSpec)
+                 componentsSeparatedByString:@","]) {
+            NSArray *kv = [pair componentsSeparatedByString:@":"];
+            if ([kv count] == 2)
+                [schema setObject:[kv objectAtIndex:1]
+                           forKey:[kv objectAtIndex:0]];
+        }
+    NSMutableString *out = [NSMutableString stringWithString:@"local A={"];
+    for (id key in args ?: @{}) {
+        NSString *type = [schema objectForKey:key];
+        if (!type) return nil;
+        id v = [args objectForKey:key];
+        NSString *lit = nil;
+        if ([type isEqualToString:@"int"]) {
+            long long n;
+            if ([v isKindOfClass:[NSNumber class]]) n = [v longLongValue];
+            else if ([v isKindOfClass:[NSString class]] &&
+                     [v length] &&
+                     [[NSScanner scannerWithString:v]
+                         scanLongLong:&n])
+                ;
+            else return nil;
+            lit = [NSString stringWithFormat:@"%lld", n];
+        } else if ([type isEqualToString:@"bool"]) {
+            BOOL b;
+            if ([v isKindOfClass:[NSNumber class]]) b = [v boolValue];
+            else if ([v isEqualToString:@"true"] ||
+                     [v isEqualToString:@"1"]) b = YES;
+            else if ([v isEqualToString:@"false"] ||
+                     [v isEqualToString:@"0"] || [v isEqualToString:@""])
+                b = NO;
+            else return nil;
+            lit = b ? @"true" : @"false";
+        } else {
+            NSString *str = [v isKindOfClass:[NSString class]] ? v
+                : ([v isKindOfClass:[NSNumber class]]
+                       ? [v stringValue] : nil);
+            if (!str || [str length] > 200) return nil;
+            str = [str stringByReplacingOccurrencesOfString:@"\\"
+                                                 withString:@"\\\\"];
+            str = [str stringByReplacingOccurrencesOfString:@"'"
+                                                 withString:@"\\'"];
+            str = [str stringByReplacingOccurrencesOfString:@"\n"
+                                                 withString:@" "];
+            str = [str stringByReplacingOccurrencesOfString:@"\r"
+                                                 withString:@" "];
+            lit = [NSString stringWithFormat:@"'%@'", str];
+        }
+        [out appendFormat:@"%@=%@,", key, lit];
+    }
+    [out appendString:@"} "];
+    return out;
+}
+static NSString *ant_require_snippet(NSString *endpoint,
+                                     NSDictionary *args) {
+    const AntRequireDef *def = ant_require_def(endpoint);
+    if (!def) return nil;
+    NSString *prefix = ant_require_args_lua(def, args);
+    if (!prefix) return nil;
+    NSString *custom = ant_require_custom_snippet(endpoint);
+    if (custom) return [prefix stringByAppendingString:custom];
+    if ([endpoint isEqualToString:@"bag_list"])
+        return [prefix stringByAppendingString:
+            @"if ItemSend and ItemSend.RequireListItem then "
+            @"ItemSend.RequireListItem(1, 2000) "
+            @"return 'REQUIRE ok=true sent=1 known=1' end "
+            @"return 'REQUIRE ok=true sent=0 known=0'"];
+    // Query/claim don: goi Send.Fn(A) (bang tham so nhu PC), khong
+    // args thi Send.Fn(), _positional thi tham so tran.
+    BOOL positional = strstr(def->argsSpec, "_positional") != NULL;
+    BOOL hasArgs = def->argsSpec[0] != 0;
+    NSString *call = positional ? @"pcall(S.Fn,A._positional)"
+        : (hasArgs ? @"pcall(S.Fn,A)" : @"pcall(S.Fn)");
+    BOOL isQuery = def->kind == 0;
+    return [NSString stringWithFormat:
+        @"%@local S=%s if not S or not S.%s then "
+        @"return 'REQUIRE ok=%@ sent=0 known=0' end "
+        @"local ok,err=%@ "
+        @"return 'REQUIRE ok='..tostring(ok)..' sent='.."
+        @"(ok and 1 or 0)..' known=1'",
+        prefix, def->send, def->fn, isQuery ? @"true" : @"false", call];
+}
+// Snapshot truoc/sau + do KC sau require, nhu press. Tran require/muc.
+static BOOL ant_require_endpoint(NSString *endpoint, NSDictionary *args,
+                                 AntLuaResult *out) {
+    NSString *code = ant_require_snippet(endpoint, args);
+    if (!code) {
+        ant_log_line("[GUARD] require %s: endpoint/args ngoai registry, "
+                     "khong gui", [endpoint UTF8String]);
+        if (out) {
+            memset(out, 0, sizeof(*out));
+            snprintf(out->result, sizeof(out->result),
+                     "REQUIRE ok=false sent=0 known=0");
+        }
+        return NO;
+    }
+    if (g_guardWindow && ++g_requireCountInItem > 300) {
+        ant_log_line("[GUARD] require %s: vuot tran 300/muc, dung",
+                     [endpoint UTF8String]);
+        return NO;
+    }
     char snap[1024], danger[160] = {0};
     if (g_guardWindow) {
         if (!ant_lua_snapshot(snap, sizeof(snap))) {
@@ -5413,7 +6240,8 @@ static int ant_interp_one(AntInterp *cx, NSDictionary *step) {
         cx->flow = ANT_FLOW_CONTINUE; return ANT_TASK_OK;
     }
     if ([op isEqualToString:@"stop"]) {
-        NSString *code = [step objectForKey:@"code"] ?: @"ok";
+        NSString *code = [step objectForKey:@"code"] ?:
+            ([step objectForKey:@"status"] ?: @"ok");
         cx->flow = ANT_FLOW_STOP;
         cx->stopCode = [code isEqualToString:@"partial"]
             ? ANT_TASK_PARTIAL
@@ -5434,8 +6262,13 @@ static int ant_interp_one(AntInterp *cx, NSDictionary *step) {
         return g_luaDangerAbort ? ANT_TASK_DANGER : ANT_TASK_OK;
     }
     if ([op isEqualToString:@"dismiss"]) {
-        BOOL keep = [[step objectForKey:@"keepPanel"] boolValue];
+        id kp = [step objectForKey:@"keepPanel"];
         NSString *panel = [step objectForKey:@"panel"];
+        BOOL keep = YES;
+        if ([kp isKindOfClass:[NSString class]] && [kp length])
+            panel = kp; // keepPanel chuoi: giu dung panel nay
+        else if (kp)
+            keep = [kp boolValue];
         BOOL ok = panel
             ? ant_lua_dismiss_popups_ex(keep, 2, 150, panel)
             : ant_lua_dismiss_popups(keep, 2, 150);
@@ -5586,9 +6419,32 @@ static int ant_interp_one(AntInterp *cx, NSDictionary *step) {
         return ant_task_code_for_fail();
     }
     if ([op isEqualToString:@"require"]) {
+        NSDictionary *rawArgs = [step objectForKey:@"args"];
+        NSMutableDictionary *args = nil;
+        if ([rawArgs isKindOfClass:[NSDictionary class]]) {
+            args = [NSMutableDictionary dictionary];
+            for (id key in rawArgs) {
+                id v = [rawArgs objectForKey:key];
+                if ([v isKindOfClass:[NSString class]] &&
+                    [v hasPrefix:@"$"]) {
+                    NSString *resolved = ant_ctx_resolve(cx, v);
+                    if (!resolved) {
+                        ant_log_line("[GUARD] require %s: khong "
+                                     "resolve duoc %s",
+                                     [[step objectForKey:@"endpoint"]
+                                         UTF8String],
+                                     [v UTF8String]);
+                        return ant_task_code_for_fail();
+                    }
+                    [args setObject:resolved forKey:key];
+                } else {
+                    [args setObject:v forKey:key];
+                }
+            }
+        }
         AntLuaResult r;
         BOOL ok = ant_require_endpoint([step objectForKey:@"endpoint"],
-                                       &r);
+                                       args, &r);
         ant_interp_save_result(cx, step, &r);
         int waitMs = [[step objectForKey:@"waitMs"] intValue];
         if (waitMs > 0 && !ant_lua_wait_ms(waitMs))
@@ -5737,6 +6593,23 @@ static int ant_run_item_guarded(NSString *itemId, int tid, int remaining,
     }
     g_guardKcBaseline = kc0;
     g_guardKcAllowance = 0;
+    g_requireCountInItem = 0;
+    // Panel shop khai bao trong flow muc nay (script): quet mo ta task
+    // tim ten panel allowlist; builtin khong khai bao panel nao.
+    g_declaredShopPanels = nil;
+    if (task) {
+        NSString *desc = [task description];
+        NSMutableSet *declared = [NSMutableSet set];
+        for (NSString *name in @[@"ActivityShopPoolWin(Clone)",
+                                 @"UnionMallView(Clone)",
+                                 @"MallBuyWin(Clone)",
+                                 @"ArenaExchangeShopPan",
+                                 @"ArenaShopBuyView(Clone)",
+                                 @"AdventureShopWin(Clone)"])
+            if ([desc rangeOfString:name].location != NSNotFound)
+                [declared addObject:name];
+        if ([declared count]) g_declaredShopPanels = declared;
+    }
     g_guardWindow = YES;
     snprintf(g_guardStatus, sizeof(g_guardStatus),
              "guard %s: KC %lld, cua so Lua mo",
@@ -5752,6 +6625,7 @@ static int ant_run_item_guarded(NSString *itemId, int tid, int remaining,
     g_luaItemDeadline = 0;
     long long kc1 = ant_lua_crystal();
     g_guardWindow = NO;
+    g_declaredShopPanels = nil;
     g_guardKcAllowance = 0;
     if (g_luaDangerAbort) code = ANT_TASK_DANGER;
     ant_log_line("[LUA-UI] %s xong code=%d pressed=%d danger=%d "
@@ -5857,7 +6731,7 @@ typedef struct {
 } AntOtherDef;
 static const AntOtherDef kOther[] = {
     {"shop_dragonlair","Mua vật phẩm Shop Tối",89,1,"Chưa chọn món ở ⚙ thì không mua"},
-    {"shop_arena","Mua vật phẩm Shop Đấu trường",1008,1,"Chưa chọn món ở ⚙ thì không mua"},
+    {"shop_arena","Mua vật phẩm Shop Đấu trường",1008,1,"Chưa chọn món ở ⚙ thì không mua; giá popup chỉ log, verify id/số lượng/shopType"},
     {"st_auto","Đặc huấn: treo máy + tăng tốc miễn phí + khiêu chiến",1286,1,""},
     {"snail_auto","Khí Quản: chăm sóc miễn phí",1088,1,"Chỉ khi chắc còn lượt miễn phí"},
     {"he_auto","Kế Thừa: nhận & sản xuất Nhựa + chế tạo + quà 50 lần",1043,1,"Không rèn ngay bằng kim cương"},
@@ -5865,13 +6739,13 @@ static const AntOtherDef kOther[] = {
     {"insect_farm_auto","Trang Trại Côn Trùng: thu hoạch + ấp trứng + đặc quyền + giúp đồng minh",1522,1,"Không roll kim cương"},
     {"union_gift_auto","Quà Liên Minh: nhận tất cả + xóa quà cũ",16,1,""},
     {"gain_harvest_auto","Nhà tài nguyên: thu hoạch toàn bộ",1006,1,""},
-    {"minewar_auto","Mỏ Thịt Bọ Ngựa: chiếm mỏ & thu hoạch",119,1,""},
-    {"beast_manor_auto","Hang Thú Săn: nhận thưởng & đội khám phá đến hạn",1300,2,"Thu Nhận miễn phí + phái đội mới cần cấu hình game, chưa có luồng Lua"},
-    {"eco_sim_auto","Mô Phỏng Sinh Thái: nhận thưởng",1300,2,"Ghép/sản xuất/giao đơn/chỉ-EXP cần config game, chưa có luồng Lua"},
-    {"wargod_dispatch_auto","Nhiệm vụ Phái Cử: nhận thưởng + hỗ trợ + phái cử + cướp",1282,1,"Roll chỉ bằng vé có sẵn"},
-    {"pheromone_auto","Pheromone: lĩnh thưởng nhiệm vụ đã xong",1508,2,"Cần luồng Lua/UI"},
-    {"adventure_auto","Rèn Luyện: rèn hết thể lực đang có",1238,1,"Gặp mini-game thì dừng"},
-    {"tree_dead_train_auto","Gốc Cây: huấn luyện theo điểm tử trận",116,0,"Chưa có luồng Lua, cần script"},
+    {"minewar_auto","Mỏ Thịt Bọ Ngựa: chiếm mỏ & thu hoạch",119,2,"Một phần: quét tối đa 50 trang (PC 200), tuần tự từ trang 1"},
+    {"beast_manor_auto","Hang Thú Săn: nhận thưởng & đội khám phá đến hạn",1300,2,"Một phần: thu Nhận miễn phí + đội đến hạn; phái đội mới cần cấu hình game"},
+    {"eco_sim_auto","Mô Phỏng Sinh Thái: nhận thưởng",1300,2,"Một phần: thưởng nhiệm vụ khóa (taskBtn không handler), vòng lặp tối đa 50, chọn đảo theo tier/EXP"},
+    {"wargod_dispatch_auto","Nhiệm vụ Phái Cử: nhận thưởng + hỗ trợ + phái cử + cướp",1282,2,"Một phần: Đặc Huấn khóa; chỉ nhận RewardBtn khi panel đã mở; roll chỉ bằng vé có sẵn"},
+    {"pheromone_auto","Pheromone: lĩnh thưởng nhiệm vụ đã xong",1508,2,"Một phần: đào bảo ev=9/thám hiểm cũ ev=4/loại lạ khóa, chờ hành quân tối đa 240s"},
+    {"adventure_auto","Rèn Luyện: rèn hết thể lực đang có",1238,2,"Một phần: mini-game elim chưa có solver, gặp intro/bàn thì dừng"},
+    {"tree_dead_train_auto","Gốc Cây: huấn luyện theo điểm tử trận",116,2,"Một phần: train theo batch_size; thiên phú/buff túi/mở rương/kế hoạch tử trận TODO_LOCKED"},
 };
 #define ANT_OTHER_COUNT (sizeof(kOther)/sizeof(kOther[0]))
 
@@ -6246,6 +7120,8 @@ static NSMutableArray *build_other_rows(void) {
             detail = @"Chưa có luồng Lua (chờ script), không socket";
         } else {
             detail = [detail length] ? detail : @"Sẵn sàng · Lua UI";
+            if (def->supported == 2)
+                detail = [@"Một phần · " stringByAppendingString:detail];
             if (ant_script_task(itemId))
                 detail = [detail stringByAppendingFormat:
                           @" · script v%d", g_scriptVersion];
@@ -6272,9 +7148,18 @@ static NSMutableArray *build_event_rows(void) {
         BOOL locked = NO;
         NSString *reason = @"";
         NSString *detail;
+        const char *lockReason = ant_event_note(
+            kEventLocked, sizeof(kEventLocked)/sizeof(kEventLocked[0]),
+            ev->act);
+        const char *partialNote = ant_event_note(
+            kEventPartial,
+            sizeof(kEventPartial)/sizeof(kEventPartial[0]), ev->act);
         if (ev->group == 4) {
             locked = YES; reason = @"Xử lý ở Runtime";
             detail = @"Không nhận ở tab Sự kiện (Runtime: xem/xóa miễn phí)";
+        } else if (lockReason && !ant_script_task(itemId)) {
+            locked = YES; reason = @"Khóa (TODO_LOCKED)";
+            detail = NSSTR(lockReason);
         } else if (!g_liveValid) {
             locked = YES; reason = @"Chưa đọc live";
             detail = @"Chưa đọc được trạng thái live bằng Lua";
@@ -6284,7 +7169,9 @@ static NSMutableArray *build_event_rows(void) {
         } else {
             detail = [NSString stringWithFormat:
                       @"Luồng Lua script v%d · tự kiểm tra mở/đóng "
-                      @"trên panel sự kiện", g_scriptVersion];
+                      @"khi chạy%@%@", g_scriptVersion,
+                      partialNote ? @" · Một phần: " : @"",
+                      partialNote ? NSSTR(partialNote) : @""];
         }
         NSString *name = [NSString stringWithFormat:@"%@ (%s)", NSSTR(ev->name), ev->act];
         [rows addObject:make_row(itemId, name, detail, locked, reason)];
@@ -6637,6 +7524,19 @@ static void ant_delayed_init(void);
     [_panel addSubview:_logView];
 
     [window addSubview:_panel];
+    __weak LCAntLegionTool *weakSelf = self;
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:@"AntScriptChecked" object:nil
+        queue:[NSOperationQueue mainQueue]
+        usingBlock:^(NSNotification *note) {
+            LCAntLegionTool *tool = weakSelf;
+            if (!tool || tool->_refreshing || g_autoRunning ||
+                !tool->_panel || [tool->_panel isHidden]) return;
+            ant_script_load_active();
+            [tool rebuildRows];
+            [tool renderList];
+            [tool refreshStatus];
+        }];
     [self rebuildRows];
     [self renderList];
 }
@@ -6814,6 +7714,7 @@ static void ant_delayed_init(void);
         DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         ant_script_load_active();
         ant_script_check(NO);
+        ant_script_load_active(); // kich hoat pending vua tai, truoc khi dung rows
         ant_log_ship_kick();
         snprintf(g_prepStatus, sizeof(g_prepStatus),
                  "script v%d, đang tìm/kết nối Lua...",
