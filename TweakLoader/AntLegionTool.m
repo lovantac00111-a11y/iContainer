@@ -158,6 +158,9 @@ static void ant_capture_walk(id obj) {
             id voucher = [obj objectForKey:@"crystalVoucher"];
             if ([voucher isKindOfClass:[NSNumber class]])
                 total += [voucher longLongValue];
+            id rmb = [obj objectForKey:@"rmb"];
+            if ([rmb isKindOfClass:[NSNumber class]])
+                total += [rmb longLongValue];
             if (total >= 0) g_crystalBalance = total;
         }
         if ([[obj objectForKey:@"type"] intValue] == 6) {
@@ -196,7 +199,8 @@ static void ant_on_packet(void *ctx, const AntPacket *p) {
     }
     if (dir[0] == 'R' && p->payload_len > 0 && p->payload_len < 512 * 1024 &&
         (p->dest == 3 || contains_ci((const char *)p->payload, p->payload_len,
-                                     "valueResultSet"))) {
+                                     "valueResultSet") ||
+         contains_ci((const char *)p->payload, p->payload_len, "\"crystal\""))) {
         id parsed = ant_json_parse((const char *)p->payload, p->payload_len);
         if (parsed) ant_capture_walk(parsed);
     }
@@ -428,16 +432,17 @@ static BOOL ant_lua_resolve(void) {
            fn_il2cpp_field_static_get_value && fn_il2cpp_field_get_offset;
 }
 
+static void ant_lua_fail(const char *step);
 // Walk domain -> assemblies -> SLua.LuaSvr.mainState -> LuaState.l_.
 // Logs the exact step that fails; returns lua_State* or NULL.
 static void *ant_lua_fetch_state(void) {
     void *domain = fn_il2cpp_domain_get();
-    if (!domain) { ant_log_line("[LUA] il2cpp_domain_get = NULL"); return NULL; }
+    if (!domain) { ant_lua_fail("il2cpp_domain_get=NULL"); ant_log_line("[LUA] il2cpp_domain_get = NULL"); return NULL; }
     if (fn_il2cpp_thread_attach) fn_il2cpp_thread_attach(domain);
     size_t nAsm = 0;
     const void **asms = fn_il2cpp_domain_get_assemblies(domain, &nAsm);
     if (!asms || nAsm == 0) {
-        ant_log_line("[LUA] il2cpp_domain_get_assemblies rong (%zu)", nAsm);
+        ant_lua_fail("domain_get_assemblies rỗng"); ant_log_line("[LUA] il2cpp_domain_get_assemblies rong (%zu)", nAsm);
         return NULL;
     }
     void *luaSvr = NULL, *image = NULL;
@@ -448,19 +453,19 @@ static void *ant_lua_fetch_state(void) {
         if (luaSvr) image = img;
     }
     if (!luaSvr) {
-        ant_log_line("[LUA] khong thay class SLua.LuaSvr trong %zu assembly", nAsm);
+        ant_lua_fail("không thấy class SLua.LuaSvr"); ant_log_line("[LUA] khong thay class SLua.LuaSvr trong %zu assembly", nAsm);
         return NULL;
     }
     void *field = fn_il2cpp_class_get_field_from_name(luaSvr, "mainState");
     if (!field) field = fn_il2cpp_class_get_field_from_name(luaSvr, "MainState");
     if (!field) {
-        ant_log_line("[LUA] LuaSvr khong co field mainState/MainState");
+        ant_lua_fail("LuaSvr không có field mainState"); ant_log_line("[LUA] LuaSvr khong co field mainState/MainState");
         return NULL;
     }
     void *stateObj = NULL;
     fn_il2cpp_field_static_get_value(field, &stateObj);
     if (!stateObj) {
-        ant_log_line("[LUA] LuaSvr.mainState = NULL (Lua chua khoi tao?)");
+        ant_lua_fail("LuaSvr.mainState=NULL"); ant_log_line("[LUA] LuaSvr.mainState = NULL (Lua chua khoi tao?)");
         return NULL;
     }
     void *stateClass = fn_il2cpp_object_get_class
@@ -468,26 +473,33 @@ static void *ant_lua_fetch_state(void) {
     if (!stateClass)
         stateClass = fn_il2cpp_class_from_name(image, "SLua", "LuaState");
     if (!stateClass) {
-        ant_log_line("[LUA] khong lay duoc class cua LuaState object %p", stateObj);
+        ant_lua_fail("không lấy được class LuaState"); ant_log_line("[LUA] khong lay duoc class cua LuaState object %p", stateObj);
         return NULL;
     }
     void *lField = fn_il2cpp_class_get_field_from_name(stateClass, "l_");
     if (!lField) {
-        ant_log_line("[LUA] LuaState khong co field l_");
+        ant_lua_fail("LuaState không có field l_"); ant_log_line("[LUA] LuaState khong co field l_");
         return NULL;
     }
     size_t offset = fn_il2cpp_field_get_offset(lField);
     void *L = *(void **)((char *)stateObj + offset);
     ant_log_line("[LUA] il2cpp: %zu assembly, mainState obj=%p, l_ offset=%zu, L=%p",
                  nAsm, stateObj, offset, L);
-    if (!L) ant_log_line("[LUA] LuaState.l_ = NULL");
+    if (!L) { ant_lua_fail("LuaState.l_=NULL"); ant_log_line("[LUA] LuaState.l_ = NULL"); }
     return L;
 }
 
 static BOOL g_luaProbeRunning = NO;
+static char g_luaStatus[256] = "chưa thử";
+static char g_luaFailStep[128] = "";
+static void ant_lua_fail(const char *step) {
+    snprintf(g_luaFailStep, sizeof(g_luaFailStep), "%s", step);
+    snprintf(g_luaStatus, sizeof(g_luaStatus), "lỗi ở bước %s", step);
+}
 static void ant_run_lua_probe(void) {
     if (g_luaProbeRunning) return;
     if (!ant_lua_resolve()) {
+        ant_lua_fail("thiếu symbol lua_*/il2cpp_*");
         ant_log_line("[LUA] Thu Lua: thieu symbol lua_*/il2cpp_* (xem Tim Lua)");
         return;
     }
@@ -496,20 +508,32 @@ static void ant_run_lua_probe(void) {
     void *L = ant_lua_fetch_state();
     if (L) {
         static const char *snippet =
+            "local kc='-' local ok,v=pcall(function() return PlayerData:GetCrystal() end) "
+            "if ok and v then kc=tostring(v) end "
             "return tostring(_VERSION)"
             "..\" Wins=\"..type(WinsManager)"
             "..\"/\"..(type(WinsManager)==\"table\" and type(WinsManager.instance) or \"-\")"
             "..\" GameLuaMain=\"..type(GameLuaMain)"
-            "..\" PlayerData=\"..type(PlayerData)";
+            "..\" PlayerData=\"..type(PlayerData)..\" KC=\"..kc";
         int top = fn_lua_gettop(L);
         int rc = fn_luaL_loadstring(L, snippet);
         if (rc == 0) rc = fn_lua_pcall(L, 0, 1, 0);
         const char *text = fn_lua_tolstring(L, -1, NULL);
-        if (rc == 0)
+        if (rc == 0) {
             ant_log_line("[LUA] Thu Lua OK: %s", text ? text : "(khong co ket qua)");
-        else
+            snprintf(g_luaStatus, sizeof(g_luaStatus), "OK %s",
+                     text ? text : "(không có kết quả)");
+            const char *kc = text ? strstr(text, "KC=") : NULL;
+            if (kc) {
+                long long bal = strtoll(kc + 3, NULL, 10);
+                if (bal > 0) g_crystalBalance = bal;
+            }
+        } else {
             ant_log_line("[LUA] Thu Lua loi rc=%d: %s", rc,
                          text ? text : "(khong co thong bao)");
+            snprintf(g_luaStatus, sizeof(g_luaStatus), "lỗi rc=%d %s", rc,
+                     text ? text : "");
+        }
         fn_lua_settop(L, top);
     }
     g_luaProbeRunning = NO;
@@ -916,7 +940,7 @@ static void ant_ui_log_push(const char *msg) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!g_uiLogLines) g_uiLogLines = [[NSMutableArray alloc] init];
         [g_uiLogLines addObject:line];
-        while ([g_uiLogLines count] > 40) [g_uiLogLines removeObjectAtIndex:0];
+        while ([g_uiLogLines count] > 200) [g_uiLogLines removeObjectAtIndex:0];
     });
 }
 
@@ -4509,7 +4533,8 @@ static void ant_delayed_init(void);
     UIButton *_button;
     UIView *_panel;
     UILabel *_status;
-    UILabel *_logLabel;
+    UITextView *_logView;
+    NSUInteger _logShownCount;
     UIButton *_startBtn;
     UIScrollView *_scroll;
     NSMutableArray *_tabButtons;
@@ -4603,12 +4628,12 @@ static void ant_delayed_init(void);
     [_panel addSubview:ant_button(self, @selector(hidePanel), @"Đóng",
         (CGRect){{w - 70, 8}, {60, 32}}, ant_color(0.45, 0.16, 0.16, 1), 13)];
 
-    _status = ant_label((CGRect){{12, 38}, {w - 24, 72}}, 12,
+    _status = ant_label((CGRect){{12, 38}, {w - 24, 90}}, 12,
                         ant_color(0.85, 0.95, 0.85, 1), NO);
     [_panel addSubview:_status];
 
     _startBtn = ant_button(self, @selector(startStop), @"▶ Bắt đầu",
-        (CGRect){{12, 112}, {w - 24, 42}}, ant_color(0.16, 0.42, 0.24, 1), 16);
+        (CGRect){{12, 130}, {w - 24, 42}}, ant_color(0.16, 0.42, 0.24, 1), 16);
     [_panel addSubview:_startBtn];
 
     _tabButtons = [NSMutableArray array];
@@ -4618,7 +4643,7 @@ static void ant_delayed_init(void);
     for (int i = 0; i < 3; i++) {
         UIButton *b = ant_button(self, @selector(switchTab:),
             [tabNames objectAtIndex:i],
-            (CGRect){{12 + i * (tabW + 4), 160}, {tabW, 36}},
+            (CGRect){{12 + i * (tabW + 4), 178}, {tabW, 36}},
             ant_color(0.20, 0.20, 0.20, 1), 13);
         [b setTag:i];
         [_tabButtons addObject:b];
@@ -4634,21 +4659,30 @@ static void ant_delayed_init(void);
     for (int i = 0; i < 5; i++) {
         [_panel addSubview:ant_button(self, ctrlActions[i],
             [ctrlNames objectAtIndex:i],
-            (CGRect){{12 + i * (btnW + 4), 202}, {btnW, 32}},
+            (CGRect){{12 + i * (btnW + 4), 220}, {btnW, 32}},
             ant_color(0.10, 0.30, 0.45, 1), 12)];
     }
 
-    CGFloat logH = 76;
+    CGFloat logH = 84;
     _scroll = [[UIScrollView alloc] initWithFrame:
-        (CGRect){{8, 240}, {w - 16, h - 240 - logH - 8}}];
+        (CGRect){{8, 258}, {w - 16, h - 258 - logH - 8}}];
     [_scroll setBackgroundColor:ant_color(1, 1, 1, 0.04)];
     [[_scroll layer] setCornerRadius:10];
     [_panel addSubview:_scroll];
 
-    _logLabel = ant_label((CGRect){{12, h - logH - 4}, {w - 24, logH}}, 11,
-                          ant_color(0.75, 0.85, 0.75, 1), NO);
-    [_logLabel setNumberOfLines:6];
-    [_panel addSubview:_logLabel];
+    _logView = [[UITextView alloc] initWithFrame:
+        (CGRect){{8, h - logH - 4}, {w - 16, logH}}];
+    [_logView setEditable:NO];
+    [_logView setSelectable:YES];
+    [_logView setScrollEnabled:YES];
+    [_logView setUserInteractionEnabled:YES];
+    [_logView setShowsVerticalScrollIndicator:YES];
+    [_logView setBackgroundColor:ant_color(1, 1, 1, 0.04)];
+    [[_logView layer] setCornerRadius:10];
+    [_logView setTextColor:ant_color(0.75, 0.85, 0.75, 1)];
+    [_logView setFont:[UIFont systemFontOfSize:11]];
+    [_logView setTextContainerInset:(UIEdgeInsets){4, 6, 4, 6}];
+    [_panel addSubview:_logView];
 
     [window addSubview:_panel];
     [self rebuildRows];
@@ -4733,28 +4767,24 @@ static void ant_delayed_init(void);
     NSString *acc = g_playerId[0] ? NSSTR(g_playerId) : @"chưa đọc được";
     [_status setText:[NSString stringWithFormat:
         @"Hook: %@ · Socket: %@ · TX %ld / RX %ld\n"
-        @"Tài khoản: %@ · Thành lv%d · Điểm ngày %d · Kim cương: %@\n%@",
+        @"Tài khoản: %@ · Thành lv%d · Điểm ngày %d · Kim cương: %@\n"
+        @"Lua: %@\n%@",
         NSSTR(g_hookStatus), g_gameFd >= 0 ? @"đã thấy" : @"chưa thấy",
         g_txCount, g_rxCount, acc, g_castleLevel, g_dailyScore,
         g_crystalBalance >= 0
             ? [NSString stringWithFormat:@"%lld", g_crystalBalance]
-            : @"chưa đọc được",
-        NSSTR(g_autoStatus)]];
+            : @"chưa đọc được (gắn hook sau đăng nhập; bấm Thử Lua để đọc)",
+        NSSTR(g_luaStatus), NSSTR(g_autoStatus)]];
     [_startBtn setTitle:g_autoRunning ? @"■ Dừng (vẫn nhận điểm cuối lượt)"
                                       : @"▶ Bắt đầu"
                forState:UIControlStateNormal];
     [_startBtn setBackgroundColor:g_autoRunning
         ? ant_color(0.45, 0.16, 0.16, 1) : ant_color(0.16, 0.42, 0.24, 1)];
-    if (g_uiLogLines && [g_uiLogLines count]) {
-        NSUInteger from = [g_uiLogLines count] > 6 ? [g_uiLogLines count] - 6 : 0;
-        NSMutableString *tail = [NSMutableString string];
-        for (NSUInteger i = from; i < [g_uiLogLines count]; i++) {
-            if ([tail length]) [tail appendString:@"\n"];
-            NSString *line = [g_uiLogLines objectAtIndex:i];
-            if ([line length] > 110) line = [line substringToIndex:110];
-            [tail appendString:line];
-        }
-        [_logLabel setText:tail];
+    if (_logView && g_uiLogLines && [g_uiLogLines count] != _logShownCount) {
+        _logShownCount = [g_uiLogLines count];
+        [_logView setText:[g_uiLogLines componentsJoinedByString:@"\n"]];
+        NSUInteger len = [[_logView text] length];
+        if (len) [_logView scrollRangeToVisible:(NSRange){len - 1, 1}];
     }
 }
 
@@ -4871,7 +4901,7 @@ static void ant_delayed_init(void);
             if (g_uiLogLines) {
                 for (NSString *line in [report componentsSeparatedByString:@"\n"])
                     if ([line length]) [g_uiLogLines addObject:line];
-                while ([g_uiLogLines count] > 40)
+                while ([g_uiLogLines count] > 200)
                     [g_uiLogLines removeObjectAtIndex:0];
             }
             [self refreshStatus];
@@ -4886,7 +4916,7 @@ static void ant_delayed_init(void);
     // live log proves which thread executed the snippet.
     dispatch_async(dispatch_get_main_queue(), ^{
         ant_run_lua_probe();
-        ant_auto_status("Thử Lua xong, xem log [LUA] ở cuối panel");
+        ant_auto_status("Thử Lua xong");
         [self refreshStatus];
     });
 }
