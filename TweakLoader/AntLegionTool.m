@@ -3,8 +3,8 @@
 //  TweakLoader (iContainer built-in tool, modelled on AutoClicker)
 //
 //  Floating "ANT" button + menu inside Ant Legion, 8085 packet hooks via
-//  MSHookFunction (CydiaSubstrate/ElleKit, dlopened by TweakLoader before
-//  guest tweaks), daily-task auto (NV10/11/12/19/20/21/35/37/41, no
+//  fishhook-style symbol-pointer rebinding (MSHookFunction inline hook
+//  returned orig NULL live), daily-task auto (NV10/11/12/19/20/21/35/37/41, no
 //  crystals), end-of-run point/box claim including after Stop.
 //  Enabled per-app by guestAppInfo[@"enableAntLegion"]; started from
 //  UIKit+GuestHooks constructor like the other built-in tools.
@@ -230,53 +230,138 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
     return r;
 }
 
-typedef void *(*AntMSHookFunction)(void *, void *, void **);
-static AntMSHookFunction ant_resolve_mshook(void) {
-    ant_hook_step("dang tim MSHookFunction trong tien trinh...");
-    AntMSHookFunction fn = (AntMSHookFunction)dlsym(RTLD_DEFAULT, "MSHookFunction");
-    if (fn) { ant_hook_step("thay MSHookFunction san, chuan bi gan hook..."); return fn; }
-    // TweakLoader skips loading CydiaSubstrate entirely when the tweaks
-    // folder is empty, so load it ourselves from the LC main bundle.
-    NSMutableArray<NSString *> *candidates = [NSMutableArray new];
-    NSString *lcPath = NSUserDefaults.lcMainBundle.bundlePath;
-    if (lcPath) {
-        if (NSUserDefaults.isLiveProcess) {
-            lcPath = lcPath.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+// ---- fishhook-style rebinding (no inline patching) ----
+// MSHookFunction(send) returned orig NULL live and the game exited, so we
+// never patch libSystem code. Instead rewrite the _send/_recv/_connect
+// symbol pointers (lazy/non-lazy) in guest images to our hooks; orig_*
+// stay the real libSystem functions, so auto injection never recurses.
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <mach/mach.h>
+
+typedef struct {
+    const char *name;   // symbol name in image, e.g. "_send"
+    void *replacement;
+    int count;          // pointers rewritten
+} AntRebind;
+
+static AntRebind g_rebinds[3];
+static BOOL g_rebindCallbackRegistered = NO;
+
+static BOOL ant_image_is_guest(const char *path, const void *header) {
+    if (!path) return NO;
+    // Skip system images and dyld cache.
+    if (strncmp(path, "/System/", 8) == 0 || strncmp(path, "/usr/lib/", 9) == 0)
+        return NO;
+    // Skip our own image (TweakLoader) and CydiaSubstrate.
+    Dl_info info;
+    if (dladdr((void *)hook_send, &info) && info.dli_fbase == header) return NO;
+    if (strstr(path, "CydiaSubstrate")) return NO;
+    if (strstr(path, "TweakLoader")) return NO;
+    return YES;
+}
+
+static void ant_rebind_image(const struct mach_header *mh, intptr_t slide,
+                             const char *path) {
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    if (!ant_image_is_guest(path, mh)) return;
+    const struct mach_header_64 *header = (const struct mach_header_64 *)mh;
+    const uint8_t *cmds = (const uint8_t *)(header + 1);
+    const struct segment_command_64 *linkedit = NULL;
+    const struct symtab_command *symtab = NULL;
+    const struct dysymtab_command *dysymtab = NULL;
+    // First pass: locate linkedit/symtab/dysymtab.
+    const uint8_t *p = cmds;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg =
+                (const struct segment_command_64 *)p;
+            if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit = seg;
+        } else if (lc->cmd == LC_SYMTAB) {
+            symtab = (const struct symtab_command *)p;
+        } else if (lc->cmd == LC_DYSYMTAB) {
+            dysymtab = (const struct dysymtab_command *)p;
         }
-        [candidates addObject:[lcPath stringByAppendingPathComponent:
-            @"Frameworks/CydiaSubstrate.framework/CydiaSubstrate"]];
+        p += lc->cmdsize;
     }
-    NSString *exeDir = [NSBundle mainBundle].bundlePath;
-    if (exeDir) {
-        [candidates addObject:[exeDir stringByAppendingPathComponent:
-            @"Frameworks/CydiaSubstrate.framework/CydiaSubstrate"]];
+    if (!linkedit || !symtab || !dysymtab) return;
+    uintptr_t linkeditBase =
+        (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+    const struct nlist_64 *syms =
+        (const struct nlist_64 *)(linkeditBase + symtab->symoff);
+    const char *strs = (const char *)(linkeditBase + symtab->stroff);
+    const uint32_t *indirect =
+        (const uint32_t *)(linkeditBase + dysymtab->indirectsymoff);
+    // Second pass: symbol-pointer sections in __DATA/__DATA_CONST.
+    p = cmds;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)p;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg =
+                (const struct segment_command_64 *)p;
+            if (strcmp(seg->segname, "__DATA") == 0 ||
+                strcmp(seg->segname, "__DATA_CONST") == 0) {
+                const struct section_64 *secs =
+                    (const struct section_64 *)(seg + 1);
+                for (uint32_t s = 0; s < seg->nsects; s++) {
+                    const struct section_64 *sec = &secs[s];
+                    uint32_t type = sec->flags & SECTION_TYPE;
+                    if (type != S_LAZY_SYMBOL_POINTERS &&
+                        type != S_NON_LAZY_SYMBOL_POINTERS) continue;
+                    if (sec->reserved1 >= dysymtab->nindirectsyms) continue;
+                    void **pointers =
+                        (void **)((uintptr_t)slide + sec->addr);
+                    size_t n = (size_t)(sec->size / sizeof(void *));
+                    for (size_t j = 0; j < n; j++) {
+                        uint32_t symIndex = indirect[sec->reserved1 + j];
+                        if (symIndex == INDIRECT_SYMBOL_ABS ||
+                            symIndex == INDIRECT_SYMBOL_LOCAL ||
+                            symIndex >= symtab->nsyms) continue;
+                        const char *name = strs + syms[symIndex].n_un.n_strx;
+                        for (int r = 0; r < 3; r++) {
+                            if (strcmp(name, g_rebinds[r].name) != 0) continue;
+                            if (pointers[j] == g_rebinds[r].replacement)
+                                continue;
+                            // Make the page writable, rewrite, restore.
+                            uintptr_t page = (uintptr_t)&pointers[j] &
+                                             ~((uintptr_t)PAGE_SIZE - 1);
+                            kern_return_t kr = vm_protect(
+                                mach_task_self(), page, PAGE_SIZE, FALSE,
+                                VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                            if (kr != KERN_SUCCESS) continue;
+                            pointers[j] = g_rebinds[r].replacement;
+                            vm_protect(mach_task_self(), page, PAGE_SIZE,
+                                       FALSE, seg->initprot);
+                            g_rebinds[r].count++;
+                        }
+                    }
+                }
+            }
+        }
+        p += lc->cmdsize;
     }
-    [candidates addObject:@"@executable_path/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"];
-    const char *lastErr = NULL;
-    for (NSString *path in candidates) {
-        ant_hook_step("dang dlopen substrate: %.170s", path.fileSystemRepresentation);
-        dlerror();
-        void *handle = dlopen(path.fileSystemRepresentation, RTLD_LAZY | RTLD_GLOBAL);
-        if (!handle) { lastErr = dlerror(); continue; }
-        fn = (AntMSHookFunction)dlsym(handle, "MSHookFunction");
-        if (!fn) fn = (AntMSHookFunction)dlsym(RTLD_DEFAULT, "MSHookFunction");
-        if (fn) { ant_hook_step("dlopen substrate OK, chuan bi gan hook..."); return fn; }
-        lastErr = "substrate nap duoc nhung khong co MSHookFunction";
+}
+
+static void ant_rebind_new_image(const struct mach_header *mh,
+                                 intptr_t slide) {
+    if (!g_hookInstalled) return;
+    // Find path by matching header among loaded images.
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        if (_dyld_get_image_header(i) == mh) {
+            ant_rebind_image(mh, slide, _dyld_get_image_name(i));
+            return;
+        }
     }
-    ant_hook_step("CHUA gan (dlopen substrate loi: %.170s)",
-                  lastErr ? lastErr : "khong ro");
-    return NULL;
 }
 
 static void ant_install_hooks(void) {
-    // Manual only (menu button, after entering the city): auto-hooking at
-    // startup crashed the game on open in the 9da963bf build.
+    // Manual only (menu button, after entering the city).
     if (g_hookInstalled || g_hookAttempted) return;
-    g_hookAttempted = YES;  // reentry guard; cleared on failure for re-tap
-    AntMSHookFunction MSHookFunction = ant_resolve_mshook();
-    if (!MSHookFunction) { g_hookAttempted = NO; return; }
-    // Default orig to the real functions first, so a failed MSHookFunction
-    // can never leave a hook calling a NULL orig.
+    g_hookAttempted = YES;
+    ant_hook_step("dang tim send/recv/connect goc...");
     orig_send = (void *)dlsym(RTLD_DEFAULT, "send");
     orig_recv = (void *)dlsym(RTLD_DEFAULT, "recv");
     orig_connect = (void *)dlsym(RTLD_DEFAULT, "connect");
@@ -285,26 +370,29 @@ static void ant_install_hooks(void) {
         g_hookAttempted = NO;
         return;
     }
-    // send/recv first (game already connected when this is tapped in the
-    // city, so fd capture works via peer_port); connect last, only for
-    // future reconnects, avoiding patching connect mid-connection.
-    void *orig = NULL;
-    ant_hook_step("dang gan hook send...");
-    MSHookFunction((void *)orig_send, (void *)hook_send, &orig);
-    if (!orig) { ant_hook_step("CHUA gan (hook send loi, orig null)"); g_hookAttempted = NO; return; }
-    orig_send = orig;
-    ant_hook_step("hook send OK, dang gan hook recv...");
-    orig = NULL;
-    MSHookFunction((void *)orig_recv, (void *)hook_recv, &orig);
-    if (!orig) { ant_hook_step("CHUA gan (hook recv loi, orig null)"); g_hookAttempted = NO; return; }
-    orig_recv = orig;
-    ant_hook_step("hook recv OK, dang gan hook connect...");
-    orig = NULL;
-    MSHookFunction((void *)orig_connect, (void *)hook_connect, &orig);
-    if (!orig) { ant_hook_step("CHUA gan (hook connect loi, orig null)"); g_hookAttempted = NO; return; }
-    orig_connect = orig;
+    g_rebinds[0] = (AntRebind){"_send", (void *)hook_send, 0};
+    g_rebinds[1] = (AntRebind){"_recv", (void *)hook_recv, 0};
+    g_rebinds[2] = (AntRebind){"_connect", (void *)hook_connect, 0};
+    ant_hook_step("dang rebind symbol pointer trong image game...");
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        ant_rebind_image(_dyld_get_image_header(i),
+                         _dyld_get_image_vmaddr_slide(i),
+                         _dyld_get_image_name(i));
+    }
+    if (g_rebinds[0].count == 0 && g_rebinds[1].count == 0) {
+        ant_hook_step("CHUA gan (khong tim thay symbol pointer send/recv)");
+        g_hookAttempted = NO;
+        return;
+    }
     g_hookInstalled = YES;
-    ant_hook_step("da gan");
+    if (!g_rebindCallbackRegistered) {
+        g_rebindCallbackRegistered = YES;
+        _dyld_register_func_for_add_image(ant_rebind_new_image);
+    }
+    ant_hook_step("da gan (rebind send:%d recv:%d connect:%d)",
+                  g_rebinds[0].count, g_rebinds[1].count,
+                  g_rebinds[2].count);
 }
 
 // ---- auto daily-task engine (socket injection into the game connection) ----
