@@ -5,9 +5,11 @@
 //  Floating "ANT" button + VMOS-style 3-tab panel (Nhiem vu ngay / Nhiem vu
 //  khac / Su kien) inside Ant Legion, 8085 packet hooks via fishhook-style
 //  symbol-pointer rebinding (MSHookFunction inline hook returned orig NULL
-//  live), socket-only auto ported from Lua/Headless per PORT_CONTRACT,
-//  hard crystal block in the send path, end-of-run point/box claim
-//  including after Stop. Opening the panel installs hooks (rebinding is
+//  live), auto ported from Lua/Headless per PORT_CONTRACT plus dot 1 Lua
+//  UI press (runner + NV37/11/20/19/35/10 + gain_harvest/union_gift +
+//  end-of-run claim by pressing the real NV button; rest socket, events
+//  socket), hard crystal block in the send path, crystal measured
+//  before/after every Lua item. Opening the panel installs hooks (rebinding is
 //  live-safe) and reads live state for all 3 tabs.
 //  Enabled per-app by guestAppInfo[@"enableAntLegion"]; started from
 //  UIKit+GuestHooks constructor like the other built-in tools.
@@ -56,6 +58,35 @@ static void ant_ui_log_push(const char *msg);
 static BOOL ant_blocked_send(int dest, int cmd);
 static id ant_query(int dest, int cmd, const char *payload);
 static int ant_step(int taskId, int dest, int cmd, const char *payload);
+
+// Lua snippet runner API (dot 1 Lua an UI, RESEARCH_IOS_RUNNER).
+typedef enum {
+    ANT_LUA_OK = 0,
+    ANT_LUA_ERR_LOAD,
+    ANT_LUA_ERR_RUNTIME,
+    ANT_LUA_ERR_NO_STATE,
+    ANT_LUA_ERR_TIMEOUT_QUEUE,
+    ANT_LUA_CANCELLED,
+    ANT_LUA_BUSY
+} AntLuaRc;
+typedef struct {
+    AntLuaRc rc;
+    int luaRc;
+    char result[1024];
+    int queueMs;
+    int execMs;
+} AntLuaResult;
+enum { ANT_MODE_SOCKET = 0, ANT_MODE_LUA = 1 };
+enum { ANT_TASK_OK = 0, ANT_TASK_NOT_READY = 1, ANT_TASK_PARTIAL = 2,
+       ANT_TASK_STOPPED = 3 };
+static BOOL ant_lua_exec(const char *tag, NSString *snippet,
+                         int queueTimeoutMs, AntLuaResult *out);
+static void ant_lua_exec_here(const char *tag, NSString *snippet,
+                              AntLuaResult *out);
+static void ant_lua_cancel_pending(void);
+static BOOL ant_lua_wait_ms(int ms);
+static long long ant_lua_crystal(void);
+static volatile BOOL g_luaCacheStale = YES;
 
 // RX responses captured for the auto engine (ring buffer).
 typedef struct { long seq; int dest, cmd; char *json; int len; } AntResp;
@@ -225,6 +256,14 @@ static void ant_on_packet(void *ctx, const AntPacket *p) {
         payload[n] = 0;
     }
     fprintf(f, "%s %s dest=%d cmd=%d %s\n", ts, dir, p->dest, p->cmd, payload);
+    // Quan sat TX: lenh bi chan cung ma khong phai do ant_inject gui
+    // (sn ngoai dai 0x40000000+ cua minh, vd game tu gui khi an nut Lua
+    // UI) -> canh bao ngay. Chi log, khong nuot goi (vo stream/UI treo).
+    if (dir[0] == 'T' && ant_blocked_send(p->dest, p->cmd) &&
+        !(p->sn >= 0x40000000u && p->sn < 0x40100000u)) {
+        fprintf(f, "%s CANH BAO TX lenh kim cuong bi chan (%d,%d) sn=%u "
+                   "khong phai auto gui\n", ts, p->dest, p->cmd, p->sn);
+    }
     fclose(f);
 }
 
@@ -342,7 +381,7 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
     if (addr && addr->sa_family == 2) {
         const struct sockaddr_in *in = (const struct sockaddr_in *)addr;
         int port = (in->sin_port >> 8) | ((in->sin_port & 0xff) << 8);
-        if (port == 8085) g_gameFd = fd;
+        if (port == 8085) { g_gameFd = fd; g_luaCacheStale = YES; }
         if (port == 8085 && g_logPath[0]) {
             char ip[64] = {0};
             inet_ntop(2, &in->sin_addr, ip, sizeof(ip));
@@ -370,11 +409,13 @@ typedef int (*AntLuaLoadString)(void *L, const char *str);
 typedef int (*AntLuaGetTop)(void *L);
 typedef void (*AntLuaSetTop)(void *L, int idx);
 typedef const char *(*AntLuaToLString)(void *L, int idx, size_t *len);
+typedef int (*AntLuaType)(void *L, int idx);
 static AntLuaPcall fn_lua_pcall = NULL;
 static AntLuaLoadString fn_luaL_loadstring = NULL;
 static AntLuaGetTop fn_lua_gettop = NULL;
 static AntLuaSetTop fn_lua_settop = NULL;
 static AntLuaToLString fn_lua_tolstring = NULL;
+static AntLuaType fn_lua_type = NULL;
 
 typedef void *(*AntIl2cppDomainGet)(void);
 typedef const void **(*AntIl2cppGetAssemblies)(void *domain, size_t *size);
@@ -407,6 +448,8 @@ static BOOL ant_lua_resolve(void) {
         fn_lua_settop = (AntLuaSetTop)dlsym(RTLD_DEFAULT, "lua_settop");
     if (!fn_lua_tolstring)
         fn_lua_tolstring = (AntLuaToLString)dlsym(RTLD_DEFAULT, "lua_tolstring");
+    if (!fn_lua_type)
+        fn_lua_type = (AntLuaType)dlsym(RTLD_DEFAULT, "lua_type");
     if (!fn_il2cpp_domain_get)
         fn_il2cpp_domain_get = (AntIl2cppDomainGet)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
     if (!fn_il2cpp_domain_get_assemblies)
@@ -426,13 +469,24 @@ static BOOL ant_lua_resolve(void) {
     if (!fn_il2cpp_thread_attach)
         fn_il2cpp_thread_attach = (AntIl2cppThreadAttach)dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
     return fn_lua_pcall && fn_luaL_loadstring && fn_lua_gettop &&
-           fn_lua_settop && fn_lua_tolstring && fn_il2cpp_domain_get &&
+           fn_lua_settop && fn_lua_tolstring && fn_lua_type &&
+           fn_il2cpp_domain_get &&
            fn_il2cpp_domain_get_assemblies && fn_il2cpp_assembly_get_image &&
            fn_il2cpp_class_from_name && fn_il2cpp_class_get_field_from_name &&
            fn_il2cpp_field_static_get_value && fn_il2cpp_field_get_offset;
 }
 
 static void ant_lua_fail(const char *step);
+static void *g_luaMainStateField = NULL;
+static void *g_luaStateObj = NULL;
+static size_t g_luaLFieldOffset = 0;
+static void *g_luaState = NULL;
+// Validate re truoc moi snippet (main thread): doc lai static mainState
+// + l_ theo offset da cache, so voi cache. Khac -> Lua restart/doi acc,
+// cap nhat cache. NULL -> xoa cache, fetch lai lan sau. Khong bao gio
+// dung L cache ma khong validate (L cu sau relogin la con tro treo).
+static void *ant_lua_state_cached(void);
+static void *ant_lua_fetch_state(void);
 // Walk domain -> assemblies -> SLua.LuaSvr.mainState -> LuaState.l_.
 // Logs the exact step that fails; returns lua_State* or NULL.
 static void *ant_lua_fetch_state(void) {
@@ -483,10 +537,48 @@ static void *ant_lua_fetch_state(void) {
     }
     size_t offset = fn_il2cpp_field_get_offset(lField);
     void *L = *(void **)((char *)stateObj + offset);
+    if (L) {
+        g_luaMainStateField = field;
+        g_luaStateObj = stateObj;
+        g_luaLFieldOffset = offset;
+        g_luaState = L;
+        g_luaCacheStale = NO;
+    }
     ant_log_line("[LUA] il2cpp: %zu assembly, mainState obj=%p, l_ offset=%zu, L=%p",
                  nAsm, stateObj, offset, L);
     if (!L) { ant_lua_fail("LuaState.l_=NULL"); ant_log_line("[LUA] LuaState.l_ = NULL"); }
     return L;
+}
+
+static void *ant_lua_state_cached(void) {
+    if (!g_luaCacheStale && g_luaMainStateField && g_luaState) {
+        void *obj = NULL;
+        fn_il2cpp_field_static_get_value(g_luaMainStateField, &obj);
+        if (!obj) {
+            ant_log_line("[LUA] mainState=NULL, xoa cache lua_State");
+            g_luaMainStateField = NULL;
+            g_luaStateObj = NULL;
+            g_luaState = NULL;
+            g_luaCacheStale = YES;
+            return NULL;
+        }
+        void *L = *(void **)((char *)obj + g_luaLFieldOffset);
+        if (!L) {
+            ant_log_line("[LUA] LuaState.l_=NULL, xoa cache lua_State");
+            g_luaState = NULL;
+            g_luaCacheStale = YES;
+            return NULL;
+        }
+        if (L != g_luaState || obj != g_luaStateObj) {
+            ant_log_line("[LUA] lua_State doi: obj %p->%p L %p->%p "
+                         "(restart/doi acc), cap nhat cache",
+                         g_luaStateObj, obj, g_luaState, L);
+            g_luaStateObj = obj;
+            g_luaState = L;
+        }
+        return g_luaState;
+    }
+    return ant_lua_fetch_state();
 }
 
 static BOOL g_luaProbeRunning = NO;
@@ -505,38 +597,363 @@ static void ant_run_lua_probe(void) {
     }
     g_luaProbeRunning = YES;
     ant_log_line("[LUA] Thu Lua tren main thread=%d", pthread_main_np());
-    void *L = ant_lua_fetch_state();
-    if (L) {
-        static const char *snippet =
-            "local kc='-' local ok,v=pcall(function() return PlayerData:GetCrystal() end) "
-            "if ok and v then kc=tostring(v) end "
-            "return tostring(_VERSION)"
-            "..\" Wins=\"..type(WinsManager)"
-            "..\"/\"..(type(WinsManager)==\"table\" and type(WinsManager.instance) or \"-\")"
-            "..\" GameLuaMain=\"..type(GameLuaMain)"
-            "..\" PlayerData=\"..type(PlayerData)..\" KC=\"..kc";
-        int top = fn_lua_gettop(L);
-        int rc = fn_luaL_loadstring(L, snippet);
-        if (rc == 0) rc = fn_lua_pcall(L, 0, 1, 0);
-        const char *text = fn_lua_tolstring(L, -1, NULL);
-        if (rc == 0) {
-            ant_log_line("[LUA] Thu Lua OK: %s", text ? text : "(khong co ket qua)");
-            snprintf(g_luaStatus, sizeof(g_luaStatus), "OK %s",
-                     text ? text : "(không có kết quả)");
-            const char *kc = text ? strstr(text, "KC=") : NULL;
-            if (kc) {
-                long long bal = strtoll(kc + 3, NULL, 10);
-                if (bal > 0) g_crystalBalance = bal;
-            }
-        } else {
-            ant_log_line("[LUA] Thu Lua loi rc=%d: %s", rc,
-                         text ? text : "(khong co thong bao)");
-            snprintf(g_luaStatus, sizeof(g_luaStatus), "lỗi rc=%d %s", rc,
-                     text ? text : "");
+    static NSString *const snippet =
+        @"local kc='-' local ok,v=pcall(function() return PlayerData:GetCrystal() end) "
+        @"if ok and v then kc=tostring(v) end "
+        @"return tostring(_VERSION)"
+        @"..\" Wins=\"..type(WinsManager)"
+        @"..\"/\"..(type(WinsManager)==\"table\" and type(WinsManager.instance) or \"-\")"
+        @"..\" GameLuaMain=\"..type(GameLuaMain)"
+        @"..\" PlayerData=\"..type(PlayerData)..\" KC=\"..kc";
+    AntLuaResult r;
+    ant_lua_exec_here("probe", snippet, &r);
+    if (r.rc == ANT_LUA_OK) {
+        ant_log_line("[LUA] Thu Lua OK: %s", r.result);
+        snprintf(g_luaStatus, sizeof(g_luaStatus), "OK %s", r.result);
+        const char *kc = strstr(r.result, "KC=");
+        if (kc) {
+            long long bal = strtoll(kc + 3, NULL, 10);
+            if (bal > 0) g_crystalBalance = bal;
         }
-        fn_lua_settop(L, top);
+    } else {
+        ant_log_line("[LUA] Thu Lua loi rc=%d luaRc=%d: %s",
+                     r.rc, r.luaRc, r.result);
+        if (r.rc != ANT_LUA_ERR_NO_STATE)
+            snprintf(g_luaStatus, sizeof(g_luaStatus), "lỗi rc=%d %s",
+                     r.luaRc, r.result);
     }
     g_luaProbeRunning = NO;
+}
+
+
+// ---- Lua snippet runner (dot 1 Lua an UI) ----
+// Worker thread (auto) ra quyet dinh tuan tu; moi buoc la 1 snippet ngan
+// chay tren main thread qua hang doi job + semaphore, worker cho cat lat
+// 50ms kiem Dừng/deadline. Generation chong job tre sau Dừng/timeout/
+// background: job gen lech bi bo qua, khong bao gio an nut cu. Snippet
+// chi tu hang so trong code da review, khong tu params/UI.
+@interface AntLuaJob : NSObject
+@property long gen;
+@property (copy) NSString *tag;
+@property (copy) NSString *snippet;
+@property AntLuaResult result;
+@property dispatch_semaphore_t done;
+@property volatile int state; // 0 cho, 1 dang chay, 2 xong, 3 huy
+@end
+@implementation AntLuaJob
+@end
+
+static volatile long g_luaGen = 0;
+static os_unfair_lock g_luaGenLock = OS_UNFAIR_LOCK_INIT;
+static BOOL g_luaBusy = NO;              // chi main thread doc/ghi
+static double g_luaLastStart = 0;        // nhip toi thieu 120ms, main only
+static int g_luaRuntimeStreak = 0;       // main only
+static volatile BOOL g_luaStopExempt = NO; // claim cuoi luot ke ca khi Dung
+static volatile BOOL g_luaPressedInItem = NO;
+static volatile double g_luaItemDeadline = 0; // 0 = khong deadline muc
+
+static double ant_now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+static long ant_lua_gen_current(void) {
+    os_unfair_lock_lock(&g_luaGenLock);
+    long g = g_luaGen;
+    os_unfair_lock_unlock(&g_luaGenLock);
+    return g;
+}
+static void ant_lua_cancel_pending(void) {
+    os_unfair_lock_lock(&g_luaGenLock);
+    g_luaGen++;
+    os_unfair_lock_unlock(&g_luaGenLock);
+    ant_log_line("[LUA-UI] huy job Lua dang cho (gen=%ld)", ant_lua_gen_current());
+}
+
+// Main thread only: noi duy nhat cham Lua (pump + probe dung chung).
+static void ant_lua_exec_here(const char *tag, NSString *snippet,
+                              AntLuaResult *out) {
+    memset(out, 0, sizeof(*out));
+    out->rc = ANT_LUA_ERR_RUNTIME;
+    if (!pthread_main_np()) {
+        ant_log_line("[LUA-UI] %s: LOI goi exec_here ngoai main thread", tag);
+        out->rc = ANT_LUA_ERR_NO_STATE;
+        snprintf(out->result, sizeof(out->result), "<not-main-thread>");
+        return;
+    }
+    if (g_luaBusy) {
+        out->rc = ANT_LUA_BUSY;
+        snprintf(out->result, sizeof(out->result), "<busy>");
+        ant_log_line("[LUA-UI] %s: BUSY (snippet khac dang chay)", tag);
+        return;
+    }
+    if (!snippet || [snippet length] == 0 || [snippet length] > 8192) {
+        out->rc = ANT_LUA_ERR_LOAD;
+        snprintf(out->result, sizeof(out->result), "<snippet-length>");
+        ant_log_line("[LUA-UI] %s: snippet rong/qua dai, khong chay", tag);
+        return;
+    }
+    if (!ant_lua_resolve()) {
+        out->rc = ANT_LUA_ERR_NO_STATE;
+        snprintf(out->result, sizeof(out->result), "<missing-symbol>");
+        ant_log_line("[LUA-UI] %s: thieu symbol lua_*/il2cpp_*", tag);
+        return;
+    }
+    void *L = ant_lua_state_cached();
+    if (!L) {
+        out->rc = ANT_LUA_ERR_NO_STATE;
+        snprintf(out->result, sizeof(out->result), "<no-state>");
+        ant_log_line("[LUA-UI] %s: khong lay duoc lua_State", tag);
+        return;
+    }
+    g_luaBusy = YES;
+    double t0 = ant_now_sec();
+    int top = fn_lua_gettop(L);
+    if (top < 0 || top > 10000) {
+        ant_log_line("[LUA-UI] %s: stack la top=%d, khong tin L", tag, top);
+        g_luaCacheStale = YES;
+        out->rc = ANT_LUA_ERR_NO_STATE;
+        snprintf(out->result, sizeof(out->result), "<bad-stack>");
+        g_luaBusy = NO;
+        return;
+    }
+    int rc = fn_luaL_loadstring(L, [snippet UTF8String]);
+    BOOL loadErr = (rc != 0);
+    if (rc == 0) rc = fn_lua_pcall(L, 0, 1, 0);
+    out->luaRc = rc;
+    int type = fn_lua_type(L, -1);
+    if (rc == 0 && type == 4) { // LUA_TSTRING
+        size_t len = 0;
+        const char *text = fn_lua_tolstring(L, -1, &len);
+        if (text) {
+            size_t copy = len < sizeof(out->result) - 1
+                ? len : sizeof(out->result) - 1;
+            memcpy(out->result, text, copy);
+            out->result[copy] = 0;
+        }
+        out->rc = ANT_LUA_OK;
+    } else if (rc == 0) {
+        out->rc = ANT_LUA_ERR_RUNTIME;
+        snprintf(out->result, sizeof(out->result), "<type %d>", type);
+    } else {
+        out->rc = loadErr ? ANT_LUA_ERR_LOAD : ANT_LUA_ERR_RUNTIME;
+        if (type == 4) {
+            size_t len = 0;
+            const char *text = fn_lua_tolstring(L, -1, &len);
+            if (text) {
+                size_t copy = len < sizeof(out->result) - 1
+                    ? len : sizeof(out->result) - 1;
+                memcpy(out->result, text, copy);
+                out->result[copy] = 0;
+            }
+        } else {
+            snprintf(out->result, sizeof(out->result), "<type %d>", type);
+        }
+    }
+    fn_lua_settop(L, top);
+    int topAfter = fn_lua_gettop(L);
+    if (topAfter != top) {
+        ant_log_line("[LUA-UI] %s: stack lech %d -> %d, ep settop",
+                     tag, top, topAfter);
+        fn_lua_settop(L, top);
+    }
+    out->execMs = (int)((ant_now_sec() - t0) * 1000);
+    g_luaBusy = NO;
+    if (out->rc == ANT_LUA_ERR_RUNTIME) {
+        if (++g_luaRuntimeStreak >= 3) {
+            g_luaCacheStale = YES;
+            g_luaRuntimeStreak = 0;
+            ant_log_line("[LUA-UI] 3 loi runtime lien tiep, danh dau "
+                         "lua_State stale de fetch lai");
+        }
+    } else if (out->rc == ANT_LUA_OK) {
+        g_luaRuntimeStreak = 0;
+    }
+    char shown[220];
+    snprintf(shown, sizeof(shown), "%.200s", out->result);
+    ant_log_line("[LUA-UI] %s rc=%d luaRc=%d exec=%dms -> %s",
+                 tag, out->rc, out->luaRc, out->execMs, shown);
+    if (out->execMs > 200)
+        ant_log_line("[LUA-UI] CANH BAO snippet %s cham %dms (>200ms)",
+                     tag, out->execMs);
+}
+
+static void ant_lua_pump_job(AntLuaJob *job, double queuedAt) {
+    // main queue
+    if (job.gen != ant_lua_gen_current()) {
+        AntLuaResult r;
+        memset(&r, 0, sizeof(r));
+        r.rc = ANT_LUA_CANCELLED;
+        snprintf(r.result, sizeof(r.result), "<cancelled-gen>");
+        job.result = r;
+        job.state = 3;
+        dispatch_semaphore_signal(job.done);
+        ant_log_line("[LUA-UI] %s: bo job tre (gen lech), khong an",
+                     [job.tag UTF8String]);
+        return;
+    }
+    double now = ant_now_sec();
+    double waitSec = (g_luaLastStart + 0.120) - now;
+    if (waitSec > 0.005) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(waitSec * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            ant_lua_pump_job(job, queuedAt);
+        });
+        return;
+    }
+    job.state = 1;
+    g_luaLastStart = ant_now_sec();
+    AntLuaResult r;
+    ant_lua_exec_here([job.tag UTF8String], job.snippet, &r);
+    r.queueMs = (int)((g_luaLastStart - queuedAt) * 1000);
+    job.result = r;
+    job.state = 2;
+    dispatch_semaphore_signal(job.done);
+}
+
+// Worker thread: gui snippet, cho ket qua cat lat kiem Dung + deadline muc.
+// CAM goi tu main thread (deadlock tu cho chinh minh).
+static BOOL ant_lua_exec(const char *tag, NSString *snippet,
+                         int queueTimeoutMs, AntLuaResult *out) {
+    memset(out, 0, sizeof(*out));
+    if (pthread_main_np()) {
+        ant_log_line("[LUA-UI] %s: LOI goi ant_lua_exec sync tu main thread",
+                     tag);
+        out->rc = ANT_LUA_ERR_NO_STATE;
+        snprintf(out->result, sizeof(out->result), "<sync-on-main>");
+        return NO;
+    }
+    if (queueTimeoutMs <= 0) queueTimeoutMs = 8000;
+    AntLuaJob *job = [[AntLuaJob alloc] init];
+    job.gen = ant_lua_gen_current();
+    job.tag = NSSTR(tag);
+    job.snippet = snippet;
+    job.done = dispatch_semaphore_create(0);
+    job.state = 0;
+    double queuedAt = ant_now_sec();
+    double deadline = queuedAt + queueTimeoutMs / 1000.0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ant_lua_pump_job(job, queuedAt);
+    });
+    for (;;) {
+        long w = dispatch_semaphore_wait(
+            job.done, dispatch_time(DISPATCH_TIME_NOW, 50 * 1000 * 1000));
+        if (w == 0) {
+            *out = job.result;
+            return out->rc == ANT_LUA_OK;
+        }
+        if (g_autoStop && !g_luaStopExempt) {
+            ant_lua_cancel_pending(); // job tre tu bo qua o pump
+            out->rc = ANT_LUA_CANCELLED;
+            snprintf(out->result, sizeof(out->result), "<stopped>");
+            ant_log_line("[LUA-UI] %s: Dung, huy cho snippet", tag);
+            return NO;
+        }
+        if (g_luaItemDeadline > 0 && ant_now_sec() > g_luaItemDeadline &&
+            !g_luaStopExempt) {
+            ant_lua_cancel_pending();
+            out->rc = ANT_LUA_CANCELLED;
+            snprintf(out->result, sizeof(out->result), "<item-deadline>");
+            ant_log_line("[LUA-UI] %s: het deadline muc, huy cho snippet",
+                         tag);
+            return NO;
+        }
+        if (job.state == 0 && ant_now_sec() > deadline) {
+            ant_lua_cancel_pending();
+            out->rc = ANT_LUA_ERR_TIMEOUT_QUEUE;
+            snprintf(out->result, sizeof(out->result), "<queue-timeout>");
+            ant_log_line("[LUA-UI] %s: cho main qua %dms, huy job "
+                         "(khong chay tre)", tag, queueTimeoutMs);
+            return NO;
+        }
+        // state==1: snippet dang chay tren main, khong timeout thuc thi
+        // duoc tu ngoai; cho tiep (snippet ngan theo ngan sach).
+    }
+}
+
+// UI/main: khong cho, completion tren main queue.
+__attribute__((unused)) static void ant_lua_exec_async(const char *tag, NSString *snippet,
+                               void (^done)(AntLuaResult *res)) {
+    NSString *tagStr = NSSTR(tag);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AntLuaResult r;
+        ant_lua_exec_here([tagStr UTF8String], snippet, &r);
+        if (done) done(&r);
+    });
+}
+
+static BOOL ant_lua_wait_ms(int ms) {
+    double end = ant_now_sec() + ms / 1000.0;
+    for (;;) {
+        if (g_autoStop && !g_luaStopExempt) return NO;
+        if (g_luaItemDeadline > 0 && ant_now_sec() > g_luaItemDeadline &&
+            !g_luaStopExempt)
+            return NO;
+        double left = end - ant_now_sec();
+        if (left <= 0) return YES;
+        usleep((useconds_t)((left < 0.05 ? left : 0.05) * 1000000));
+    }
+}
+
+static BOOL ant_lua_result_is(const AntLuaResult *r, const char *prefix) {
+    return r && strncmp(r->result, prefix, strlen(prefix)) == 0;
+}
+static NSString *ant_lua_result_field(const AntLuaResult *r, NSString *key) {
+    if (!r) return nil;
+    NSString *text = NSSTR(r->result);
+    if (!text) return nil;
+    NSString *needle = [NSString stringWithFormat:@"%@=", key];
+    NSRange at = [text rangeOfString:needle];
+    if (at.location == NSNotFound) return nil;
+    NSString *rest = [text substringFromIndex:at.location + at.length];
+    NSCharacterSet *stop = [NSCharacterSet
+        characterSetWithCharactersInString:@" |;\n"];
+    NSRange end = [rest rangeOfCharacterFromSet:stop];
+    if (end.location != NSNotFound) rest = [rest substringToIndex:end.location];
+    return rest;
+}
+static int ant_lua_result_int(const AntLuaResult *r, NSString *key, int def) {
+    NSString *v = ant_lua_result_field(r, key);
+    return v ? [v intValue] : def;
+}
+
+// Poll snippet toi khi result "OK|..." / "ERR|..." / timeout / Dung.
+__attribute__((unused)) static BOOL ant_lua_poll(const char *tag, NSString *snippet,
+                         int timeoutMs, int intervalMs, AntLuaResult *out) {
+    double end = ant_now_sec() + timeoutMs / 1000.0;
+    for (;;) {
+        if (!ant_lua_exec(tag, snippet, 0, out)) return NO;
+        if (ant_lua_result_is(out, "OK|")) return YES;
+        if (ant_lua_result_is(out, "ERR|")) return NO;
+        if (ant_now_sec() >= end) return NO;
+        if (!ant_lua_wait_ms(intervalMs > 0 ? intervalMs : 300)) return NO;
+    }
+}
+
+// Kim cuong qua Lua (PlayerData:GetCrystal, da verified o probe); -1 neu
+// khong doc duoc. Worker thread only (di qua ant_lua_exec).
+static long long ant_lua_crystal(void) {
+    AntLuaResult r;
+    static NSString *const snippet =
+        @"local ok,v=pcall(function() return PlayerData:GetCrystal() end) "
+        @"if ok and v then return 'KC='..tostring(v) end return 'KC=-'";
+    if (!ant_lua_exec("crystal", snippet, 0, &r)) return -1;
+    NSString *v = ant_lua_result_field(&r, @"KC");
+    if (!v || [v isEqualToString:@"-"]) return -1;
+    long long bal = [v longLongValue];
+    if (bal >= 0) g_crystalBalance = bal;
+    return bal;
+}
+
+__attribute__((unused)) static NSString *ant_lua_escape(NSString *s) {
+    if (!s) return @"";
+    NSString *out = [s stringByReplacingOccurrencesOfString:@"\\"
+                                                 withString:@"\\\\"];
+    out = [out stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
+    out = [out stringByReplacingOccurrencesOfString:@"\n" withString:@"\\n"];
+    out = [out stringByReplacingOccurrencesOfString:@"\r" withString:@"\\r"];
+    return out;
 }
 
 // ---- fishhook-style rebinding (no inline patching) ----
@@ -928,8 +1345,8 @@ static void ant_claim_end(void) {
 
 
 // ---- port engine: helpers, params, catalogs (VMOS panel parity effort) ----
-// Socket-only final step like Headless; iOS cannot press game UI, so the
-// Lua main-screen gate is replaced by feature-gate + live state queries.
+// Socket final step like Headless for most items; dot 1 Lua UI items
+// press real game UI via the snippet runner (see kLuaCaps).
 
 static NSMutableArray *g_uiLogLines = nil;   // last log lines for panel
 static NSMutableDictionary *g_gateCache = nil; // dest -> NSNumber 1 open / 0 closed / -1 unknown
@@ -2672,6 +3089,1866 @@ static int run_adventure_loop(int tid, int maxRounds) {
 }
 
 // ---- daily dispatch ----
+// ---- Lua UI snippets: verbatim from PC top-level lua_send.py /
+// daily_tasks.py builders (result-string contracts unchanged).
+// Only parameter interpolation differs (NSString format).
+
+static NSString *const kSnipBack =
+    @"WinsOpenManager.hasBackUIWinList = false; local _ok, _err = pcall(function() WinsOpenManager:BackUIWinList() end); return 'BACK ok=' .. tostring(_ok) .. ' handled=' .. "
+    @"tostring(WinsOpenManager.hasBackUIWinList)";
+
+static NSString *const kSnipDailyBoxes =
+    @"local d = ActiveRewardData and ActiveRewardData.ActiveRewardDto; if not d then return 'NO_DTO' end; local out = {'score=' .. tostring(d.score)}; local bl = "
+    @"ActiveRewardData:GetBoxDataList(1); local function _box(i, b) out[#out+1] = 'BOX|' .. tostring(i) .. '|' .. tostring(b.id) .. '|' .. tostring(b.score) .. '|' .. "
+    @"tostring(ActiveRewardData:IsBoxCanReceive(1, b)) .. '|' .. tostring(ActiveRewardData:IsBoxReceived(1, b.id)) end; if bl ~= nil and bl.length ~= nil and bl.GetItem ~= nil then for i "
+    @"= 0, bl.length - 1 do _box(i, bl:GetItem(i)) end elseif type(bl) == 'table' then local _i = 0; for _, b in pairs(bl) do if type(b) == 'table' and b.id ~= nil then _box(_i, b); _i = "
+    @"_i + 1 end end end; local fin, rew, fin_score = 0, 0, 0; local tl = ActiveRewardData.TaskList; if tl then for _, t in pairs(tl) do if t.taskStatus == 3 then fin = fin + 1; local "
+    @"ok_lo, lo = pcall(function() return BaseDataManager:getSingleBaseDataByAttr('ActiveRewardTask', {id=t.taskId}) end); if ok_lo and lo and tonumber(lo.score) then fin_score = "
+    @"fin_score + tonumber(lo.score) end elseif t.taskStatus == 4 then rew = rew + 1 end end end; out[#out+1] = 'finished=' .. fin; out[#out+1] = 'finished_score=' .. fin_score; "
+    @"out[#out+1] = 'rewarded=' .. rew; return table.concat(out, '\\n')";
+
+static NSString *const kSnipDailyCanReceive =
+    @"local w = GameObject.Find('UI Root/Layer_UI/TaskPanel(Clone)'); if w == nil or w.activeInHierarchy ~= true then return 'NO_PANEL' end; local grid = "
+    @"w.transform:Find('PanelAnchor/TabContents/PersonalActiveRewardSubPanel/mid/ScrollView/Anchor/GridList'); if grid == nil then return 'NO_GRID' end; local found = nil; local function "
+    @"walk(tr) if found ~= nil then return end; if tr.name == 'btnCanReceive' and tr.gameObject.activeInHierarchy == true then found = tr.gameObject; return end; for i = 0, tr.childCount "
+    @"- 1 do walk(tr:GetChild(i)) end end; walk(grid); if found == nil then return 'NO_CAN_RECEIVE' end; found:SendMessage('OnClick'); return 'CLICKED_CAN_RECEIVE'";
+
+static NSString *const kSnipDailyClose =
+    @"local w = GameObject.Find('UI Root/Layer_UI/TaskPanel(Clone)'); if w == nil then return 'NO_PANEL' end; local b = w.transform:Find('PanelAnchor/CommomBg/btnBack'); if b == nil then "
+    @"return 'NO_BTN' end; b.gameObject:SendMessage('OnClick'); return 'CLICKED_BACK'";
+
+static NSString *const kSnipDailyPersonal =
+    @"local w = GameObject.Find('UI Root/Layer_UI/TaskPanel(Clone)'); if w == nil or w.activeInHierarchy ~= true then return 'NO_PANEL' end; local p = "
+    @"w.transform:Find('PanelAnchor/TabContents/PersonalActiveRewardSubPanel'); if p ~= nil and p.gameObject.activeInHierarchy == true then return 'PERSONAL' end; return 'OTHER_TAB'";
+
+static NSString *const kSnipDailyPersonalBtn =
+    @"local w = GameObject.Find('UI Root/Layer_UI/TaskPanel(Clone)'); if w == nil or w.activeInHierarchy ~= true then return 'NO_PANEL' end; local b = "
+    @"w.transform:Find('PanelAnchor/TabBtns/ToggleGroup/PersonalBtn'); if b == nil or b.gameObject.activeInHierarchy ~= true then return 'NO_PERSONALBTN' end; "
+    @"b.gameObject:SendMessage('OnClick'); return 'CLICKED_PERSONALBTN'";
+
+static NSString *const kSnipDailyTaskBtn =
+    @"local b = GameObject.Find('UI Root/Layer_MENU/MainPanel(Clone)/BottomAnchor/container/Bottom/Grid/TaskBtn'); if b == nil or b.activeInHierarchy ~= true then return 'NO_TASKBTN' "
+    @"end; b:SendMessage('OnClick'); return 'CLICKED_TASKBTN'";
+
+static NSString *const kSnipFlowerClick =
+    @"local w = GameObject.Find('UI Root/Layer_UI/WaterFlowerWin(Clone)'); if w == nil or w.activeInHierarchy ~= true then return 'NO_WIN' end; local btn = "
+    @"w.transform:Find('Anchor/GetFlowerBtn'); if btn == nil or btn.gameObject.activeInHierarchy ~= true then return 'NO_BTN' end; local d = WaterFlowerData and WaterFlowerData.selfInfo "
+    @"or nil; local st = (d ~= nil and d.status ~= nil) and tonumber(d.status) or nil; local sp = btn.gameObject:GetComponent('UISprite'); local sp_name = sp and tostring(sp.spriteName "
+    @"or '') or ''; local sp_low = string.lower(sp_name); local col_ok = true; if sp ~= nil and sp.color ~= nil then   col_ok = (tonumber(sp.color.r or 1) >= 0.7 and tonumber(sp.color.g "
+    @"or 1) >= 0.7) end; local not_gray = (not sp_low:find('hui')) and (not sp_low:find('gray')) and (not sp_low:find('grey')); if st ~= 1 or not col_ok or not not_gray then   return "
+    @"'NOT_READY|sp=' .. sp_name .. '|st=' .. tostring(st) end; local ok, err = pcall(function() btn.gameObject:SendMessage('OnClick') end); if not ok then return 'FAIL|err=' .. "
+    @"tostring(err) end; return 'HARVESTED_BTN|sp=' .. sp_name .. '|st=' .. tostring(st)";
+
+static NSString *const kSnipFlowerState =
+    @"local _d = WaterFlowerData and WaterFlowerData.selfInfo or nil; if _d == nil or _d.status == nil then return 'FLOWER_STATE no-info' end; return 'FLOWER_STATE ok status=' .. "
+    @"tostring(tonumber(_d.status) or 0) .. ' count=' .. tostring(tonumber(_d.count) or 0) .. ' level=' .. tostring(tonumber(_d.level) or 0)";
+
+static NSString *const kSnipGainBubble =
+    @"--OTHERD action=gain_bubble \nlocal _gain = {}; for _k, _v in pairs(GainData and GainData.allResourceInfoList or {}) do _gain[tostring(_v.id or _k)] = true end; local _found = nil; "
+    @"local _status = nil; for _i, _b in ipairs(BuildingData and BuildingData.BuildingInfo or {}) do if _found == nil and _gain[tostring(_b.id)] and _b.positionId then local _go = "
+    @"BuildController.GetBuildingPositionGameObject(_b.positionId); if _go then local function _w(_tr) if _found ~= nil then return end; local _c = _tr.gameObject:GetComponent(LuaItems); "
+    @"local _lt = _c and _c.luaTable; if _lt and type(_lt.OnMouseClick) == 'function' and type(_lt.currStatus) == 'string' and string.sub(_lt.currStatus, 1, 9) == 'resource_' and "
+    @"_tr.gameObject.activeInHierarchy == true then _found = _lt; _status = _lt.currStatus; return end; for _j = 0, _tr.childCount - 1 do _w(_tr:GetChild(_j)) end end; _w(_go.transform) "
+    @"end end end; if _found == nil then return 'OTHERD_PRESS no-item' end; local _ok, _err = pcall(function() _found:OnMouseClick(nil) end); if not _ok then return 'OTHERD_PRESS fail "
+    @"err=' .. tostring(_err) end; return 'OTHERD_PRESS ok bubble=' .. tostring(_status)";
+
+static NSString *const kSnipGainState =
+    @"local _now = (ServerTimeManager and ServerTimeManager.instance and tonumber(ServerTimeManager.instance.curTime)) or 0; local _vals = {}; local _tot = 0; local _pop = 0; local "
+    @"_poptot = 0; local _below = 0; for _k, _v in pairs((GainData and GainData.allResourceInfoList) or {}) do local _val = 0; pcall(function() _val = GainData:GetCurrHasPopValue(_v.id "
+    @"or _k) end); _val = tonumber(_val) or 0; if _val > 0 then _tot = _tot + _val; local _can = false; pcall(function() _can = GainData:CheckResCanPopTip(_v.id or _k) end); if _can == "
+    @"true then _pop = _pop + 1; _poptot = _poptot + _val else _below = _below + 1 end; _vals[#_vals + 1] = tostring(_v.id or _k) .. ':' .. tostring(_val) .. ':' .. tostring(_can == true "
+    @"and 1 or 0) end end; return 'OTHER_STATE kind=d_gain now=' .. tostring(_now) .. ' count=' .. tostring(#_vals) .. ' pop=' .. tostring(_pop) .. ' poptotal=' .. tostring(_poptot) .. ' "
+    @"below=' .. tostring(_below) .. ' total=' .. tostring(_tot) .. ' values=' .. table.concat(_vals, ',')";
+
+static NSString *const kSnipGotoCity =
+    @"GameLevelManager:LoadLevel(SceneName.CITY_SCENE,nil,nil,false,nil,nil); return 'NAV_GOTO_CITY sent'";
+
+static NSString *const kSnipMainCheck =
+    @"local city = (GameLevelManager ~= nil and SceneName ~= nil and GameLevelManager.curScene == SceneName.CITY_SCENE); local mp = GameObject.Find('UI "
+    @"Root/Layer_MENU/MainPanel(Clone)'); local menu = (mp ~= nil and mp.activeSelf == true); local function _active_kids(path, skip_set)   local g = GameObject.Find(path); if g == nil "
+    @"then return '' end;   local tr = g.transform; local names = {};   for i = 0, tr.childCount - 1 do local c = tr:GetChild(i);     if c ~= nil and c.gameObject.activeSelf and not "
+    @"(skip_set and skip_set[tostring(c.name)]) then       names[#names + 1] = tostring(c.name) end end;   return table.concat(names, ',') end; local ui = _active_kids('UI "
+    @"Root/Layer_UI', nil); local top = _active_kids('UI Root/Layer_TOP_UI', nil); local sc = _active_kids('UI Root/Layer_SCENE', nil); local tips = _active_kids('UI Root/Layer_TIPS', "
+    @"{['UIFlyWordPanel(Clone)']=true, ['ActStageTipsWin(Clone)']=true}); local eff = _active_kids('UI Root/Layer_EFFECT', {['FlyRewardWin(Clone)']=true, "
+    @"['RollNoticePanel(Clone)']=true}); return 'MAIN_CHECK city=' .. tostring(city) .. ' menu=' .. tostring(menu)   .. ' ui=' .. ui .. ' top=' .. top .. ' scene=' .. sc .. ' tips=' .. "
+    @"tips .. ' effect=' .. eff";
+
+static NSString *const kSnipNavScene =
+    @"return 'NAV_SCENE city=' .. tostring(GameLevelManager.curScene == SceneName.CITY_SCENE)";
+
+static NSString *const kSnipPubRoom =
+    @"local _r = GameObject.Find('UI Root/Layer_UI/PubMainView(Clone)') local _exists = (_r ~= nil) local _room = (_r ~= nil and _r.activeInHierarchy == true) local _ov = {} for _, ln in "
+    @"ipairs({'UI Root/Layer_TOP_UI', 'UI Root/Layer_UI', 'UI Root/Layer_SCENE', 'UI Root/Layer_TIPS'}) do   local lay = GameObject.Find(ln)   if lay and lay.transform then     for i = "
+    @"0, lay.transform.childCount - 1 do       local c = lay.transform:GetChild(i).gameObject       if c and c.activeSelf and c.name ~= 'PubMainView(Clone)'          and c.name ~= "
+    @"'UIFlyWordPanel(Clone)' and c.name ~= 'ActStageTipsWin(Clone)'          and c.name ~= 'MainPanel(Clone)' then         table.insert(_ov, tostring(c.name))       end     end   end "
+    @"end return 'PUB_ROOM exists=' .. tostring(_exists) .. ' room=' .. tostring(_room) .. ' overlays=' .. table.concat(_ov, ',')";
+
+static NSString *const kSnipQuizOk =
+    @"local _w = GameObject.Find('UI Root/Layer_UI/OnlineGiftFAQWin(Clone)'); if _w == nil or not _w.activeInHierarchy then return 'QUIZ_OK no-win' end; local function _find_k(_t, _n) if "
+    @"_t.name == _n then return _t end; for _i = 0, _t.childCount - 1 do local _r = _find_k(_t:GetChild(_i), _n); if _r ~= nil then return _r end end; return nil end; local _btn = "
+    @"_find_k(_w.transform, 'BtnOk'); if _btn == nil or not _btn.gameObject.activeInHierarchy then return 'QUIZ_OK no-btn' end; local _ok, _err = pcall(function() "
+    @"_btn.gameObject:SendMessage('OnClick') end); if not _ok then return 'QUIZ_OK fail err=' .. tostring(_err) end; return 'QUIZ_OK ok via=BtnOk'";
+
+static NSString *const kSnipQuizQuestion =
+    @"local _d = OnlineGiftData.playerAnswerInfoDto; if _d == nil then return 'QUIZ_Q no-info' end; return 'QUIZ_Q ok subjectId=' .. tostring(_d.subjectId) .. ' nextTime=' .. "
+    @"tostring(_d.nextTime)";
+
+static NSString *const kSnipUnionGiftClaim =
+    @"local _g = GameObject.Find('UI Root/Layer_UI/UnionGift(Clone)'); if _g == nil or _g.activeInHierarchy ~= true then return 'UNION_CLAIM no-panel' end; local _found = nil; local "
+    @"_fname = nil; local function _walk(_tr, _in_grid) if _found ~= nil then return end; local _grid = _in_grid or _tr.name == 'GridList'; if _grid and (_tr.name == 'BtnOpen' or "
+    @"_tr.name == 'BtnReceive') and _tr.gameObject.activeInHierarchy == true then _found = _tr.gameObject; _fname = _tr.name; return end; for _i = 0, _tr.childCount - 1 do "
+    @"_walk(_tr:GetChild(_i), _grid) end end; _walk(_g.transform, false); if _found == nil then return 'UNION_CLAIM none' end; local _ok, _err = pcall(function() "
+    @"_found:SendMessage('OnClick') end); if not _ok then return 'UNION_CLAIM fail err=' .. tostring(_err) end; return 'UNION_CLAIM ok btn=' .. tostring(_fname)";
+
+static NSString *const kSnipUnionGiftEntry =
+    @"local _g = GameObject.Find('UI Root/Layer_UI/UnionMain(Clone)'); if _g == nil or _g.activeInHierarchy ~= true then return 'UNION_GIFT_ENTRY no-panel' end; local _found = nil; local "
+    @"function _walk(_tr) if _found ~= nil then return end; if _tr.name == 'ImgType' and _tr.gameObject.activeInHierarchy == true then local _sp = _tr.gameObject:GetComponent(UISprite); "
+    @"if _sp ~= nil and tostring(_sp.spriteName) == 'pic_lianmengliwu' then local _p = _tr.parent; while _p ~= nil and _p ~= _g.transform do local _bg = _p:Find('Bg'); if _bg ~= nil and "
+    @"_bg.gameObject.activeInHierarchy == true then _found = _bg.gameObject; return end; _p = _p.parent end end end; for _i = 0, _tr.childCount - 1 do _walk(_tr:GetChild(_i)) end end; "
+    @"_walk(_g.transform); if _found == nil then return 'UNION_GIFT_ENTRY not-found' end; local _ok, _err = pcall(function() _found:SendMessage('OnClick') end); if not _ok then return "
+    @"'UNION_GIFT_ENTRY fail err=' .. tostring(_err) end; return 'UNION_GIFT_ENTRY ok icon=pic_lianmengliwu'";
+
+static NSString *const kSnipUnionGiftState =
+    @"local _unrec = 0; local _tot = 0; local _del = 0; local _now = (ServerTimeManager and ServerTimeManager.instance and tonumber(ServerTimeManager.instance.curTime)) or 0; if "
+    @"UnionGiftData and type(UnionGiftData.dataInfo) == 'table' then for _k, _v in pairs(UnionGiftData.dataInfo) do if type(_v) == 'table' then _tot = _tot + 1; local _st = "
+    @"tonumber(_v.status); if _st ~= 1 and (tonumber(_v.endTime) or 0) > _now then _unrec = _unrec + 1 end; if _st == 1 or (tonumber(_v.endTime) or 0) < _now then _del = _del + 1 end end "
+    @"end end; return 'OTHER_STATE kind=union_gift tot=' .. tostring(_tot) .. ' unrec=' .. tostring(_unrec) .. ' canDelete=' .. tostring(_del)";
+
+static NSString *const kSnipUnionHelpPress =
+    @"local _w = GameObject.Find('UI Root/Layer_UI/UnionHelpBuilding(Clone)'); if _w == nil or not _w.activeInHierarchy then return 'UNION_HELP no-win' end; local _n = 0; local _l = "
+    @"UnionHelpData and UnionHelpData:GetUnionHelpDtos() or nil; if _l ~= nil then for _k, _v in pairs(_l) do _n = _n + 1 end end; local _kh = UnionHelpData and "
+    @"UnionHelpData:GetDragonKingHelpDtos() or nil; if _kh ~= nil then for _k, _v in pairs(_kh) do _n = _n + 1 end end; if _n <= 0 then return 'UNION_HELP no-help helps=0' end; local "
+    @"function _find_h(_t, _n) if _t.name == _n then return _t end; for _i = 0, _t.childCount - 1 do local _r = _find_h(_t:GetChild(_i), _n); if _r ~= nil then return _r end end; return "
+    @"nil end; local _btn = _find_h(_w.transform, 'BtnHelpAll'); if _btn == nil or not _btn.gameObject.activeInHierarchy then return 'UNION_HELP no-btn helps=' .. _n end; local _ok, _err "
+    @"= pcall(function() _btn.gameObject:SendMessage('OnClick') end); if not _ok then return 'UNION_HELP fail err=' .. tostring(_err) end; return 'UNION_HELP ok helps=' .. _n .. ' "
+    @"via=BtnHelpAll'";
+
+static NSString *const kSnipUnionMain =
+    @"local um = GameObject.Find('UI Root/Layer_UI/UnionMain(Clone)'); if um ~= nil and um.activeSelf == true then return 'UNION_MAIN ok via=already-open' end; local btn = "
+    @"GameObject.Find('UI Root/Layer_MENU/MainPanel(Clone)/BottomAnchor/container/Bottom/Grid/UnionBtn'); if btn == nil then return 'UNION_MAIN no-btn' end; local ok, err = "
+    @"pcall(function() btn:SendMessage('OnClick') end); if not ok then return 'UNION_MAIN fail err=' .. tostring(err) end; return 'UNION_MAIN ok via=UnionBtn'";
+
+static NSString *const kSnipVipCheck =
+    @"local _press = false; local _panel = nil; for _li, _lp in ipairs({'UI Root/Layer_UI', 'UI Root/Layer_TOP_UI', 'UI Root/Layer_TIPS', 'UI Root/Layer_EFFECT', 'UI Root/Layer_SCENE'}) "
+    @"do local _lay = GameObject.Find(_lp); if _lay ~= nil then for _i = 0, _lay.transform.childCount - 1 do local _c = _lay.transform:GetChild(_i); if _c ~= nil and tostring(_c.name) == "
+    @"'VipLoginWin(Clone)' and _c.gameObject.activeInHierarchy == true then _panel = _c; break end end end if _panel ~= nil then break end end; if _panel == nil then return 'VIP_LOGIN "
+    @"none' end; if not _press then return 'VIP_LOGIN still-open' end; local _btn = nil; local function _walk(_t) if _btn ~= nil then return end; if tostring(_t.name) == 'BtnClose' and "
+    @"_t.gameObject.activeInHierarchy == true then _btn = _t.gameObject; return end; for _j = 0, _t.childCount - 1 do _walk(_t:GetChild(_j)) end end; _walk(_panel); if _btn == nil then "
+    @"return 'VIP_LOGIN no-btn' end; local _ok, _err = pcall(function() _btn:SendMessage('OnClick') end); if not _ok then return 'VIP_LOGIN fail err=' .. tostring(_err) end; return "
+    @"'VIP_LOGIN closed btn=BtnClose'";
+
+static NSString *const kSnipVipClose =
+    @"local _press = true; local _panel = nil; for _li, _lp in ipairs({'UI Root/Layer_UI', 'UI Root/Layer_TOP_UI', 'UI Root/Layer_TIPS', 'UI Root/Layer_EFFECT', 'UI Root/Layer_SCENE'}) "
+    @"do local _lay = GameObject.Find(_lp); if _lay ~= nil then for _i = 0, _lay.transform.childCount - 1 do local _c = _lay.transform:GetChild(_i); if _c ~= nil and tostring(_c.name) == "
+    @"'VipLoginWin(Clone)' and _c.gameObject.activeInHierarchy == true then _panel = _c; break end end end if _panel ~= nil then break end end; if _panel == nil then return 'VIP_LOGIN "
+    @"none' end; if not _press then return 'VIP_LOGIN still-open' end; local _btn = nil; local function _walk(_t) if _btn ~= nil then return end; if tostring(_t.name) == 'BtnClose' and "
+    @"_t.gameObject.activeInHierarchy == true then _btn = _t.gameObject; return end; for _j = 0, _t.childCount - 1 do _walk(_t:GetChild(_j)) end end; _walk(_panel); if _btn == nil then "
+    @"return 'VIP_LOGIN no-btn' end; local _ok, _err = pcall(function() _btn:SendMessage('OnClick') end); if not _ok then return 'VIP_LOGIN fail err=' .. tostring(_err) end; return "
+    @"'VIP_LOGIN closed btn=BtnClose'";
+
+static NSString *const kSnipWishingFree =
+    @"local _d = TreviFountainData and TreviFountainData.wishingDto or nil; if _d == nil or _d.freeCount == nil then return 'WISH_FREE no-info' end; return 'WISH_FREE ok free=' .. "
+    @"tostring(tonumber(_d.freeCount) or 0)";
+
+static NSString *const kSnipWorshipBxh =
+    @"local btn = GameObject.Find('UI Root/Layer_MENU/MainPanel(Clone)/BottomAnchor/container/Bottom/MoreSp/MoreGridList/RankBtn'); if btn == nil or btn.activeInHierarchy ~= true then "
+    @"return 'WORSHIP_BXH no-btn' end; local ok, err = pcall(function() btn:SendMessage('OnClick') end); if not ok then return 'WORSHIP_BXH fail err=' .. tostring(err) end; return "
+    @"'WORSHIP_BXH ok via=RankBtn'";
+
+static NSString *const kSnipWorshipMore =
+    @"local sp = GameObject.Find('UI Root/Layer_MENU/MainPanel(Clone)/BottomAnchor/container/Bottom/MoreSp'); if sp ~= nil and sp.activeSelf == true then return 'WORSHIP_MORE ok "
+    @"via=already-open' end; local btn = GameObject.Find('UI Root/Layer_MENU/MainPanel(Clone)/BottomAnchor/container/Bottom/Grid/MoreBtn'); if btn == nil then return 'WORSHIP_MORE "
+    @"no-btn' end; local ok, err = pcall(function() btn:SendMessage('OnClick') end); if not ok then return 'WORSHIP_MORE fail err=' .. tostring(err) end; local sp2 = GameObject.Find('UI "
+    @"Root/Layer_MENU/MainPanel(Clone)/BottomAnchor/container/Bottom/MoreSp'); return 'WORSHIP_MORE ok via=MoreBtn open=' .. tostring(sp2 ~= nil and sp2.activeSelf == true)";
+
+static NSString *const kSnipWorshipMoreOpen =
+    @"local sp = GameObject.Find('UI Root/Layer_MENU/MainPanel(Clone)/BottomAnchor/container/Bottom/MoreSp'); return (sp ~= nil and sp.activeSelf == true) and 'YES' or 'NO'";
+
+static NSString *const kSnipWorshipPress =
+    @"local _w = GameObject.Find('UI Root/Layer_UI/PersonalRankView(Clone)'); if _w == nil or not _w.activeInHierarchy then return 'WORSHIP_PRESS no-win' end; local _btns = {}; local "
+    @"_disabled = false; local function _in_grid(_t) local _c = _t.parent; while _c ~= nil do if _c.name == 'GridList' then return true end; _c = _c.parent end; return false end; local "
+    @"function _walk(_t) if _t.name == 'BtnWorship' and _t.gameObject.activeInHierarchy and _in_grid(_t) then _btns[#_btns + 1] = _t.gameObject end; if _t.name == 'BtnWorshipDisabled' "
+    @"and _t.gameObject.activeInHierarchy and _in_grid(_t) then _disabled = true end; for _i = 0, _t.childCount - 1 do _walk(_t:GetChild(_i)) end end; _walk(_w.transform); if #_btns == 0 "
+    @"then if _disabled then return 'WORSHIP_PRESS disabled' end; return 'WORSHIP_PRESS no-btn' end; if #_btns > 1 then return 'WORSHIP_PRESS multi=' .. #_btns end; local _ok, _err = "
+    @"pcall(function() _btns[1]:SendMessage('OnClick') end); if not _ok then return 'WORSHIP_PRESS fail err=' .. tostring(_err) end; return 'WORSHIP_PRESS ok via=BtnWorship'";
+
+static NSString *ant_snip_check_panel(NSString *panel) {
+    return [NSString stringWithFormat:
+        @"local g = GameObject.Find('UI Root/Layer_UI/%@') or GameObject.Find('UI Root/Layer_SCENE/%@') or GameObject.Find('UI Root/Layer_TOP_UI/%@'); local ui = "
+        @"GameObject.Find('UI Root/Layer_UI'); local kids = 'nil'; if ui ~= nil then local tr = ui.transform; local names = {}; for i = 0, tr.childCount - 1 do local c = "
+        @"tr:GetChild(i); if c ~= nil then names[#names + 1] = tostring(c.name) end end; kids = table.concat(names, ',') end; if g == nil then return 'TASKWIN panel=false "
+        @"active=false layer_ui=' .. kids end; return 'TASKWIN panel=true active=' .. tostring(g.activeSelf) .. ' layer_ui=' .. kids",
+        panel, panel, panel];
+}
+
+static NSString *ant_snip_press_path(NSString *path) {
+    return [NSString stringWithFormat:
+        @"local btn = GameObject.Find('%@'); if btn == nil or btn.activeInHierarchy ~= true then return 'PRESS no-btn %@' end; local ok, err = pcall(function() "
+        @"btn:SendMessage('OnClick') end); if not ok then return 'PRESS fail err=' .. tostring(err) end; return 'PRESS ok name=' .. tostring(btn.name)",
+        path, path];
+}
+
+static NSString *ant_snip_press_root_name(NSString *root, NSString *name) {
+    return [NSString stringWithFormat:
+        @"local root = GameObject.Find('%@'); if root == nil then return 'PRESS no-root %@' end; local btn = nil; local function walk(tr) if btn ~= nil then return end; if tr.name "
+        @"== '%@' and tr.gameObject.activeInHierarchy == true then btn = tr.gameObject; return end; for i = 0, tr.childCount - 1 do walk(tr:GetChild(i)) end end; "
+        @"walk(root.transform); if btn == nil or btn.activeInHierarchy ~= true then return 'PRESS no-btn %@' end; local ok, err = pcall(function() btn:SendMessage('OnClick') end); "
+        @"if not ok then return 'PRESS fail err=' .. tostring(err) end; return 'PRESS ok name=' .. tostring(btn.name)",
+        root, root, name, name];
+}
+
+static NSString *ant_snip_building_jump(int buildType) {
+    return [NSString stringWithFormat:
+        @"local _bd = BuildingData:GetTopLevelBuild(%d); if _bd == nil then _bd = BuildingData:GetBuildDataForId(%d) end; if _bd == nil then return 'BUILD_JUMP no_build type=%d' "
+        @"end; local _posId = _bd.positionId; if _posId == nil then return 'BUILD_JUMP no_position type=%d' end; CityCameraManager:JumpBuildPos(_posId); return 'BUILD_JUMP ok pos=' "
+        @".. tostring(_posId) .. ' type=%d'",
+        buildType, buildType, buildType, buildType, buildType];
+}
+
+static NSString *ant_snip_building_click(int buildType) {
+    return [NSString stringWithFormat:
+        @"local _bd = BuildingData:GetTopLevelBuild(%d); if _bd == nil then _bd = BuildingData:GetBuildDataForId(%d) end; if _bd == nil then return 'BUILD_PRESS no_build type=%d' "
+        @"end; local _ok, _err = pcall(function() BuildTableData:OpenBuildWin(_bd) end); if not _ok then return 'BUILD_PRESS fail err=' .. tostring(_err) end; return 'BUILD_PRESS "
+        @"ok via=OpenBuildWin type=%d'",
+        buildType, buildType, buildType, buildType];
+}
+
+static NSString *ant_snip_building_click_item(int buildType) {
+    return [NSString stringWithFormat:
+        @"local _bd = BuildingData:GetTopLevelBuild(%d); if _bd == nil then _bd = BuildingData:GetBuildDataForId(%d) end; if _bd == nil then return 'BUILD_PRESS no_build type=%d' "
+        @"end; local _go = BuildController.GetBuildingPositionGameObject(_bd.positionId); local _h = nil; if _go ~= nil then local function _find(tr) if _h ~= nil then return end; "
+        @"local _li = tr.gameObject:GetComponent(LuaItems); if _li ~= nil and _li.luaTable ~= nil and type(_li.luaTable.OnMouseClick) == 'function' and tostring(tr.name) == '%d' "
+        @"then _h = _li.luaTable; return end; for _i = 0, tr.childCount - 1 do _find(tr:GetChild(_i)) end end; _find(_go.transform) end; if _h == nil then _h = BuildItem_%d end; if "
+        @"_h == nil or type(_h.OnMouseClick) ~= 'function' then return 'BUILD_PRESS no_handler type=%d' end; local _ok, _err = pcall(function() "
+        @"_h:OnMouseClick({gameObject={name='Building'}}) end); if not _ok then return 'BUILD_PRESS fail err=' .. tostring(_err) end; return 'BUILD_PRESS ok "
+        @"via=BuildItem_%d.OnMouseClick'",
+        buildType, buildType, buildType, buildType, buildType, buildType, buildType];
+}
+
+static NSString *ant_snip_wishing_press(int rewardType) {
+    return [NSString stringWithFormat:
+        @"local _type = %d; local _icons = {[1]='ico_liangshi', [2]='ico_mutou', [4]='ico_jinshu', [5]='ico_jinbi'}; local _want = _icons[_type]; if _want == nil then return "
+        @"'WISH_PRESS no-item type=' .. _type end; local _w = GameObject.Find('UI Root/Layer_UI/TreviFountainWin(Clone)'); if _w == nil or not _w.activeInHierarchy then return "
+        @"'WISH_PRESS no-win' end; local _d = TreviFountainData and TreviFountainData.wishingDto or nil; local _free = _d and tonumber(_d.freeCount) or 0; if _free <= 0 then return "
+        @"'WISH_PRESS no-free free=' .. _free end; local _g = _w.transform:Find('CenterAnchor/TreviPanel/ScrollView/Grid'); if _g == nil then return 'WISH_PRESS no-grid' end; local "
+        @"_node = nil; for _i = 0, _g.childCount - 1 do local _it = _g:GetChild(_i); if _it.gameObject.activeInHierarchy then local _nd = _it:Find('node'); local _icon = _nd and "
+        @"_nd:Find('resIcon') or nil; local _spr = _icon and _icon.gameObject:GetComponent(UISprite) or nil; if _spr ~= nil and _spr.spriteName == _want then _node = _nd; break end "
+        @"end end; if _node == nil then return 'WISH_PRESS no-item type=' .. _type end; local _lock = _node:Find('locked'); if _lock ~= nil and _lock.gameObject.activeInHierarchy "
+        @"then return 'WISH_PRESS locked type=' .. _type end; local _free_go = _node:Find('free'); local _diam_go = _node:Find('diam'); if _free_go == nil or not "
+        @"_free_go.gameObject.activeInHierarchy or (_diam_go ~= nil and _diam_go.gameObject.activeInHierarchy) then return 'WISH_PRESS cost-shown type=' .. _type end; local _btn = "
+        @"_node:Find('bg'); if _btn == nil or not _btn.gameObject.activeInHierarchy then return 'WISH_PRESS no-btn' end; local _ok, _err = pcall(function() "
+        @"_btn.gameObject:SendMessage('OnClick') end); if not _ok then return 'WISH_PRESS fail err=' .. tostring(_err) end; return 'WISH_PRESS ok type=' .. _type .. ' free_before=' "
+        @".. _free .. ' via=bg'",
+        rewardType];
+}
+
+static NSString *ant_snip_pub_select(int pool) {
+    return [NSString stringWithFormat:
+        @"local _pool = %d; local _w = GameObject.Find('UI Root/Layer_UI/PubMainView(Clone)'); if _w == nil or not _w.activeInHierarchy then return 'PUB_SELECT no-win' end; local "
+        @"_c = _w:GetComponent(LuaWindows); local _win = _c and _c._luaInstance or nil; if _win == nil then local _li = _w:GetComponent(LuaItems); _win = _li and _li.luaTable or "
+        @"nil end; if _win == nil or _win.heroPanel == nil then return 'PUB_SELECT no-panel' end; local _hp = _win.heroPanel; local _target = nil; if _hp.itemAry ~= nil then for _i "
+        @"= 0, _hp.itemAry.length - 1 do local _go = _hp.itemAry[_i]; if _go ~= nil then local _li2 = _go:GetComponent(LuaItems); local _tab = _li2 and _li2.luaTable or nil; if "
+        @"_tab ~= nil and _tab.GetPoolId ~= nil and tonumber(_tab:GetPoolId()) == _pool then _target = _tab; break end end end end; if _target == nil then return 'PUB_SELECT "
+        @"no-item pool=' .. _pool end; local _bg = _target.BgSprite; local _btn = _bg and _bg.gameObject or nil; if _btn == nil or not _btn.activeInHierarchy then return "
+        @"'PUB_SELECT no-btn pool=' .. _pool end; local _ok, _err = pcall(function() _btn:SendMessage('OnClick') end); if not _ok then return 'PUB_SELECT fail err=' .. "
+        @"tostring(_err) end; local _cur = _hp.CurrentPoolLo; if _cur == nil or tonumber(_cur.id) ~= _pool then return 'PUB_SELECT wrong-pool=' .. tostring(_cur and _cur.id) end; "
+        @"return 'PUB_SELECT ok pool=' .. _pool .. ' via=BgSprite'",
+        pool];
+}
+
+static NSString *ant_snip_pub_draw(int way, BOOL free, long long ticket) {
+    return [NSString stringWithFormat:
+        @"local _way = %d; local _free_want = %@; local _ticket = %lld; local _w = GameObject.Find('UI Root/Layer_UI/PubMainView(Clone)'); if _w == nil or not _w.activeInHierarchy "
+        @"then return 'PUB_DRAW no-win' end; local _c = _w:GetComponent(LuaWindows); local _win = _c and _c._luaInstance or nil; if _win == nil then local _li = "
+        @"_w:GetComponent(LuaItems); _win = _li and _li.luaTable or nil end; if _win == nil or _win.heroPanel == nil then return 'PUB_DRAW no-panel' end; local _hp = "
+        @"_win.heroPanel; local _free = _hp.FreeLabel ~= nil and _hp.FreeLabel.gameObject.activeInHierarchy == true; local _free_id = _hp.freeDrawLo and tonumber(_hp.freeDrawLo.id) "
+        @"or 0; local _once_id = _hp.drawOnceLo and tonumber(_hp.drawOnceLo.id) or 0; local _cost_id = _hp.costOnceLo and tonumber(_hp.costOnceLo.id) or 0; local _cost_n = "
+        @"_hp.costOnceLo and math.abs(tonumber(_hp.costOnceLo.count) or 0) or 0; if _free_want then if not _free or _free_id ~= _way then return 'PUB_DRAW not-free way=' .. _way .. "
+        @"' free=' .. tostring(_free) .. ' freeId=' .. _free_id .. ' onceId=' .. _once_id end else if _free or _once_id ~= _way or _cost_id ~= _ticket or _cost_n ~= 1 then return "
+        @"'PUB_DRAW cost-mismatch way=' .. _way .. ' free=' .. tostring(_free) .. ' onceId=' .. _once_id .. ' costId=' .. _cost_id .. ' costN=' .. _cost_n end; end; local _btn = "
+        @"_hp.BtnOnce; if _btn == nil or not _btn.activeInHierarchy then return 'PUB_DRAW no-btn' end; local _ok, _err = pcall(function() _btn:SendMessage('OnClick') end); if not "
+        @"_ok then return 'PUB_DRAW fail err=' .. tostring(_err) end; return 'PUB_DRAW ok way=' .. _way .. ' free=' .. tostring(_free) .. ' costId=' .. _cost_id .. ' via=BtnOnce'",
+        way, ticket, free ? @"true" : @"false"];
+}
+
+static NSString *ant_snip_quiz_select(int answer) {
+    return [NSString stringWithFormat:
+        @"local _ans = %d; local _w = GameObject.Find('UI Root/Layer_UI/OnlineGiftFAQWin(Clone)'); if _w == nil or not _w.activeInHierarchy then return 'QUIZ_SELECT no-win' end; "
+        @"local _d = OnlineGiftData and OnlineGiftData.playerAnswerInfoDto or nil; if _d == nil or _d.subjectId == nil then return 'QUIZ_SELECT no-info' end; if "
+        @"tonumber(_d.nextTime or 0) > tonumber(ServerTimeManager.instance.curTime or 0) then return 'QUIZ_SELECT already subjectId=' .. tostring(_d.subjectId) end; local function "
+        @"_find_q(_t, _n) if _t.name == _n then return _t end; for _i = 0, _t.childCount - 1 do local _r = _find_q(_t:GetChild(_i), _n); if _r ~= nil then return _r end end; return "
+        @"nil end; local _btn = _find_q(_w.transform, 'FAQCheckBoxDi' .. _ans); if _btn == nil or not _btn.gameObject.activeInHierarchy then return 'QUIZ_SELECT no-btn answer=' .. "
+        @"_ans end; local _ok, _err = pcall(function() _btn.gameObject:SendMessage('OnClick') end); if not _ok then return 'QUIZ_SELECT fail err=' .. tostring(_err) end; for _i = "
+        @"1, 3 do local _g = _find_q(_w.transform, 'FAQGou' .. _i); local _on = _g ~= nil and _g.gameObject.activeInHierarchy == true; if (_i == _ans) ~= _on then return "
+        @"'QUIZ_SELECT not-selected answer=' .. _ans .. ' gou' .. _i .. '=' .. tostring(_on) end end; return 'QUIZ_SELECT ok answer=' .. _ans .. ' subjectId=' .. "
+        @"tostring(_d.subjectId)",
+        answer];
+}
+
+static NSString *ant_snip_dismiss(NSString *excludePanel) {
+    return [NSString stringWithFormat:
+        @"local _exclude = '%@'; local _keys = {'REWARD', 'CONGRAT', 'TRIGGER', 'POPGIFT', 'GIFTWIN', 'REWARDPOP', 'VIPLOGIN'}; local _closed = {}; local function _is_pop(_nm) "
+        @"local _u = string.upper(tostring(_nm or '')); if _u == string.upper(_exclude) then return false end; for _i, _kw in ipairs(_keys) do if string.find(_u, _kw, 1, true) then "
+        @"return true end end; return false end; local function _find_close(_t) local _nm = tostring(_t.name); if (_nm == 'BtnClose' or _nm == 'CloseBtn' or _nm == 'btnClose' or "
+        @"_nm == 'CloseButton' or _nm == 'BtnX') and _t.gameObject.activeInHierarchy == true then return _t.gameObject end; for _j = 0, _t.childCount - 1 do local _f = "
+        @"_find_close(_t:GetChild(_j)); if _f ~= nil then return _f end end; return nil end; for _li, _lp in ipairs({'UI Root/Layer_TOP_UI', 'UI Root/Layer_TIPS', 'UI "
+        @"Root/Layer_EFFECT', 'UI Root/Layer_UI'}) do local _lay = GameObject.Find(_lp); if _lay ~= nil then for _i = _lay.transform.childCount - 1, 0, -1 do local _c = "
+        @"_lay.transform:GetChild(_i); if _c ~= nil and _c.gameObject.activeSelf and _is_pop(_c.name) then local _cb = _find_close(_c); if _cb ~= nil then pcall(function() "
+        @"_cb:SendMessage('OnClick') end); _closed[#_closed + 1] = tostring(_c.name) else local _comp = _c.gameObject:GetComponent(LuaWindows); local _inst = _comp and "
+        @"_comp._luaInstance; if type(_inst) == 'table' and type(_inst.closeHandler) == 'function' then pcall(function() _inst:closeHandler() end); _closed[#_closed + 1] = "
+        @"tostring(_c.name) end end end end end end; if #_closed == 0 then return 'OTHER_DISMISS none' end; return 'OTHER_DISMISS ok closed=' .. table.concat(_closed, ',')",
+        excludePanel];
+}
+
+static NSString *ant_snip_other_press(NSString *panel, NSString *btn) {
+    return [NSString stringWithFormat:
+        @"local _g = GameObject.Find('UI Root/Layer_UI/%@') or GameObject.Find('UI Root/Layer_TOP_UI/%@') or GameObject.Find('UI Root/Layer_SCENE/%@'); if _g == nil or "
+        @"_g.activeInHierarchy ~= true then return 'OTHER_PRESS no-panel panel=%@ btn=%@' end; local _btn = nil; local function _walk(_tr) if _btn ~= nil then return end; if "
+        @"_tr.name == '%@' and _tr.gameObject.activeInHierarchy == true then _btn = _tr.gameObject; return end; for _i = 0, _tr.childCount - 1 do _walk(_tr:GetChild(_i)) end end; "
+        @"_walk(_g.transform); if _btn == nil then return 'OTHER_PRESS no-btn panel=%@ btn=%@' end; local _ok, _err = pcall(function() _btn:SendMessage('OnClick') end); if not _ok "
+        @"then return 'OTHER_PRESS fail btn=%@ err=' .. tostring(_err) end; return 'OTHER_PRESS ok btn=%@ panel=%@'",
+        panel, panel, panel, panel, panel, panel, btn, btn, btn, btn, btn];
+}
+
+static NSString *ant_snip_union_scroll(double amount) {
+    return [NSString stringWithFormat:
+        @"local _g = GameObject.Find('UI Root/Layer_UI/UnionGift(Clone)'); if _g == nil or _g.activeInHierarchy ~= true then return 'UNION_SCROLL no-panel' end; local _svt = "
+        @"_g.transform:Find('ScrollView'); local _sv = _svt and _svt.gameObject:GetComponent(UIScrollView) or nil; if _sv == nil then return 'UNION_SCROLL no-sv' end; local _ok, "
+        @"_err = pcall(function() _sv:InvalidateBounds(); _sv:SetDragAmount(1, %@, false) end); if not _ok then return 'UNION_SCROLL fail err=' .. tostring(_err) end; return "
+        @"'UNION_SCROLL ok amount=%@'",
+        [NSString stringWithFormat:@"%.2f", amount], [NSString stringWithFormat:@"%.2f", amount]];
+}
+
+static NSString *ant_snip_daily_box(int index) {
+    return [NSString stringWithFormat:
+        @"local w = GameObject.Find('UI Root/Layer_UI/TaskPanel(Clone)'); if w == nil or w.activeInHierarchy ~= true then return 'NO_PANEL' end; local grid = "
+        @"w.transform:Find('PanelAnchor/TabContents/PersonalActiveRewardSubPanel/top/progress/ScrollView/BoxGrid'); if grid == nil then return 'NO_BOXGRID' end; local items = {}; "
+        @"for i = 0, grid.childCount - 1 do local it = grid:GetChild(i); if it.gameObject.activeInHierarchy == true then items[#items + 1] = it end end; table.sort(items, "
+        @"function(a, b) return a.name < b.name end); local tgt = items[%d]; if tgt == nil then return 'NO_BOX|cnt=' .. tostring(#items) end; local can = tgt:Find('canreceive'); if "
+        @"can == nil then local function find_can(tr) if tr.name == 'canreceive' then return tr end; for i = 0, tr.childCount - 1 do local f = find_can(tr:GetChild(i)); if f ~= nil "
+        @"then return f end end; return nil end; can = find_can(tgt) end; if can == nil or can.gameObject.activeInHierarchy ~= true then return 'NOT_CAN_RECEIVE' end; local btn = "
+        @"nil; local function find_btn(tr) if btn ~= nil then return end; if tr.name == 'btn' then btn = tr.gameObject; return end; for i = 0, tr.childCount - 1 do "
+        @"find_btn(tr:GetChild(i)) end end; find_btn(tgt); if btn == nil then btn = tgt.gameObject end; btn:SendMessage('OnClick'); return 'CLICKED_BOX|idx=%d'",
+        index + 1, index];
+}
+
+
+// ---- Lua UI infra dung chung (port caller PC daily_tasks/lua_send) ----
+// Quy tac: kiem dung man hinh truoc khi an; sai UI -> dong popup thuong
+// bang X (OTHER_DISMISS, khong Nhan Ngay, khong NAV_CLOSE_POPUPS dong
+// manh) -> kiem lai; van sai -> dung sach muc, log actual vs expected,
+// khong fallback gui thang sau khi da an (PARTIAL).
+enum { ANT_STEP_OK = 0, ANT_STEP_NO_PRESS = 1, ANT_STEP_FAIL = 2,
+       ANT_STEP_BRIDGE = 3 };
+
+// Chay 1 snippet; successSubstr (neu co) quyet dinh da an that chua:
+// result chua success -> danh dau pressed. Loi bridge truoc khi chay
+// (NO_STATE/TIMEOUT/CANCELLED/BUSY/LOAD) -> chua an. Runtime error giua
+// chung -> coi nhu da an (than trong, khong fallback).
+static int ant_lua_step(const char *tag, NSString *snippet,
+                        const char *successSubstr, AntLuaResult *out) {
+    BOOL ok = ant_lua_exec(tag, snippet, 0, out);
+    if (!ok) {
+        if (out->rc == ANT_LUA_ERR_RUNTIME) {
+            g_luaPressedInItem = YES;
+            return ANT_STEP_FAIL;
+        }
+        return ANT_STEP_BRIDGE;
+    }
+    if (successSubstr && strstr(out->result, successSubstr)) {
+        g_luaPressedInItem = YES;
+        return ANT_STEP_OK;
+    }
+    return successSubstr ? ANT_STEP_NO_PRESS : ANT_STEP_OK;
+}
+static BOOL ant_lua_read(const char *tag, NSString *snippet,
+                         AntLuaResult *out) {
+    return ant_lua_exec(tag, snippet, 0, out);
+}
+static int ant_task_code_for_fail(void) {
+    if (g_autoStop && !g_luaStopExempt) return ANT_TASK_STOPPED;
+    return g_luaPressedInItem ? ANT_TASK_PARTIAL : ANT_TASK_NOT_READY;
+}
+
+static BOOL ant_lua_check_panel(NSString *panel) {
+    AntLuaResult r;
+    if (!ant_lua_read("check-panel", ant_snip_check_panel(panel), &r))
+        return NO;
+    return strstr(r.result, "panel=true") &&
+           strstr(r.result, "active=true");
+}
+
+// MAIN_CHECK parse: city/menu + blockers (ui/top/scene/tips/effect).
+static BOOL ant_lua_main_state(BOOL *city, BOOL *menu,
+                               char *blockers, size_t blockersSize,
+                               char *uiList, size_t uiSize) {
+    AntLuaResult r;
+    if (city) *city = NO;
+    if (menu) *menu = NO;
+    if (blockers && blockersSize) blockers[0] = 0;
+    if (uiList && uiSize) uiList[0] = 0;
+    if (!ant_lua_read("main-check", kSnipMainCheck, &r)) return NO;
+    if (!ant_lua_result_is(&r, "MAIN_CHECK ")) return NO;
+    NSString *text = NSSTR(r.result);
+    for (NSString *tok in [text componentsSeparatedByString:@" "]) {
+        NSRange eq = [tok rangeOfString:@"="];
+        if (eq.location == NSNotFound) continue;
+        NSString *k = [tok substringToIndex:eq.location];
+        NSString *v = [tok substringFromIndex:eq.location + 1];
+        if ([k isEqualToString:@"city"] && city)
+            *city = [v isEqualToString:@"true"];
+        else if ([k isEqualToString:@"menu"] && menu)
+            *menu = [v isEqualToString:@"true"];
+        else if ([k isEqualToString:@"ui"] && uiList && uiSize)
+            snprintf(uiList, uiSize, "%s", [v UTF8String]);
+        else if (([k isEqualToString:@"ui"] || [k isEqualToString:@"top"] ||
+                  [k isEqualToString:@"scene"] ||
+                  [k isEqualToString:@"tips"] ||
+                  [k isEqualToString:@"effect"]) &&
+                 [v length] && blockers && blockersSize) {
+            size_t cur = strlen(blockers);
+            snprintf(blockers + cur, blockersSize - cur, "%s%s=[%s]",
+                     cur ? " " : "", [k UTF8String], [v UTF8String]);
+        }
+    }
+    return YES;
+}
+static BOOL ant_lua_on_main_clean(void) {
+    BOOL city = NO, menu = NO;
+    char blockers[512];
+    if (!ant_lua_main_state(&city, &menu, blockers, sizeof(blockers),
+                            NULL, 0))
+        return NO;
+    return city && menu && !blockers[0];
+}
+
+// Dong popup thuong/quang cao bang X (OTHER_DISMISS + VIP BtnClose),
+// khong Nhan Ngay. keepTaskPanel: giu TaskPanel. Tra YES khi het popup
+// phat hien duoc theo MAIN_CHECK.
+static BOOL ant_lua_dismiss_popups_ex(BOOL keepTaskPanel, int maxRounds,
+                                      int waitBeforeMs,
+                                      NSString *excludePanel) {
+    // VIP login: an BtnClose that, poll bien mat 6x250ms (PC).
+    AntLuaResult r;
+    int vipStep = ant_lua_step("vip-close", kSnipVipClose, "closed", &r);
+    if (vipStep == ANT_STEP_OK) {
+        ant_log_line("[LUA-UI] da an Dong bang VIP dang nhap");
+        for (int i = 0; i < 6; i++) {
+            if (!ant_lua_wait_ms(250)) break;
+            AntLuaResult r2;
+            if (ant_lua_read("vip-check", kSnipVipCheck, &r2) &&
+                strstr(r2.result, "none"))
+                break;
+        }
+    }
+    static const char *keywords[] = {
+        "POP","GIFT","TRIGGER","REWARD","CONGRAT","ALERT","CONFIRM","TIP",
+        "NOTICE","DIALOG","PROMO","SIGN","CHECKIN","RANKUP","LEVELUP",
+        "FIRSTCHARGE","WELFARE","BUY_GIFT","VIPLOGIN"};
+    for (int round = 0; round < (maxRounds > 0 ? maxRounds : 1); round++) {
+        if (waitBeforeMs > 0 && round == 0)
+            if (!ant_lua_wait_ms(waitBeforeMs)) return NO;
+        BOOL city = NO, menu = NO;
+        char blockers[512], ui[512];
+        if (!ant_lua_main_state(&city, &menu, blockers, sizeof(blockers),
+                                ui, sizeof(ui)))
+            return NO;
+        // phat hien popup: top/tips/effect luon; ui theo keyword (keep)
+        // hoac moi ui/scene (khong keep) -- chi de biet con popup, viec
+        // dong van chi bang X/closeHandler cua OTHER_DISMISS.
+        BOOL hasPop = NO;
+        char detect[768];
+        snprintf(detect, sizeof(detect), "%s", blockers);
+        if (keepTaskPanel) {
+            // bo qua TaskPanel + panel khong keyword trong ui=
+            hasPop = strstr(detect, "top=[") || strstr(detect, "tips=[") ||
+                     strstr(detect, "effect=[");
+            if (!hasPop && ui[0]) {
+                NSString *upper = [NSSTR(ui) uppercaseString];
+                if (![upper isEqualToString:@"TASKPANEL(CLONE)"]) {
+                    for (unsigned i = 0;
+                         i < sizeof(keywords)/sizeof(keywords[0]); i++)
+                        if ([upper rangeOfString:NSSTR(keywords[i])].location
+                                != NSNotFound)
+                            hasPop = YES;
+                }
+            }
+        } else {
+            hasPop = blockers[0] != 0;
+        }
+        if (!hasPop) return YES;
+        ant_log_line("[LUA-UI] popup che man hinh (%s), dong bang X "
+                     "(khong Nhan Ngay)", blockers);
+        AntLuaResult dr;
+        ant_lua_step("dismiss-x",
+                     ant_snip_dismiss(excludePanel ?: @""),
+                     "OTHER_DISMISS ok", &dr);
+        if (!ant_lua_wait_ms(250)) return NO;
+    }
+    BOOL city = NO, menu = NO;
+    char blockers[512];
+    if (!ant_lua_main_state(&city, &menu, blockers, sizeof(blockers),
+                            NULL, 0))
+        return NO;
+    return !strstr(blockers, "top=[") && !strstr(blockers, "tips=[") &&
+           !strstr(blockers, "effect=[");
+}
+
+static BOOL ant_lua_dismiss_popups(BOOL keepTaskPanel, int maxRounds,
+                                   int waitBeforeMs) {
+    return ant_lua_dismiss_popups_ex(keepTaskPanel, maxRounds, waitBeforeMs,
+                                     keepTaskPanel
+                                         ? @"TaskPanel(Clone)" : @"");
+}
+
+// expect_ui PC: dung panel -> ok; sai -> dismiss X -> kiem lai; van sai
+// -> log actual vs expected, NO (caller dung sach muc).
+static BOOL ant_lua_expect_panel(NSString *panel, const char *label) {
+    if (ant_lua_check_panel(panel)) return YES;
+    ant_lua_dismiss_popups_ex(YES, 2, 150, panel);
+    if (ant_lua_check_panel(panel)) {
+        ant_log_line("[LUA-UI] %s: da tat popup, UI dung %s",
+                     label, [panel UTF8String]);
+        return YES;
+    }
+    BOOL city = NO, menu = NO;
+    char blockers[512];
+    ant_lua_main_state(&city, &menu, blockers, sizeof(blockers), NULL, 0);
+    ant_log_line("[LUA-UI] %s: UI hien tai la %s, mong doi %s — dung sach, "
+                 "khong bam tiep", label,
+                 blockers[0] ? blockers : "(khong thay panel nao)",
+                 [panel UTF8String]);
+    return NO;
+}
+
+static BOOL ant_lua_press_back(BOOL *handled) {
+    AntLuaResult r;
+    if (handled) *handled = NO;
+    int step = ant_lua_step("back", kSnipBack, "handled=true", &r);
+    if (step == ANT_STEP_OK) {
+        if (handled) *handled = YES;
+        return YES;
+    }
+    return step == ANT_STEP_NO_PRESS && strstr(r.result, "ok=true");
+}
+
+static BOOL ant_lua_goto_city(void) {
+    int isCity = -1; // -1 chua doc duoc, 0 khong, 1 city
+    for (int i = 0; i < 5 && isCity < 0; i++) {
+        AntLuaResult r;
+        if (ant_lua_read("nav-scene", kSnipNavScene, &r) &&
+            ant_lua_result_is(&r, "NAV_SCENE "))
+            isCity = strstr(r.result, "city=true") ? 1 : 0;
+        else if (i < 4 && !ant_lua_wait_ms(600))
+            return NO;
+    }
+    if (isCity < 0) {
+        ant_log_line("[LUA-UI] khong doc duoc scene hien tai");
+        return NO;
+    }
+    if (isCity == 1) return YES;
+    AntLuaResult r;
+    if (ant_lua_step("goto-city", kSnipGotoCity, "sent", &r) != ANT_STEP_OK)
+        return NO;
+    for (int i = 0; i < 10; i++) {
+        if (!ant_lua_wait_ms(2000)) return NO;
+        AntLuaResult r2;
+        if (ant_lua_read("nav-scene", kSnipNavScene, &r2) &&
+            strstr(r2.result, "city=true"))
+            return YES;
+    }
+    ant_log_line("[LUA-UI] ve thanh qua 20s van chua ve CITY_SCENE");
+    return NO;
+}
+
+// back_to_main PC, ban X-only: Back toi da 6 + dismiss X + goto city +
+// kiem lai toi da 3 vong. Khong NAV_CLOSE_ALL_MAIN dong manh.
+static BOOL ant_lua_back_to_main(void) {
+    if (ant_lua_on_main_clean()) return YES;
+    for (int i = 0; i < 6; i++) {
+        BOOL handled = NO;
+        BOOL ok = ant_lua_press_back(&handled);
+        if (ok && handled && !ant_lua_wait_ms(250)) return NO;
+        if (ant_lua_on_main_clean()) return YES;
+        BOOL city = NO, menu = NO;
+        char blockers[512];
+        ant_lua_main_state(&city, &menu, blockers, sizeof(blockers),
+                           NULL, 0);
+        if (strstr(blockers, "top=[") || strstr(blockers, "tips=[")) {
+            ant_lua_dismiss_popups(YES, 2, 100);
+            continue;
+        }
+        if (!handled) break;
+    }
+    if (!ant_lua_goto_city()) return ant_lua_on_main_clean();
+    for (int i = 0; i < 3; i++) {
+        if (ant_lua_on_main_clean()) return YES;
+        ant_lua_dismiss_popups(NO, 2, 100);
+        BOOL handled = NO;
+        ant_lua_press_back(&handled);
+        if (!ant_lua_wait_ms(350)) return NO;
+    }
+    BOOL clean = ant_lua_on_main_clean();
+    if (!clean) {
+        BOOL city = NO, menu = NO;
+        char blockers[512];
+        ant_lua_main_state(&city, &menu, blockers, sizeof(blockers),
+                           NULL, 0);
+        ant_log_line("[LUA-UI] chua ve duoc man hinh chinh sach: "
+                     "city=%d menu=%d %s", city, menu, blockers);
+    }
+    return clean;
+}
+
+// Main-screen gate dau muc: da main sach -> qua; chua -> back_to_main.
+static BOOL ant_lua_main_gate(const char *label) {
+    if (ant_lua_on_main_clean()) return YES;
+    ant_log_line("[LUA-UI] %s: chua o man hinh chinh sach, Back ve truoc",
+                 label);
+    return ant_lua_back_to_main();
+}
+
+typedef struct {
+    const char *label;
+    NSString *code;       // snippet an truc tiep, hoac nil dung path/root
+    const char *path;
+    const char *root;
+    const char *name;
+    const char *expect;   // panel sau khi an, NULL neu khong
+    const char *fromPanel;
+    BOOL fromMain;
+    NSString *alreadyCode; // tra YES thi bo qua buoc
+} AntPressStep;
+
+// _open_task_window_press PC: tung buoc kiem UI truoc khi an, result
+// phai chua " ok", poll expect panel 8s. Tra ANT_TASK_* (OK/NOT_READY/
+// PARTIAL/STOPPED) theo pressed flag.
+static int ant_lua_open_press_steps(const AntPressStep *steps, int count,
+                                    NSString *finalPanel) {
+    if (ant_lua_check_panel(finalPanel)) {
+        ant_log_line("[LUA-UI] panel %s da mo san", [finalPanel UTF8String]);
+        return ANT_TASK_OK;
+    }
+    for (int i = 0; i < count; i++) {
+        const AntPressStep *step = &steps[i];
+        if (g_autoStop && !g_luaStopExempt) return ANT_TASK_STOPPED;
+        if (step->expect &&
+            ant_lua_check_panel(NSSTR(step->expect)))
+            continue;
+        if (step->alreadyCode) {
+            AntLuaResult r;
+            if (ant_lua_read("press-already", step->alreadyCode, &r) &&
+                strcmp(r.result, "YES") == 0)
+                continue;
+        }
+        if (step->fromPanel) {
+            if (!ant_lua_expect_panel(NSSTR(step->fromPanel), step->label)) {
+                ant_log_line("[LUA-UI] chua dung UI de an %s", step->label);
+                return ant_task_code_for_fail();
+            }
+        } else if (step->fromMain) {
+            BOOL city = NO, menu = NO;
+            char blockers[512];
+            ant_lua_main_state(&city, &menu, blockers, sizeof(blockers),
+                               NULL, 0);
+            if (!menu) {
+                ant_lua_dismiss_popups(YES, 2, 150);
+                ant_lua_main_state(&city, &menu, blockers,
+                                   sizeof(blockers), NULL, 0);
+            }
+            if (!menu) {
+                ant_log_line("[LUA-UI] chua o man hinh chinh de an %s (%s)",
+                             step->label, blockers);
+                return ant_task_code_for_fail();
+            }
+        }
+        ant_lua_dismiss_popups(YES, 2, 150);
+        NSString *code = step->code;
+        if (!code && step->path)
+            code = ant_snip_press_path(NSSTR(step->path));
+        else if (!code)
+            code = ant_snip_press_root_name(NSSTR(step->root),
+                                            NSSTR(step->name));
+        AntLuaResult r;
+        int rc = ant_lua_step("press-open", code, " ok", &r);
+        if (rc != ANT_STEP_OK) {
+            ant_log_line("[LUA-UI] an %s that bai: %s", step->label,
+                         r.result);
+            return ant_task_code_for_fail();
+        }
+        ant_log_line("[LUA-UI] da an %s (%s)", step->label, r.result);
+        if (step->expect) {
+            double end = ant_now_sec() + 8.0;
+            while (!ant_lua_check_panel(NSSTR(step->expect))) {
+                if (ant_now_sec() >= end) {
+                    if (!ant_lua_expect_panel(NSSTR(step->expect),
+                                              step->label)) {
+                        ant_log_line("[LUA-UI] an %s xong %s khong hien",
+                                     step->label, step->expect);
+                        return ant_task_code_for_fail();
+                    }
+                    break;
+                }
+                if (!ant_lua_wait_ms(300)) return ant_task_code_for_fail();
+            }
+        }
+    }
+    if (!ant_lua_expect_panel(finalPanel, "mo bang an nut that"))
+        return ant_task_code_for_fail();
+    return ANT_TASK_OK;
+}
+
+// open_task_window_visual PC, ban X-only: panel da mo -> qua; ve main
+// sach (Back/dismiss X thay NAV_CLOSE_WINS) -> lia camera -> an nha ->
+// poll panel 8s.
+static int ant_lua_open_building(int buildType, BOOL buildItem,
+                                 NSString *panel) {
+    if (ant_lua_check_panel(panel)) {
+        ant_log_line("[LUA-UI] panel %s da mo san", [panel UTF8String]);
+        return ANT_TASK_OK;
+    }
+    if (!ant_lua_back_to_main()) {
+        ant_log_line("[LUA-UI] khong ve duoc man hinh chinh de an nha %d",
+                     buildType);
+        return ant_task_code_for_fail();
+    }
+    AntLuaResult r;
+    if (ant_lua_step("build-jump", ant_snip_building_jump(buildType),
+                     "BUILD_JUMP ok", &r) != ANT_STEP_OK) {
+        ant_log_line("[LUA-UI] lia camera toi nha %d that bai: %s",
+                     buildType, r.result);
+        return ant_task_code_for_fail();
+    }
+    // BUILD_JUMP chi lia camera, chua an nut lam nhiem vu; nhung da doi
+    // UI nen coi nhu da an de khong fallback sau khi da dieu huong.
+    g_luaPressedInItem = YES;
+    if (!ant_lua_wait_ms(1500)) return ant_task_code_for_fail();
+    NSString *click = buildItem ? ant_snip_building_click_item(buildType)
+                                : ant_snip_building_click(buildType);
+    if (ant_lua_step("build-press", click, "BUILD_PRESS ok", &r)
+            != ANT_STEP_OK) {
+        ant_log_line("[LUA-UI] an vao nha %d that bai: %s",
+                     buildType, r.result);
+        return ant_task_code_for_fail();
+    }
+    double end = ant_now_sec() + 8.0;
+    while (!ant_lua_check_panel(panel)) {
+        if (ant_now_sec() >= end) {
+            if (!ant_lua_expect_panel(panel, "sau khi an nha")) {
+                ant_log_line("[LUA-UI] an nha %d xong %s khong hien",
+                             buildType, [panel UTF8String]);
+                return ant_task_code_for_fail();
+            }
+            break;
+        }
+        if (!ant_lua_wait_ms(300)) return ant_task_code_for_fail();
+    }
+    return ANT_TASK_OK;
+}
+
+// ---- Cuoi luot NV ngay: an nut NV that nhan diem + ruong moc ----
+// Port daily_panel_claim_ui_flow PC. Chay ke ca khi Dung (stop-exempt).
+// Fail -> caller fallback claim socket hien tai + log ro.
+typedef struct {
+    int score, finished, finishedScore, rewarded;
+    int boxCount;
+    int boxIndex[8], boxId[8], boxNeed[8];
+    BOOL boxCan[8], boxReceived[8];
+} AntDailyBoxes;
+
+static BOOL ant_lua_daily_boxes_state(AntDailyBoxes *out) {
+    memset(out, 0, sizeof(*out));
+    out->score = -1;
+    AntLuaResult r;
+    if (!ant_lua_read("daily-boxes", kSnipDailyBoxes, &r)) return NO;
+    if (strcmp(r.result, "NO_DTO") == 0 || !r.result[0]) return NO;
+    NSString *text = NSSTR(r.result);
+    if (!text) return NO;
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        if ([line hasPrefix:@"BOX|"]) {
+            NSArray *parts = [line componentsSeparatedByString:@"|"];
+            if ([parts count] == 6 && out->boxCount < 8) {
+                int i = out->boxCount++;
+                out->boxIndex[i] = [[parts objectAtIndex:1] intValue];
+                out->boxId[i] = [[parts objectAtIndex:2] intValue];
+                out->boxNeed[i] = [[parts objectAtIndex:3] intValue];
+                out->boxCan[i] =
+                    [[parts objectAtIndex:4] isEqualToString:@"true"];
+                out->boxReceived[i] =
+                    [[parts objectAtIndex:5] isEqualToString:@"true"];
+            }
+        } else if ([line hasPrefix:@"score="])
+            out->score = [[line substringFromIndex:6] intValue];
+        else if ([line hasPrefix:@"finished_score="])
+            out->finishedScore = [[line substringFromIndex:15] intValue];
+        else if ([line hasPrefix:@"finished="])
+            out->finished = [[line substringFromIndex:9] intValue];
+        else if ([line hasPrefix:@"rewarded="])
+            out->rewarded = [[line substringFromIndex:9] intValue];
+    }
+    // sort theo need tang dan, index lai theo thu tu do (nhu caller PC)
+    for (int i = 0; i < out->boxCount; i++)
+        for (int j = i + 1; j < out->boxCount; j++)
+            if (out->boxNeed[j] < out->boxNeed[i]) {
+                int ti;
+                BOOL tb;
+                ti = out->boxId[i]; out->boxId[i] = out->boxId[j]; out->boxId[j] = ti;
+                ti = out->boxNeed[i]; out->boxNeed[i] = out->boxNeed[j]; out->boxNeed[j] = ti;
+                tb = out->boxCan[i]; out->boxCan[i] = out->boxCan[j]; out->boxCan[j] = tb;
+                tb = out->boxReceived[i]; out->boxReceived[i] = out->boxReceived[j]; out->boxReceived[j] = tb;
+            }
+    for (int i = 0; i < out->boxCount; i++) out->boxIndex[i] = i;
+    return YES;
+}
+
+static BOOL ant_lua_open_daily_panel(void) {
+    AntLuaResult r;
+    if (ant_lua_read("daily-personal", kSnipDailyPersonal, &r) &&
+        strcmp(r.result, "PERSONAL") == 0)
+        return YES;
+    if (!ant_lua_check_panel(@"TaskPanel(Clone)")) {
+        int step = ant_lua_step("daily-taskbtn", kSnipDailyTaskBtn,
+                                "CLICKED_TASKBTN", &r);
+        if (step != ANT_STEP_OK) {
+            ant_log_line("[LUA-UI] an nut NV that bai: %s", r.result);
+            return NO;
+        }
+        double end = ant_now_sec() + 6.0;
+        while (!ant_lua_check_panel(@"TaskPanel(Clone)")) {
+            if (ant_now_sec() >= end) {
+                ant_log_line("[LUA-UI] an nut NV xong TaskPanel khong mo");
+                return NO;
+            }
+            if (!ant_lua_wait_ms(300)) return NO;
+        }
+    }
+    if (!(ant_lua_read("daily-personal", kSnipDailyPersonal, &r) &&
+          strcmp(r.result, "PERSONAL") == 0)) {
+        int step = ant_lua_step("daily-personalbtn", kSnipDailyPersonalBtn,
+                                "CLICKED_PERSONALBTN", &r);
+        if (step != ANT_STEP_OK) {
+            ant_log_line("[LUA-UI] an tab Personal that bai: %s", r.result);
+            return NO;
+        }
+        double end = ant_now_sec() + 6.0;
+        for (;;) {
+            if (ant_lua_read("daily-personal", kSnipDailyPersonal, &r) &&
+                strcmp(r.result, "PERSONAL") == 0)
+                break;
+            if (ant_now_sec() >= end) {
+                ant_log_line("[LUA-UI] tab Personal khong active: %s",
+                             r.result);
+                return NO;
+            }
+            if (!ant_lua_wait_ms(300)) return NO;
+        }
+    }
+    ant_lua_wait_ms(400);
+    return YES;
+}
+
+static BOOL ant_lua_claim_end_ui(void) {
+    // ke ca khi Dung: claim la buoc cuoi bat buoc
+    g_luaStopExempt = YES;
+    g_luaPressedInItem = NO;
+    BOOL ok = NO;
+    long long kc0 = ant_lua_crystal();
+    if (kc0 < 0) {
+        ant_log_line("[LUA-UI] claim UI: cau Lua chua san sang "
+                     "(khong doc duoc kim cuong), fallback socket");
+        g_luaStopExempt = NO;
+        return NO;
+    }
+    if (!ant_lua_back_to_main()) {
+        ant_log_line("[LUA-UI] claim UI: khong ve duoc man hinh chinh, "
+                     "fallback claim socket");
+        goto done;
+    }
+    ant_lua_dismiss_popups(NO, 3, 300);
+    if (!ant_lua_open_daily_panel()) goto done;
+    if (!ant_lua_expect_panel(@"TaskPanel(Clone)", "bang NV ngay"))
+        goto done;
+    {
+        AntDailyBoxes state;
+        if (!ant_lua_daily_boxes_state(&state)) {
+            ant_log_line("[LUA-UI] claim UI: khong doc duoc diem/moc "
+                         "trong bang NV ngay, fallback socket");
+            AntLuaResult r;
+            ant_lua_step("daily-close", kSnipDailyClose, "CLICKED_BACK", &r);
+            goto done;
+        }
+        int scoreBefore = state.score;
+        int finishedScoreBefore = state.finishedScore;
+        int pointsClaimed = 0;
+        ant_log_line("[LUA-UI] bang NV ngay: diem %d, NV xong cho nhan %d "
+                     "(tong %d diem), kim cuong %lld",
+                     scoreBefore, state.finished, finishedScoreBefore, kc0);
+        // Nhan diem: 1 lan an btnCanReceive nhan tat ca NV xong (PC live).
+        for (int i = 0; i < 40; i++) {
+            if (!ant_lua_daily_boxes_state(&state) || state.finished <= 0)
+                break;
+            int before = state.finished;
+            int scoreBeforePress = state.score;
+            AntLuaResult r;
+            if (ant_lua_step("daily-can-receive", kSnipDailyCanReceive,
+                             "CLICKED_CAN_RECEIVE", &r) != ANT_STEP_OK) {
+                ant_log_line("[LUA-UI] con %d NV xong nhung khong an duoc "
+                             "nut nhan diem (%s), dung nhan diem",
+                             before, r.result);
+                break;
+            }
+            AntDailyBoxes after;
+            BOOL decreased = NO;
+            for (int p = 0; p < 10; p++) {
+                ant_lua_wait_ms(300);
+                if (ant_lua_daily_boxes_state(&after) &&
+                    after.finished < before) {
+                    decreased = YES;
+                    break;
+                }
+            }
+            if (!decreased) {
+                ant_log_line("[LUA-UI] an nhan diem nhung NV xong khong "
+                             "giam sau 3s, dung tranh an lap");
+                break;
+            }
+            pointsClaimed += before - after.finished;
+            ant_log_line("[LUA-UI] da nhan diem %d NV (con %d, diem %d->%d)",
+                         before - after.finished, after.finished,
+                         scoreBeforePress, after.score);
+        }
+        // Ruong moc: chi an ruong canreceive.
+        int boxesClaimed = 0;
+        for (int i = 0; i < 10; i++) {
+            if (!ant_lua_daily_boxes_state(&state)) break;
+            int pick = -1;
+            for (int b = 0; b < state.boxCount; b++)
+                if (state.boxCan[b]) { pick = b; break; }
+            if (pick < 0) break;
+            int need = state.boxNeed[pick];
+            int boxId = state.boxId[pick];
+            AntLuaResult r;
+            if (ant_lua_step("daily-box",
+                             ant_snip_daily_box(state.boxIndex[pick]),
+                             "CLICKED_BOX", &r) != ANT_STEP_OK) {
+                ant_log_line("[LUA-UI] ruong moc %d diem an khong duoc "
+                             "(%s), dung nhan moc", need, r.result);
+                break;
+            }
+            ant_lua_wait_ms(600);
+            AntDailyBoxes after;
+            BOOL got = NO;
+            if (ant_lua_daily_boxes_state(&after))
+                for (int b = 0; b < after.boxCount; b++)
+                    if (after.boxId[b] == boxId && after.boxReceived[b])
+                        got = YES;
+            if (!got) {
+                ant_log_line("[LUA-UI] an ruong moc %d diem nhung chua "
+                             "thay da nhan, dung tranh an lap", need);
+                break;
+            }
+            boxesClaimed++;
+            ant_log_line("[LUA-UI] da nhan ruong moc %d diem", need);
+        }
+        AntDailyBoxes finalState;
+        int finishedAfter = -1, scoreAfter = -1;
+        if (ant_lua_daily_boxes_state(&finalState)) {
+            finishedAfter = finalState.finished;
+            scoreAfter = finalState.score;
+        }
+        AntLuaResult r;
+        int closeStep = ant_lua_step("daily-close", kSnipDailyClose,
+                                     "CLICKED_BACK", &r);
+        double end = ant_now_sec() + 4.0;
+        while (closeStep == ANT_STEP_OK &&
+               ant_lua_check_panel(@"TaskPanel(Clone)") &&
+               ant_now_sec() < end)
+            ant_lua_wait_ms(300);
+        if (ant_lua_check_panel(@"TaskPanel(Clone)")) {
+            ant_log_line("[LUA-UI] dong bang NV ngay chua sach (%s), "
+                         "Back ve man hinh chinh", r.result);
+            ant_lua_back_to_main();
+        }
+        if (finishedScoreBefore > 0 && scoreBefore >= 0 &&
+            scoreAfter >= 0 && finishedAfter == 0 &&
+            scoreAfter != scoreBefore + finishedScoreBefore)
+            ant_log_line("[LUA-UI] CANH BAO diem sau nhan %d != ky vong %d "
+                         "(truoc %d + NV cho %d), doi chieu trong game",
+                         scoreAfter, scoreBefore + finishedScoreBefore,
+                         scoreBefore, finishedScoreBefore);
+        ok = (finishedAfter == 0);
+        ant_log_line("[LUA-UI] claim UI xong: diem %d->%d, nhan diem %d NV, "
+                     "ruong %d, NV cho con lai %d, ok=%d",
+                     scoreBefore, scoreAfter, pointsClaimed, boxesClaimed,
+                     finishedAfter, ok);
+        if (!ok)
+            ant_log_line("[LUA-UI] claim UI chua sach, fallback claim "
+                         "socket phan con lai");
+    }
+done:
+    {
+        long long kc1 = ant_lua_crystal();
+        ant_log_line("[LUA-UI] claim UI kim cuong %lld -> %lld", kc0, kc1);
+        if (kc1 >= 0 && kc1 < kc0) {
+            ant_log_line("[LUA-UI] KIM CUONG GIAM %lld->%lld o claim cuoi "
+                         "luot, dung ca luot", kc0, kc1);
+            g_autoStop = YES;
+        }
+    }
+    g_luaStopExempt = NO;
+    return ok;
+}
+
+
+// ---- NV ngay an UI batch 1 + NV khac chung minh (dot 1) ----
+// Moi NV: main gate -> mo panel press/building -> expect -> an (snippet
+// tu guard dieu kien mien phi) -> verify delta -> ve man hinh chinh.
+// Sai UI sau khi da an = PARTIAL, khong fallback socket. Chua an gi ma
+// cau/man hinh chua san sang = NOT_READY, caller fallback socket.
+static int ant_lua_finish_item(int code, const char *label) {
+    if (code == ANT_TASK_OK || code == ANT_TASK_PARTIAL) {
+        if (!ant_lua_back_to_main())
+            ant_log_line("[LUA-UI] %s: xong muc nhung chua ve sach man "
+                         "hinh chinh, muc sau se gate lai", label);
+    }
+    return code;
+}
+
+static int run_daily37_lua(int remaining, int progressBefore) {
+    (void)remaining; (void)progressBefore;
+    if (!ant_lua_main_gate("NV37")) return ant_task_code_for_fail();
+    int open = ant_lua_open_building(5011, NO, @"WaterFlowerWin(Clone)");
+    if (open != ANT_TASK_OK) return open;
+    if (!ant_lua_expect_panel(@"WaterFlowerWin(Clone)",
+                              "truoc khi an Thu hoach"))
+        return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV37");
+    AntLuaResult r;
+    int step = ant_lua_step("flower-click", kSnipFlowerClick,
+                            "HARVESTED", &r);
+    if (step == ANT_STEP_OK) {
+        int statusAfter = -1;
+        for (int i = 0; i < 6; i++) {
+            if (!ant_lua_wait_ms(500)) break;
+            AntLuaResult sr;
+            if (ant_lua_read("flower-state", kSnipFlowerState, &sr) &&
+                strstr(sr.result, "FLOWER_STATE ok")) {
+                statusAfter = ant_lua_result_int(&sr, @"status", -1);
+                if (statusAfter != 1) break;
+            }
+        }
+        ant_log_line("[LUA-UI] NV37 da an Thu hoach, status sau=%d",
+                     statusAfter);
+        return ant_lua_finish_item(ANT_TASK_OK, "NV37");
+    }
+    if (strstr(r.result, "NOT_READY")) {
+        ant_log_line("[LUA-UI] NV37 cay chua san sang (%s), khong an",
+                     r.result);
+        return ant_lua_finish_item(ANT_TASK_OK, "NV37");
+    }
+    ant_log_line("[LUA-UI] NV37 khong an duoc Thu hoach: %s, dung sach",
+                 r.result);
+    return ant_lua_finish_item(ant_task_code_for_fail(), "NV37");
+}
+
+static int run_daily11_lua(int remaining, int progressBefore) {
+    (void)remaining; (void)progressBefore;
+    if (!ant_lua_main_gate("NV11")) return ant_task_code_for_fail();
+    static const AntPressStep steps[] = {
+        {"nut Them (MoreBtn)", nil, NULL, NULL, NULL, NULL, NULL, YES, nil},
+        {"nut BXH (RankBtn)", nil, NULL, NULL, NULL,
+         "GameRankView(Clone)", NULL, NO, nil},
+        {"muc Luc Chien Ca Nhan (BtnPersonalAbility)", nil, NULL,
+         "UI Root/Layer_UI/GameRankView(Clone)", "BtnPersonalAbility",
+         "PersonalRankView(Clone)", "GameRankView(Clone)", NO, nil},
+    };
+    // code/already snippet gan dong vi la NSString const
+    AntPressStep dyn[3];
+    memcpy(dyn, steps, sizeof(dyn));
+    dyn[0].code = kSnipWorshipMore;
+    dyn[0].alreadyCode = kSnipWorshipMoreOpen;
+    dyn[1].code = kSnipWorshipBxh;
+    int open = ant_lua_open_press_steps(dyn, 3, @"PersonalRankView(Clone)");
+    if (open != ANT_TASK_OK) return open;
+    if (!ant_lua_expect_panel(@"PersonalRankView(Clone)",
+                              "truoc khi an Quy Le"))
+        return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV11");
+    AntLuaResult r;
+    int step = ant_lua_step("worship-press", kSnipWorshipPress,
+                            "WORSHIP_PRESS ok", &r);
+    if (step == ANT_STEP_OK) {
+        ant_log_line("[LUA-UI] NV11 da an BtnWorship hang 1");
+        ant_lua_wait_ms(600);
+        return ant_lua_finish_item(ANT_TASK_OK, "NV11");
+    }
+    if (strstr(r.result, "disabled")) {
+        ant_log_line("[LUA-UI] NV11 nut Quy Le disabled (da quy/khong quy "
+                     "duoc), khong an");
+        return ant_lua_finish_item(ANT_TASK_OK, "NV11");
+    }
+    ant_log_line("[LUA-UI] NV11 an BtnWorship that bai: %s, dung sach",
+                 r.result);
+    return ant_lua_finish_item(ant_task_code_for_fail(), "NV11");
+}
+
+static int run_daily20_lua(int remaining, int progressBefore) {
+    (void)remaining; (void)progressBefore;
+    if (!ant_lua_main_gate("NV20")) return ant_task_code_for_fail();
+    static const char *mainGrid =
+        "UI Root/Layer_MENU/MainPanel(Clone)/BottomAnchor/"
+        "container/Bottom/Grid/";
+    char unionPath[256];
+    snprintf(unionPath, sizeof(unionPath), "%sUnionBtn", mainGrid);
+    AntPressStep steps[3];
+    memset(steps, 0, sizeof(steps));
+    steps[0].label = "nut Lien Minh (UnionBtn)";
+    steps[0].path = unionPath;
+    steps[0].expect = "UnionMain(Clone)";
+    steps[0].fromMain = YES;
+    steps[1].label = "nut Giup do (BtnHelpMain)";
+    steps[1].root = "UI Root/Layer_UI/UnionMain(Clone)";
+    steps[1].name = "BtnHelpMain";
+    steps[1].expect = "UnionHelpMain(Clone)";
+    steps[1].fromPanel = "UnionMain(Clone)";
+    steps[2].label = "muc Tang toc giup do (Item0/TitleBg)";
+    steps[2].path = "UI Root/Layer_UI/UnionHelpMain(Clone)/CenterAnchor/"
+                    "ScrollView/UIGrid/Item0/node/TitleBg";
+    steps[2].expect = "UnionHelpBuilding(Clone)";
+    steps[2].fromPanel = "UnionHelpMain(Clone)";
+    int open = ant_lua_open_press_steps(steps, 3,
+                                        @"UnionHelpBuilding(Clone)");
+    if (open != ANT_TASK_OK) return open;
+    if (!ant_lua_expect_panel(@"UnionHelpBuilding(Clone)",
+                              "truoc khi an Giup tat ca"))
+        return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV20");
+    AntLuaResult r;
+    int step = ant_lua_step("union-help", kSnipUnionHelpPress,
+                            "UNION_HELP ok", &r);
+    if (step == ANT_STEP_OK) {
+        ant_log_line("[LUA-UI] NV20 da an BtnHelpAll (%s)",
+                     r.result);
+        ant_lua_wait_ms(800);
+        return ant_lua_finish_item(ANT_TASK_OK, "NV20");
+    }
+    if (strstr(r.result, "no-help")) {
+        ant_log_line("[LUA-UI] NV20 khong co dong minh cho giup, khong an");
+        return ant_lua_finish_item(ANT_TASK_OK, "NV20");
+    }
+    ant_log_line("[LUA-UI] NV20 an BtnHelpAll that bai: %s, dung sach",
+                 r.result);
+    return ant_lua_finish_item(ant_task_code_for_fail(), "NV20");
+}
+
+static int run_daily19_lua(int remaining, int progressBefore) {
+    (void)progressBefore;
+    // prepare_dynamic PC: probe (1005,1) freeCount pool chung + loai co
+    // freeRewardCountMap cao nhat; free=0 thi khong mo panel, khong an.
+    int rewardType = 1, need = remaining;
+    id probe = ant_query(1005, 1, "{}");
+    if (probe) {
+        id fc = walk_find(probe, "freeCount");
+        int freeCount = fc ? [fc intValue] : -1;
+        id freeMap = walk_find(probe, "freeRewardCountMap");
+        int best = -1;
+        if ([freeMap isKindOfClass:[NSDictionary class]]) {
+            const char *keys[4] = {"1", "2", "4", "5"};
+            for (int i = 0; i < 4; i++) {
+                int v = dict_int(freeMap, keys[i], 0);
+                if (v > best) { best = v; rewardType = keys[i][0] - '0'; }
+            }
+        }
+        if (freeCount == 0) {
+            ant_log_line("[LUA-UI] NV19 het luot mien phi (freeCount=0), "
+                         "khong mua Cam Lo/kim cuong");
+            return ANT_TASK_OK;
+        }
+        if (freeCount > 0 && freeCount < need) need = freeCount;
+    }
+    if (need <= 0) return ANT_TASK_OK;
+    if (!ant_lua_main_gate("NV19")) return ant_task_code_for_fail();
+    int open = ant_lua_open_building(1024, NO, @"TreviFountainWin(Clone)");
+    if (open != ANT_TASK_OK) return open;
+    if (!ant_lua_expect_panel(@"TreviFountainWin(Clone)",
+                              "truoc khi an hien te"))
+        return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV19");
+    AntLuaResult r;
+    int free0 = -1;
+    if (ant_lua_read("wish-free", kSnipWishingFree, &r) &&
+        strstr(r.result, "WISH_FREE ok"))
+        free0 = ant_lua_result_int(&r, @"free", -1);
+    if (free0 == 0) {
+        ant_log_line("[LUA-UI] NV19 freeCount=0 tren bang, dung");
+        return ant_lua_finish_item(ANT_TASK_OK, "NV19");
+    }
+    if (free0 > 0 && free0 < need) need = free0;
+    int pressed = 0;
+    for (int i = 0; i < need; i++) {
+        if (g_autoStop) return ANT_TASK_STOPPED;
+        if (!ant_lua_expect_panel(@"TreviFountainWin(Clone)",
+                                  "truoc khi an hien te")) {
+            ant_log_line("[LUA-UI] NV19 UI sai o lan %d, dung sach", i + 1);
+            return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV19");
+        }
+        int step = ant_lua_step("wish-press",
+                                ant_snip_wishing_press(rewardType),
+                                "WISH_PRESS ok", &r);
+        if (step != ANT_STEP_OK) {
+            ant_log_line("[LUA-UI] NV19 an hien te lan %d that bai: %s, "
+                         "dung sach", i + 1, r.result);
+            return ant_lua_finish_item(ant_task_code_for_fail(), "NV19");
+        }
+        pressed++;
+        int freeBefore = ant_lua_result_int(&r, @"free_before", -1);
+        ant_log_line("[LUA-UI] NV19 da an hien te loai %d lan %d/%d "
+                     "(free_before=%d)", rewardType, pressed, need,
+                     freeBefore);
+        BOOL decreased = NO;
+        int freeAfter = -1;
+        for (int p = 0; p < 6; p++) {
+            if (!ant_lua_wait_ms(400)) break;
+            AntLuaResult fr;
+            if (ant_lua_read("wish-free", kSnipWishingFree, &fr) &&
+                strstr(fr.result, "WISH_FREE ok")) {
+                freeAfter = ant_lua_result_int(&fr, @"free", -1);
+                if (freeBefore < 0 || freeAfter < freeBefore) {
+                    decreased = YES;
+                    break;
+                }
+            }
+        }
+        if (!decreased) {
+            ant_log_line("[LUA-UI] NV19 an xong freeCount chua giam "
+                         "(%d->%d), dung khong an tiep",
+                         freeBefore, freeAfter);
+            return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV19");
+        }
+    }
+    ant_log_line("[LUA-UI] NV19 xong %d/%d luot mien phi", pressed, need);
+    return ant_lua_finish_item(ANT_TASK_OK, "NV19");
+}
+
+static BOOL ant_lua_pub_back_to_room(void) {
+    for (int i = 0; i < 4; i++) {
+        AntLuaResult r;
+        if (!ant_lua_read("pub-room", kSnipPubRoom, &r)) return NO;
+        BOOL exists = strstr(r.result, "exists=true") != NULL;
+        BOOL room = strstr(r.result, "room=true") != NULL;
+        const char *ov = strstr(r.result, "overlays=");
+        BOOL hasOverlay = ov && ov[9] != 0;
+        if (room && !hasOverlay) return YES;
+        if (!exists && !(ov && strstr(ov, "PubDrawRewardView")))
+            return NO;
+        BOOL handled = NO;
+        if (!ant_lua_press_back(&handled) || !handled) break;
+        if (!ant_lua_wait_ms(250)) return NO;
+    }
+    AntLuaResult r;
+    if (!ant_lua_read("pub-room", kSnipPubRoom, &r)) return NO;
+    const char *ov = strstr(r.result, "overlays=");
+    return strstr(r.result, "room=true") && !(ov && ov[9] != 0);
+}
+
+static int run_daily10_lua(int remaining, int progressBefore) {
+    // prepare PC: pubInfoMap (1002,3) biet luot mien phi; ve trong tui
+    // qua ant_bag_counts (chi doc). Snippet BtnOnce tu guard chi phi
+    // mien phi/ve x1 truoc khi an, khong bao gio an kim cuong.
+    id pubMap = nil;
+    id info = ant_query(1002, 3, "{}");
+    if (info) {
+        id content = dict_get(info, "content");
+        pubMap = dict_get(content, "pubInfoMap");
+        if (!pubMap) pubMap = dict_get(info, "pubInfoMap");
+    }
+    if (!ant_lua_main_gate("NV10")) return ant_task_code_for_fail();
+    int open = ant_lua_open_building(5008, NO, @"PubMainView(Clone)");
+    if (open != ANT_TASK_OK) return open;
+    static const int ways[6] = {1001, 1005, 1008, 1002, 1006, 1009};
+    static const int poolOf[6] = {1, 3, 4, 1, 3, 4};
+    static const long long ticketOf[6] = {0, 0, 0,
+                                          12041001, 12041002, 12041003};
+    BOOL exhausted[6] = {NO, NO, NO, NO, NO, NO};
+    NSDictionary *bag = nil;
+    int done = 0;
+    for (int round = 0; round < 3 && done < remaining; round++) {
+        int hatched = 0;
+        BOOL fatal = NO;
+        for (int wi = 0; wi < 6 && done < remaining; wi++) {
+            if (g_autoStop) return ANT_TASK_STOPPED;
+            if (exhausted[wi]) continue;
+            int way = ways[wi];
+            BOOL freeWay = wi < 3;
+            if (freeWay && [pubMap isKindOfClass:[NSDictionary class]]) {
+                char key[8];
+                snprintf(key, sizeof(key), "%d", poolOf[wi]);
+                id pinfo = dict_get(pubMap, key);
+                if ([pinfo isKindOfClass:[NSDictionary class]] &&
+                    dict_has(pinfo, "freeCount") &&
+                    dict_int(pinfo, "freeCount", 0) <= 0) {
+                    exhausted[wi] = YES;
+                    continue;
+                }
+            }
+            if (!freeWay) {
+                if (!bag) bag = ant_bag_counts();
+                if (bag_get(bag, ticketOf[wi]) < 1) {
+                    exhausted[wi] = YES;
+                    ant_log_line("[LUA-UI] NV10 het ve %lld, bo qua way %d",
+                                 ticketOf[wi], way);
+                    continue;
+                }
+            }
+            if (!ant_lua_expect_panel(@"PubMainView(Clone)",
+                                      "truoc khi chon loai trung")) {
+                ant_log_line("[LUA-UI] NV10 UI sai truoc way %d, dung sach",
+                             way);
+                return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV10");
+            }
+            // chon pool BgSprite, thu lai 3 lan khi no-item/no-panel
+            BOOL selected = NO;
+            AntLuaResult r;
+            for (int t = 0; t < 3 && !selected; t++) {
+                int step = ant_lua_step("pub-select",
+                                        ant_snip_pub_select(poolOf[wi]),
+                                        "PUB_SELECT ok", &r);
+                if (step == ANT_STEP_OK) selected = YES;
+                else if (strstr(r.result, "no-item") ||
+                         strstr(r.result, "no-panel")) {
+                    if (!ant_lua_wait_ms(300)) break;
+                } else break;
+            }
+            if (!selected) {
+                ant_log_line("[LUA-UI] NV10 chon pool %d (way %d) that bai: "
+                             "%s, bo qua way", poolOf[wi], way, r.result);
+                continue;
+            }
+            if (!ant_lua_wait_ms(400)) return ANT_TASK_STOPPED;
+            if (!ant_lua_expect_panel(@"PubMainView(Clone)",
+                                      "truoc khi an BtnOnce")) {
+                return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV10");
+            }
+            int step = ant_lua_step(
+                "pub-draw",
+                ant_snip_pub_draw(way, freeWay, ticketOf[wi]),
+                "PUB_DRAW ok", &r);
+            if (step != ANT_STEP_OK) {
+                if (strstr(r.result, "not-free") ||
+                    strstr(r.result, "cost-mismatch") ||
+                    strstr(r.result, "no-ticket")) {
+                    exhausted[wi] = YES;
+                    ant_log_line("[LUA-UI] NV10 way %d khong dung chi phi "
+                                 "du kien (%s), khong an, thu way khac",
+                                 way, r.result);
+                    continue;
+                }
+                ant_log_line("[LUA-UI] NV10 an BtnOnce way %d that bai: %s, "
+                             "dung sach", way, r.result);
+                fatal = YES;
+                break;
+            }
+            ant_log_line("[LUA-UI] NV10 da an ap way %d (%s)", way,
+                         freeWay ? "mien phi" : "ve");
+            if (!freeWay && bag) {
+                NSMutableDictionary *m = [bag mutableCopy];
+                long long left = bag_get(bag, ticketOf[wi]) - 1;
+                [m setObject:[NSNumber numberWithLongLong:left]
+                      forKey:[NSNumber numberWithLongLong:ticketOf[wi]]];
+                bag = m;
+            }
+            ant_lua_wait_ms(200);
+            ant_lua_pub_back_to_room();
+            int progressed = -1;
+            for (int p = 0; p < 6; p++) {
+                if (!ant_lua_wait_ms(400)) break;
+                int score, castle, status[64], progress[64];
+                if (ant_daily_state(&score, &castle, status, progress)) {
+                    progressed = progress[10] - progressBefore;
+                    if (progressed > done) break;
+                }
+            }
+            if (progressed <= done) {
+                ant_log_line("[LUA-UI] NV10 an xong tien do chua tang "
+                             "(done=%d doc=%d), dung khong an tiep",
+                             done, progressed);
+                return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV10");
+            }
+            done = progressed;
+            hatched++;
+        }
+        if (fatal) return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV10");
+        if (!hatched) break;
+    }
+    ant_log_line("[LUA-UI] NV10 ap duoc %d/%d (mien phi truoc, ve sau, "
+                 "khong mua ve)", done, remaining);
+    return ant_lua_finish_item(ANT_TASK_OK, "NV10");
+}
+
+static int run_daily35_lua(int remaining, int progressBefore) {
+    (void)remaining; (void)progressBefore;
+    // Bang dap an san QuizAnswers.h (101 cau); answer la so nguyen hang
+    // so dua vao snippet, khong chuoi ngoai. Khong chac dap an thi khong an.
+    id probe = ant_query(1028, 1, "{}");
+    id subjectVal = walk_find(probe, "subjectId");
+    int subject = subjectVal ? [subjectVal intValue] : 0;
+    int answer = 0;
+    for (unsigned i = 0; i < sizeof(kQuizAnswers)/sizeof(kQuizAnswers[0]); i++)
+        if (kQuizAnswers[i].subject == subject) answer = kQuizAnswers[i].answer;
+    if (!subject || !answer) {
+        ant_log_line("[LUA-UI] NV35 subjectId=%d chua co dap an, bo qua "
+                     "khong doan", subject);
+        return ANT_TASK_OK;
+    }
+    if (!ant_lua_main_gate("NV35")) return ant_task_code_for_fail();
+    int open = ant_lua_open_building(5005, YES, @"OnlineGiftFAQWin(Clone)");
+    if (open != ANT_TASK_OK) return open;
+    if (!ant_lua_expect_panel(@"OnlineGiftFAQWin(Clone)",
+                              "truoc khi an dap an"))
+        return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV35");
+    // Doi chieu cau hoi trong bang vs (1028,1) truoc khi an (PC).
+    int panelSubject = 0;
+    for (int i = 0; i < 4 && !panelSubject; i++) {
+        AntLuaResult r;
+        if (ant_lua_read("quiz-question", kSnipQuizQuestion, &r) &&
+            strstr(r.result, "QUIZ_Q ok"))
+            panelSubject = ant_lua_result_int(&r, @"subjectId", 0);
+        else if (i < 3 && !ant_lua_wait_ms(500))
+            return ANT_TASK_STOPPED;
+    }
+    id probe2 = ant_query(1028, 1, "{}");
+    id subject2Val = walk_find(probe2, "subjectId");
+    int probeSubject = subject2Val ? [subject2Val intValue] : 0;
+    if (!panelSubject || !probeSubject || panelSubject != probeSubject ||
+        panelSubject != subject) {
+        ant_log_line("[LUA-UI] NV35 cau hoi khong khop (bang=%d probe=%d "
+                     "chuan bi=%d), khong an dap an",
+                     panelSubject, probeSubject, subject);
+        return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV35");
+    }
+    AntLuaResult r;
+    if (ant_lua_step("quiz-select", ant_snip_quiz_select(answer),
+                     "QUIZ_SELECT ok", &r) != ANT_STEP_OK) {
+        ant_log_line("[LUA-UI] NV35 an o dap an %d that bai: %s, dung sach",
+                     answer, r.result);
+        return ant_lua_finish_item(ant_task_code_for_fail(), "NV35");
+    }
+    if (!ant_lua_wait_ms(300)) return ANT_TASK_STOPPED;
+    if (ant_lua_step("quiz-ok", kSnipQuizOk, "QUIZ_OK ok", &r)
+            != ANT_STEP_OK) {
+        ant_log_line("[LUA-UI] NV35 an BtnOk that bai: %s, dung sach "
+                     "(da tich dap an, khong fallback socket)", r.result);
+        return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV35");
+    }
+    ant_log_line("[LUA-UI] NV35 da an dap an %d + BtnOk (subjectId=%d)",
+                 answer, subject);
+    ant_lua_wait_ms(600);
+    return ant_lua_finish_item(ANT_TASK_OK, "NV35");
+}
+
+// ---- NV khac chung minh an UI: gain_harvest + union_gift ----
+static int run_gain_harvest_lua(void) {
+    if (!ant_lua_main_gate("gain_harvest")) return ant_task_code_for_fail();
+    int presses = 0, harvested = 0, unverified = 0;
+    for (int i = 0; i < 12; i++) {
+        if (g_autoStop) return ANT_TASK_STOPPED;
+        AntLuaResult st;
+        if (!ant_lua_read("gain-state", kSnipGainState, &st) ||
+            !strstr(st.result, "OTHER_STATE kind=d_gain")) {
+            ant_log_line("[LUA-UI] gain_harvest khong doc duoc trang thai: "
+                         "%s", st.result);
+            return ant_task_code_for_fail();
+        }
+        int pop = ant_lua_result_int(&st, @"pop", -1);
+        if (pop < 0) pop = ant_lua_result_int(&st, @"count", 0);
+        if (pop <= 0) break;
+        int poptotal = ant_lua_result_int(&st, @"poptotal", 0);
+        AntLuaResult r;
+        if (ant_lua_step("gain-bubble", kSnipGainBubble,
+                         "OTHERD_PRESS ok", &r) != ANT_STEP_OK) {
+            ant_log_line("[LUA-UI] gain_harvest con %d nha du nguong nhung "
+                         "khong thay bong bong: %s", pop, r.result);
+            return ant_task_code_for_fail();
+        }
+        presses++;
+        if (!ant_lua_wait_ms(800)) return ANT_TASK_STOPPED;
+        ant_lua_dismiss_popups(YES, 2, 100);
+        AntLuaResult st2;
+        int pop2 = pop;
+        if (ant_lua_read("gain-state", kSnipGainState, &st2)) {
+            pop2 = ant_lua_result_int(&st2, @"pop", -1);
+            if (pop2 < 0) pop2 = ant_lua_result_int(&st2, @"count", pop);
+        }
+        if (pop2 < pop) {
+            harvested += pop - pop2;
+            ant_log_line("[LUA-UI] gain_harvest da thu %d nha (poptotal "
+                         "truoc %d, con pop %d)", pop - pop2, poptotal, pop2);
+        } else {
+            unverified++;
+            ant_log_line("[LUA-UI] gain_harvest an bong bong xong pop chua "
+                         "giam (%d), thu lai toi da 2 lan", pop);
+            if (unverified >= 2) break;
+            if (!ant_lua_wait_ms(800)) return ANT_TASK_STOPPED;
+        }
+    }
+    AntLuaResult st;
+    int popLeft = -1, below = -1;
+    if (ant_lua_read("gain-state", kSnipGainState, &st)) {
+        popLeft = ant_lua_result_int(&st, @"pop", -1);
+        if (popLeft < 0) popLeft = ant_lua_result_int(&st, @"count", 0);
+        below = ant_lua_result_int(&st, @"below", -1);
+        if (below < 0)
+            below = ant_lua_result_int(&st, @"count", 0) - popLeft;
+    }
+    ant_log_line("[LUA-UI] gain_harvest: %d lan an, thu %d nha, con pop "
+                 "%d, chua du nguong %d", presses, harvested, popLeft,
+                 below);
+    if (popLeft > 0 && presses > 0) return ANT_TASK_PARTIAL;
+    if (popLeft > 0) return ant_task_code_for_fail();
+    return ANT_TASK_OK;
+}
+
+// other_press PC: expect panel -> an nut whitelist -> cho 600ms.
+static BOOL ant_lua_other_press(NSString *panel, NSString *btn,
+                                const char *label) {
+    static const char *banned[] = {
+        "DiamondSpeedBtn","MaterialDiamondSpeedBtn","ImmediatelySpeedBtn",
+        "CashDonateBtn","BtnTen","GiftBuyBtn","btnBuyAndUse","BtnGold",
+        "vipBtn","BtnFirstPay","fastGrowBtn","OnekeySpeed","hitIconBtn",
+        "rootOutBtn","BtnCaptureOne","BtnCaptureMore","BtnBuyGift",
+        "btnSpeed2","btnAdd","btnAutoMerge","superSendBtn","BtnBeastShop",
+        "BtnMerge","BtnCancel","btn_buy"};
+    for (unsigned i = 0; i < sizeof(banned)/sizeof(banned[0]); i++)
+        if ([btn isEqualToString:NSSTR(banned[i])]) {
+            ant_log_line("[LUA-UI] chan an nut %s (kim cuong/tra phi)",
+                         banned[i]);
+            return NO;
+        }
+    if (!ant_lua_expect_panel(panel, label)) return NO;
+    AntLuaResult r;
+    int step = ant_lua_step("other-press", ant_snip_other_press(panel, btn),
+                            "OTHER_PRESS ok", &r);
+    if (step == ANT_STEP_OK) {
+        ant_log_line("[LUA-UI] da an %s trong %s", [btn UTF8String],
+                     [panel UTF8String]);
+        ant_lua_wait_ms(600);
+        return YES;
+    }
+    ant_log_line("[LUA-UI] an %s trong %s that bai: %s",
+                 [btn UTF8String], [panel UTF8String], r.result);
+    return NO;
+}
+
+static BOOL ant_lua_union_gift_state(int *tot, int *unrec, int *canDelete) {
+    AntLuaResult r;
+    if (!ant_lua_read("union-gift-state", kSnipUnionGiftState, &r) ||
+        !strstr(r.result, "OTHER_STATE kind=union_gift"))
+        return NO;
+    if (tot) *tot = ant_lua_result_int(&r, @"tot", 0);
+    if (unrec) *unrec = ant_lua_result_int(&r, @"unrec", 0);
+    if (canDelete) *canDelete = ant_lua_result_int(&r, @"canDelete", 0);
+    return YES;
+}
+
+static BOOL ant_lua_union_gift_open(void) {
+    if (ant_lua_check_panel(@"UnionGift(Clone)")) return YES;
+    if (!ant_lua_check_panel(@"UnionMain(Clone)")) {
+        // chua o UnionMain: an UnionBtn tu man hinh chinh
+        if (!ant_lua_main_gate("union_gift")) return NO;
+        AntLuaResult r;
+        if (ant_lua_step("union-main", kSnipUnionMain, "UNION_MAIN ok", &r)
+                != ANT_STEP_OK) {
+            ant_log_line("[LUA-UI] union_gift an UnionBtn that bai: %s",
+                         r.result);
+            return NO;
+        }
+        double end = ant_now_sec() + 6.0;
+        while (!ant_lua_check_panel(@"UnionMain(Clone)")) {
+            if (ant_now_sec() >= end) return NO;
+            if (!ant_lua_wait_ms(300)) return NO;
+        }
+    }
+    AntLuaResult r;
+    if (ant_lua_step("union-gift-entry", kSnipUnionGiftEntry,
+                     "UNION_GIFT_ENTRY ok", &r) != ANT_STEP_OK) {
+        ant_log_line("[LUA-UI] union_gift khong an duoc muc Qua "
+                     "(pic_lianmengliwu): %s", r.result);
+        return NO;
+    }
+    double end = ant_now_sec() + 6.0;
+    while (!ant_lua_check_panel(@"UnionGift(Clone)")) {
+        if (ant_now_sec() >= end) {
+            ant_lua_expect_panel(@"UnionGift(Clone)", "mo bang Qua");
+            return NO;
+        }
+        if (!ant_lua_wait_ms(300)) return NO;
+    }
+    return YES;
+}
+
+static int run_union_gift_lua(void) {
+    if (!ant_lua_main_gate("union_gift")) return ant_task_code_for_fail();
+    int result = ANT_TASK_OK;
+    if (!ant_lua_union_gift_open()) {
+        result = ant_task_code_for_fail();
+        goto finish;
+    }
+    {
+        int tot = 0, unrec = 0, canDelete = 0;
+        for (int i = 0; i < 10; i++) {
+            if (ant_lua_union_gift_state(&tot, &unrec, &canDelete) &&
+                tot > 0)
+                break;
+            if (!ant_lua_wait_ms(400)) { result = ANT_TASK_STOPPED; goto finish; }
+        }
+        if (tot <= 0) {
+            ant_log_line("[LUA-UI] union_gift chua co qua nao (0 qua)");
+            goto finish;
+        }
+        int unrec0 = unrec;
+        BOOL didWork = NO;
+        if (unrec > 0) {
+            BOOL claimedAll = NO;
+            for (int t = 0; t < 4 && !claimedAll; t++) {
+                if (ant_lua_other_press(@"UnionGift(Clone)", @"BtnGetAll",
+                                        "truoc khi nhan tat ca qua"))
+                    claimedAll = YES;
+                else if (!ant_lua_wait_ms(500)) break;
+            }
+            if (claimedAll) {
+                didWork = YES;
+                ant_log_line("[LUA-UI] union_gift da an BtnGetAll (%d qua)",
+                             unrec0);
+                ant_lua_wait_ms(800);
+                ant_lua_dismiss_popups(YES, 2, 100);
+                for (int p = 0; p < 6; p++) {
+                    int t2, u2, c2;
+                    if (ant_lua_union_gift_state(&t2, &u2, &c2)) {
+                        tot = t2; unrec = u2; canDelete = c2;
+                    }
+                    if (unrec <= 0) break;
+                    if (!ant_lua_wait_ms(500)) break;
+                }
+            } else {
+                ant_log_line("[LUA-UI] union_gift khong co BtnGetAll, nhan "
+                             "tung qua (%d qua)", unrec0);
+                BOOL reopened = NO;
+                const char *tabs[2] = {"Toggle1", "Toggle2"};
+                for (int tab = 0; tab < 2 && unrec > 0; tab++) {
+                    if (g_autoStop) { result = ANT_TASK_STOPPED; goto finish; }
+                    ant_lua_other_press(@"UnionGift(Clone)",
+                                        NSSTR(tabs[tab]),
+                                        "truoc khi doi tab qua");
+                    AntLuaResult r;
+                    ant_lua_step("union-scroll", ant_snip_union_scroll(0.0),
+                                 "UNION_SCROLL ok", &r);
+                    ant_lua_wait_ms(500);
+                    double scrollAmt = 0.0;
+                    int stuck = 0;
+                    for (int i = 0; i < 120 && unrec > 0; i++) {
+                        if (g_autoStop) {
+                            result = ANT_TASK_STOPPED;
+                            goto finish;
+                        }
+                        if (!ant_lua_expect_panel(@"UnionGift(Clone)",
+                                                  "truoc khi nhan tung qua")) {
+                            if (!reopened) {
+                                reopened = YES;
+                                ant_lua_back_to_main();
+                                if (ant_lua_union_gift_open()) {
+                                    ant_lua_other_press(
+                                        @"UnionGift(Clone)",
+                                        NSSTR(tabs[tab]),
+                                        "doi tab sau mo lai");
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        AntLuaResult cr;
+                        if (ant_lua_step("union-claim",
+                                         kSnipUnionGiftClaim,
+                                         "UNION_CLAIM ok", &cr)
+                                != ANT_STEP_OK) {
+                            if (scrollAmt < 1.0) {
+                                scrollAmt += 0.25;
+                                if (scrollAmt > 1.0) scrollAmt = 1.0;
+                                AntLuaResult sr;
+                                ant_lua_step("union-scroll",
+                                             ant_snip_union_scroll(scrollAmt),
+                                             "UNION_SCROLL ok", &sr);
+                                ant_log_line("[LUA-UI] union_gift cuon "
+                                             "%.0f%% tim qua chua nhan",
+                                             scrollAmt * 100);
+                                ant_lua_wait_ms(600);
+                                continue;
+                            }
+                            break;
+                        }
+                        didWork = YES;
+                        int before = unrec;
+                        ant_lua_wait_ms(700);
+                        ant_lua_dismiss_popups(YES, 2, 100);
+                        for (int p = 0; p < 5; p++) {
+                            int t2, u2, c2;
+                            if (ant_lua_union_gift_state(&t2, &u2, &c2)) {
+                                tot = t2; unrec = u2; canDelete = c2;
+                            }
+                            if (unrec < before) break;
+                            if (!ant_lua_wait_ms(500)) break;
+                        }
+                        if (unrec < before) {
+                            stuck = 0;
+                            ant_log_line("[LUA-UI] union_gift da nhan tung "
+                                         "qua, con %d chua nhan", unrec);
+                        } else if (scrollAmt < 1.0) {
+                            scrollAmt += 0.25;
+                            if (scrollAmt > 1.0) scrollAmt = 1.0;
+                            AntLuaResult sr;
+                            ant_lua_step("union-scroll",
+                                         ant_snip_union_scroll(scrollAmt),
+                                         "UNION_SCROLL ok", &sr);
+                            ant_lua_wait_ms(600);
+                            stuck = 0;
+                        } else if (++stuck >= 3) {
+                            break;
+                        }
+                    }
+                }
+            }
+            int t2, u2, c2;
+            if (ant_lua_union_gift_state(&t2, &u2, &c2)) {
+                tot = t2; unrec = u2; canDelete = c2;
+            }
+            ant_log_line("[LUA-UI] union_gift nhan xong: con %d/%d qua chua "
+                         "nhan", unrec, unrec0);
+            if (unrec > 0 && unrec >= unrec0) result = ANT_TASK_PARTIAL;
+        }
+        if (canDelete > 0 || didWork) {
+            BOOL cleared = NO;
+            for (int attempt = 0; attempt < 2 && !cleared; attempt++) {
+                if (!ant_lua_check_panel(@"UnionGift(Clone)")) {
+                    int t2, u2, c2;
+                    if (ant_lua_union_gift_state(&t2, &u2, &c2) && c2 <= 0) {
+                        cleared = YES;
+                        break;
+                    }
+                    ant_lua_back_to_main();
+                    if (!ant_lua_union_gift_open()) continue;
+                }
+                if (!ant_lua_other_press(@"UnionGift(Clone)", @"BtnClear",
+                                         "truoc khi xoa qua cu")) {
+                    int t2, u2, c2;
+                    if (ant_lua_union_gift_state(&t2, &u2, &c2) && c2 <= 0)
+                        cleared = YES;
+                    continue;
+                }
+                ant_lua_wait_ms(800);
+                ant_lua_dismiss_popups(YES, 2, 100);
+                for (int p = 0; p < 6; p++) {
+                    int t2, u2, c2;
+                    if (ant_lua_union_gift_state(&t2, &u2, &c2)) {
+                        if (t2 < tot || c2 <= 0) { cleared = YES; break; }
+                    }
+                    if (!ant_lua_wait_ms(500)) break;
+                }
+                if (!cleared) {
+                    int t2, u2, c2;
+                    if (ant_lua_union_gift_state(&t2, &u2, &c2) && c2 <= 0)
+                        cleared = YES;
+                }
+            }
+            ant_log_line("[LUA-UI] union_gift BtnClear cleared=%d", cleared);
+            if (!cleared && result == ANT_TASK_OK)
+                result = ANT_TASK_PARTIAL;
+        }
+    }
+finish:
+    if (!ant_lua_back_to_main()) {
+        ant_log_line("[LUA-UI] union_gift chua dong sach bang/ve man hinh "
+                     "chinh");
+        if (result == ANT_TASK_OK) result = ANT_TASK_PARTIAL;
+    }
+    return result;
+}
+
+// ---- Capability + chon duong chay + guard kim cuong ----
+typedef int (*AntLuaDailyFn)(int remaining, int progressBefore);
+typedef int (*AntLuaOtherFn)(void);
+typedef struct {
+    const char *itemId;
+    AntLuaDailyFn dailyFn;
+    AntLuaOtherFn otherFn;
+    BOOL defaultLua;
+    BOOL fallbackSocket;
+} AntLuaCap;
+static const AntLuaCap kLuaCaps[] = {
+    {"daily_37", run_daily37_lua, NULL, YES, YES},
+    {"daily_11", run_daily11_lua, NULL, YES, YES},
+    {"daily_20", run_daily20_lua, NULL, YES, YES},
+    {"daily_19", run_daily19_lua, NULL, YES, YES},
+    {"daily_35", run_daily35_lua, NULL, YES, YES},
+    {"daily_10", run_daily10_lua, NULL, YES, YES},
+    {"gain_harvest_auto", NULL, run_gain_harvest_lua, YES, YES},
+    {"union_gift_auto", NULL, run_union_gift_lua, YES, YES},
+};
+static const AntLuaCap *ant_lua_cap(NSString *itemId) {
+    for (unsigned i = 0; i < sizeof(kLuaCaps)/sizeof(kLuaCaps[0]); i++)
+        if ([itemId isEqualToString:NSSTR(kLuaCaps[i].itemId)])
+            return &kLuaCaps[i];
+    return NULL;
+}
+// Mac dinh Lua UI khi cau san sang (dot 1); run_mode=socket o thong so
+// muc, hoac lua_ui_enabled=0 o _global, thi ve socket.
+static int ant_item_mode(NSString *itemId) {
+    const AntLuaCap *cap = ant_lua_cap(itemId);
+    if (!cap) return ANT_MODE_SOCKET;
+    if (!ant_param_bool(@"_global", @"lua_ui_enabled", YES))
+        return ANT_MODE_SOCKET;
+    NSString *mode = ant_param(itemId, @"run_mode", nil);
+    if (mode) {
+        if ([mode isEqualToString:@"lua"]) return ANT_MODE_LUA;
+        if ([mode isEqualToString:@"socket"]) return ANT_MODE_SOCKET;
+    }
+    return cap->defaultLua ? ANT_MODE_LUA : ANT_MODE_SOCKET;
+}
+
+// Do kim cuong truoc/sau moi muc Lua; giam bat ngo -> dung ca luot.
+// Cau chua san sang (khong doc duoc kim cuong truoc khi an) ->
+// NOT_READY de caller fallback socket.
+static int ant_run_lua_guarded(NSString *itemId, int tid, int remaining,
+                               int progressBefore) {
+    const AntLuaCap *cap = ant_lua_cap(itemId);
+    if (!cap) return ANT_TASK_NOT_READY;
+    g_luaPressedInItem = NO;
+    g_luaItemDeadline = ant_now_sec() + 120.0;
+    long long kc0 = ant_lua_crystal();
+    if (kc0 < 0) {
+        g_luaItemDeadline = 0;
+        ant_log_line("[LUA-UI] %s: cau Lua chua san sang (khong doc duoc "
+                     "kim cuong), chua an gi", [itemId UTF8String]);
+        return ANT_TASK_NOT_READY;
+    }
+    ant_log_line("[LUA-UI] %s bat dau Lua UI, kim cuong truoc %lld, "
+                 "playerId %s", [itemId UTF8String], kc0,
+                 g_playerId[0] ? g_playerId : "?");
+    int code;
+    if (cap->dailyFn)
+        code = cap->dailyFn(remaining, progressBefore);
+    else
+        code = cap->otherFn();
+    (void)tid;
+    g_luaItemDeadline = 0;
+    long long kc1 = ant_lua_crystal();
+    ant_log_line("[LUA-UI] %s xong code=%d pressed=%d kim cuong %lld->%lld",
+                 [itemId UTF8String], code, g_luaPressedInItem, kc0, kc1);
+    if (kc1 >= 0 && kc1 < kc0) {
+        ant_log_line("[LUA-UI] KIM CUONG GIAM %lld->%lld o muc %s, dung ca "
+                     "luot (ngoai NV29/NV12 da duyet, dot nay khong port "
+                     "2 muc do qua Lua)", kc0, kc1, [itemId UTF8String]);
+        g_autoStop = YES;
+        ant_lua_cancel_pending();
+        return ANT_TASK_PARTIAL;
+    }
+    return code;
+}
+
 static void ant_run_task(int tid, int remaining) {
     char payload[4096];
     NSString *itemId = [NSString stringWithFormat:@"daily_%d", tid];
@@ -2972,8 +5249,34 @@ static void ant_daily_run_selected(NSArray *selected) {
         snprintf(what, sizeof(what), "NV%d", tid);
         if (def->dest > 0 && !ant_gate_allows(def->dest, what)) continue;
         ant_auto_status("Đang làm NV%d (%d/%d)...", tid, progress[tid], def->goal);
-        ant_run_task(tid, remaining);
-        usleep(300000);
+        {
+            NSString *itemId =
+                [NSString stringWithFormat:@"daily_%d", tid];
+            int progressBefore = progress[tid];
+            if (ant_item_mode(itemId) == ANT_MODE_LUA) {
+                int code = ant_run_lua_guarded(itemId, tid, remaining,
+                                               progressBefore);
+                if (code == ANT_TASK_NOT_READY &&
+                    ant_lua_cap(itemId)->fallbackSocket && !g_autoStop) {
+                    ant_log_line("[AUTO] NV%d Lua chua san sang (chua an "
+                                 "gi), chay socket", tid);
+                    ant_run_task(tid, remaining);
+                } else if (code == ANT_TASK_PARTIAL) {
+                    ant_log_line("[AUTO] NV%d Lua PARTIAL (da an), khong "
+                                 "fallback socket tranh trung lenh", tid);
+                } else if (code == ANT_TASK_STOPPED) {
+                    ant_log_line("[AUTO] NV%d Lua dung giua chung", tid);
+                }
+            } else {
+                ant_run_task(tid, remaining);
+            }
+            usleep(300000);
+            int s3, c3, st3[64], pr3[64];
+            if (ant_daily_state(&s3, &c3, st3, pr3))
+                ant_log_line("[AUTO] NV%d tien do %d -> %d/%d (delta %d)",
+                             tid, progressBefore, pr3[tid], def->goal,
+                             pr3[tid] - progressBefore);
+        }
         // refresh progress for later tasks in the same run
         int s2, c2, st2[64], pr2[64];
         if (ant_daily_state(&s2, &c2, st2, pr2)) {
@@ -2983,7 +5286,14 @@ static void ant_daily_run_selected(NSArray *selected) {
         }
     }
     ant_auto_status("Đang nhận điểm + rương cuối lượt...");
-    ant_claim_end();
+    // Cuoi luot: ve main, an that nut NV -> Personal -> nhan diem +
+    // ruong tren panel (ke ca khi Dung). UI claim fail thi fallback
+    // claim socket hien tai va log ro. Khong nhan diem giua chung.
+    if (!ant_lua_claim_end_ui()) {
+        ant_log_line("[AUTO] claim UI khong xong, fallback claim socket "
+                     "(102,4)/(102,3)");
+        ant_claim_end();
+    }
 }
 
 // ---- other tasks ----
@@ -4140,7 +6450,7 @@ static BOOL g_dailyRead = NO;
 static BOOL g_otherRead = NO;
 static NSMutableSet *g_buildingsPresent = nil;
 
-static NSArray *param_specs_for(NSString *itemId) {
+static NSArray *param_specs_base(NSString *itemId) {
     // each spec: key|label|type(text/bool)|default
     if ([itemId isEqualToString:@"daily_1"])
         return [NSArray arrayWithObject:@"building_id|ID tòa nhà (dto id, bắt buộc)|text|"];
@@ -4238,6 +6548,17 @@ static NSArray *param_specs_for(NSString *itemId) {
     return nil;
 }
 
+static NSArray *param_specs_for(NSString *itemId) {
+    NSArray *base = param_specs_base(itemId);
+    if (!ant_lua_cap(itemId)) return base;
+    NSString *runMode =
+        @"run_mode|Cách chạy: lua (ấn UI game) / socket|text|lua";
+    if (!base) return [NSArray arrayWithObject:runMode];
+    NSMutableArray *out = [NSMutableArray arrayWithObject:runMode];
+    [out addObjectsFromArray:base];
+    return out;
+}
+
 static NSMutableDictionary *make_row(NSString *itemId, NSString *name,
                                      NSString *detail, BOOL locked,
                                      NSString *lockReason) {
@@ -4296,6 +6617,10 @@ static NSMutableArray *build_daily_rows(void) {
                 locked = YES; reason = @"Thiếu thông số";
             }
         }
+        if (ant_lua_cap(itemId))
+            detail = [detail stringByAppendingFormat:@" · %@",
+                      ant_item_mode(itemId) == ANT_MODE_LUA
+                          ? @"Lua UI" : @"socket"];
         [rows addObject:make_row(itemId, name, detail, locked, reason)];
     }
     // locked to bottom, stable
@@ -4346,6 +6671,10 @@ static NSMutableArray *build_other_rows(void) {
             locked = YES; reason = @"Chưa chọn món";
             detail = @"Chưa chọn món ở ⚙, không tự mua";
         }
+        if (ant_lua_cap(itemId))
+            detail = [detail stringByAppendingFormat:@" · %@",
+                      ant_item_mode(itemId) == ANT_MODE_LUA
+                          ? @"Lua UI" : @"socket"];
         [rows addObject:make_row(itemId, NSSTR(def->name), detail, locked, reason)];
     }
     NSMutableArray *sorted = [NSMutableArray array];
@@ -4430,6 +6759,20 @@ static void ant_refresh_live(void) {
 
 // run everything selected across the 3 tabs
 static void ant_run_selected(NSArray *dailyIds, NSArray *otherIds, NSArray *eventIds) {
+    {
+        NSMutableString *modes = [NSMutableString stringWithString:
+            @"[AUTO] duong chay dot nay:"];
+        for (NSString *itemId in dailyIds)
+            [modes appendFormat:@" %@=%@", itemId,
+             ant_item_mode(itemId) == ANT_MODE_LUA ? @"LuaUI" : @"socket"];
+        for (NSString *oid in otherIds)
+            [modes appendFormat:@" %@=%@", oid,
+             ant_item_mode(oid) == ANT_MODE_LUA ? @"LuaUI" : @"socket"];
+        if ([eventIds count])
+            [modes appendFormat:@" su kien x%lu=socket (dot nay giu socket)",
+             (unsigned long)[eventIds count]];
+        ant_log_line("%s", [modes UTF8String]);
+    }
     if ([dailyIds count]) {
         NSMutableArray *tids = [NSMutableArray array];
         for (NSString *itemId in dailyIds)
@@ -4448,7 +6791,20 @@ static void ant_run_selected(NSArray *dailyIds, NSArray *otherIds, NSArray *even
             continue;
         }
         ant_auto_status("Đang làm: %s...", def->name);
-        run_other_task(oid);
+        if (ant_item_mode(oid) == ANT_MODE_LUA) {
+            int code = ant_run_lua_guarded(oid, 0, 0, 0);
+            if (code == ANT_TASK_NOT_READY &&
+                ant_lua_cap(oid)->fallbackSocket && !g_autoStop) {
+                ant_log_line("[AUTO] %s Lua chua san sang (chua an gi), "
+                             "chay socket", [oid UTF8String]);
+                run_other_task(oid);
+            } else if (code == ANT_TASK_PARTIAL) {
+                ant_log_line("[AUTO] %s Lua PARTIAL (da an), khong fallback "
+                             "socket tranh trung lenh", [oid UTF8String]);
+            }
+        } else {
+            run_other_task(oid);
+        }
         usleep(300000);
     }
     int claimed = 0, nothing = 0, skipped = 0, total = (int)[eventIds count];
@@ -4835,10 +7191,10 @@ static void ant_delayed_init(void);
     if (_refreshing || g_autoRunning) return;
     if (!g_hookInstalled) ant_install_hooks();
     _refreshing = YES;
+    g_autoRunning = YES; // dong bo: chan Bat dau chong + capture RX
     ant_auto_status("Đang đọc trạng thái live 3 tab...");
     [self refreshStatus];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        g_autoRunning = YES; // capture RX while reading
         ant_refresh_live();
         g_autoRunning = NO;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -4853,9 +7209,15 @@ static void ant_delayed_init(void);
 }
 
 - (void)startStop {
-    if (g_autoRunning) {
+    if (g_autoRunning && !_refreshing) {
         g_autoStop = YES;
+        ant_lua_cancel_pending();
         ant_auto_status("Đang dừng, sẽ nhận điểm cuối lượt...");
+        [self refreshStatus];
+        return;
+    }
+    if (_refreshing || g_autoRunning) {
+        ant_auto_status("Đang đọc live, chờ xong rồi bấm Bắt đầu");
         [self refreshStatus];
         return;
     }
@@ -4874,11 +7236,11 @@ static void ant_delayed_init(void);
         return;
     }
     g_autoStop = NO;
+    g_autoRunning = YES; // dong bo truoc dispatch: chong 2 luot chong
     NSArray *dailyIds = [selected[0] copy];
     NSArray *otherIds = [selected[1] copy];
     NSArray *eventIds = [selected[2] copy];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        g_autoRunning = YES;
         ant_run_selected(dailyIds, otherIds, eventIds);
         ant_refresh_live();
         g_autoRunning = NO;
@@ -4910,6 +7272,11 @@ static void ant_delayed_init(void);
 }
 
 - (void)tryLua {
+    if (g_autoRunning) {
+        ant_auto_status("Đang chạy auto, không Thử Lua chồng");
+        [self refreshStatus];
+        return;
+    }
     ant_auto_status("Thử Lua: lấy lua_State qua IL2CPP...");
     [self refreshStatus];
     // Run on the main queue; the probe logs pthread_main_np() so the
