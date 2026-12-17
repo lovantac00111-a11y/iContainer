@@ -1,6 +1,9 @@
 // Ant Legion 8085 packet stream parser (pure C, shared by tweak + host test).
-// Packet: magic 91 20 13 14 | total-8 BE @4 | seq @8 | sn @12 | dest BE @16
-//         | cmd BE @20 | 0 @24 | payload len BE @25 | JSON payload @29
+// TX packet: magic 91 20 13 14 | total-8 BE @4 | seq @8 | sn @12 |
+// dest BE @16 | cmd BE @20 | 0 @24 | payload len BE @25 | JSON @29.
+// RX header is longer (JSON observed ~offset 47 on Android) and the
+// @25 field is not a usable RX payload length, so the parser frames by
+// magic + total length and locates JSON from the first '{' at/after 24.
 #pragma once
 #if defined(__has_include) && __has_include(<stdint.h>) && __has_include(<stddef.h>) && __has_include(<string.h>) && __has_include(<stdlib.h>)
 // Real SDK / host build (Xcode, host test): use the system headers.
@@ -76,8 +79,7 @@ static inline void ant_stream_feed(AntStream *s, const uint8_t *data, size_t n,
         }
         if (s->len < 29) return; // header incomplete
         uint32_t total = ant_be32(s->buf + 4) + 8;
-        uint32_t plen = ant_be32(s->buf + 25);
-        if (total < 29 || total > 4 * 1024 * 1024 || 29 + plen > total) {
+        if (total < 29 || total > 4 * 1024 * 1024) {
             // bogus header: drop one byte and resync
             memmove(s->buf, s->buf + 1, s->len - 1);
             s->len -= 1;
@@ -88,8 +90,26 @@ static inline void ant_stream_feed(AntStream *s, const uint8_t *data, size_t n,
         pkt.sn = ant_be32(s->buf + 12);
         pkt.dest = (int32_t)ant_be32(s->buf + 16);
         pkt.cmd = (int32_t)ant_be32(s->buf + 20);
-        pkt.payload = s->buf + 29;
-        pkt.payload_len = (int32_t)plen;
+        // TX JSON starts @29 with length @25. RX JSON starts later
+        // (~47) and @25 is not its length. Prefer the declared TX
+        // layout when it fits exactly; otherwise scan for JSON.
+        uint32_t plen = ant_be32(s->buf + 25);
+        if (29 + plen == total) {
+            pkt.payload = s->buf + 29;
+            pkt.payload_len = (int32_t)plen;
+        } else {
+            size_t js = 24;
+            while (js < total && s->buf[js] != '{') js++;
+            if (js >= total) {
+                pkt.payload = s->buf + total;
+                pkt.payload_len = 0;
+            } else {
+                size_t je = total;
+                while (je > js && s->buf[je - 1] != '}') je--;
+                pkt.payload = s->buf + js;
+                pkt.payload_len = (int32_t)((je > js ? je : total) - js);
+            }
+        }
         cb(ctx, &pkt);
         memmove(s->buf, s->buf + total, s->len - total);
         s->len -= total;

@@ -24,6 +24,7 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <os/lock.h>
@@ -174,12 +175,23 @@ static void ant_on_packet(void *ctx, const AntPacket *p) {
 // ---- socket hooks ----
 
 static long (*orig_send)(int, const void *, size_t, int);
+static long (*orig_sendto)(int, const void *, size_t, int,
+                           const struct sockaddr *, socklen_t);
+static long (*orig_write)(int, const void *, size_t);
 static long (*orig_recv)(int, void *, size_t, int);
+static long (*orig_recvfrom)(int, void *, size_t, int,
+                             struct sockaddr *, socklen_t *);
+static long (*orig_read)(int, void *, size_t);
+static long (*orig_recvmsg)(int, struct msghdr *, int);
 static int (*orig_connect)(int, const struct sockaddr *, socklen_t);
 
 #define MAX_FD 64
 static AntStream g_txStreams[MAX_FD];
 static AntStream g_rxStreams[MAX_FD];
+// First RX/TX entry point that delivers game bytes owns that fd, so the
+// same bytes are never fed twice if several hooked functions see them.
+static int g_txSource[MAX_FD];
+static int g_rxSource[MAX_FD];
 
 static int peer_port(int fd) {
     struct sockaddr_in addr; socklen_t len = sizeof(addr);
@@ -188,27 +200,84 @@ static int peer_port(int fd) {
     return (addr.sin_port >> 8) | ((addr.sin_port & 0xff) << 8);
 }
 
+static int ant_feed_tx(int fd, const void *buf, size_t n, int source) {
+    if (!buf || n == 0 || peer_port(fd) != 8085) return 0;
+    g_gameFd = fd;
+    int slot = fd & (MAX_FD - 1);
+    if (g_txSource[slot] == 0) g_txSource[slot] = source;
+    if (g_txSource[slot] != source) return 1;
+    if (!g_logEnabled) return 1;
+    os_unfair_lock_lock(&g_lock);
+    LogCtx ctx = {"TX"};
+    ant_stream_feed(&g_txStreams[slot], buf, n, ant_on_packet, &ctx);
+    os_unfair_lock_unlock(&g_lock);
+    return 1;
+}
+static int ant_feed_rx(int fd, const void *buf, size_t n, int source) {
+    if (!buf || n == 0 || peer_port(fd) != 8085) return 0;
+    g_gameFd = fd;
+    int slot = fd & (MAX_FD - 1);
+    if (g_rxSource[slot] == 0) g_rxSource[slot] = source;
+    if (g_rxSource[slot] != source) return 1;
+    if (!g_logEnabled && !g_autoRunning) return 1;
+    os_unfair_lock_lock(&g_lock);
+    LogCtx ctx = {"RX"};
+    ant_stream_feed(&g_rxStreams[slot], buf, n, ant_on_packet, &ctx);
+    os_unfair_lock_unlock(&g_lock);
+    return 1;
+}
+
 static long hook_send(int fd, const void *buf, size_t n, int flags) {
     int isGame = (peer_port(fd) == 8085);
     if (isGame) { g_gameFd = fd; os_unfair_lock_lock(&g_sendLock); }
     long r = orig_send(fd, buf, n, flags);
     if (isGame) os_unfair_lock_unlock(&g_sendLock);
-    if (r > 0 && g_logEnabled && isGame) {
-        os_unfair_lock_lock(&g_lock);
-        LogCtx ctx = {"TX"};
-        ant_stream_feed(&g_txStreams[fd & (MAX_FD - 1)], buf, (size_t)r, ant_on_packet, &ctx);
-        os_unfair_lock_unlock(&g_lock);
-    }
+    if (r > 0) ant_feed_tx(fd, buf, (size_t)r, 1);
+    return r;
+}
+static long hook_sendto(int fd, const void *buf, size_t n, int flags,
+                        const struct sockaddr *addr, socklen_t len) {
+    long r = orig_sendto(fd, buf, n, flags, addr, len);
+    if (r > 0) ant_feed_tx(fd, buf, (size_t)r, 2);
+    return r;
+}
+static long hook_write(int fd, const void *buf, size_t n) {
+    long r = orig_write(fd, buf, n);
+    if (r > 0) ant_feed_tx(fd, buf, (size_t)r, 3);
     return r;
 }
 static long hook_recv(int fd, void *buf, size_t n, int flags) {
     long r = orig_recv(fd, buf, n, flags);
-    if (r > 0 && peer_port(fd) == 8085) g_gameFd = fd;
-    if (r > 0 && (g_logEnabled || g_autoRunning) && peer_port(fd) == 8085) {
-        os_unfair_lock_lock(&g_lock);
-        LogCtx ctx = {"RX"};
-        ant_stream_feed(&g_rxStreams[fd & (MAX_FD - 1)], buf, (size_t)r, ant_on_packet, &ctx);
-        os_unfair_lock_unlock(&g_lock);
+    if (r > 0) ant_feed_rx(fd, buf, (size_t)r, 1);
+    return r;
+}
+static long hook_recvfrom(int fd, void *buf, size_t n, int flags,
+                          struct sockaddr *addr, socklen_t *len) {
+    long r = orig_recvfrom(fd, buf, n, flags, addr, len);
+    if (r > 0) ant_feed_rx(fd, buf, (size_t)r, 2);
+    return r;
+}
+static long hook_read(int fd, void *buf, size_t n) {
+    long r = orig_read(fd, buf, n);
+    if (r > 0) ant_feed_rx(fd, buf, (size_t)r, 3);
+    return r;
+}
+static long hook_recvmsg(int fd, struct msghdr *msg, int flags) {
+    long r = orig_recvmsg(fd, msg, flags);
+    if (r > 0 && msg && peer_port(fd) == 8085) {
+        // Gather the iovecs into one buffer for the stream parser.
+        uint8_t *flat = (uint8_t *)malloc((size_t)r);
+        if (flat) {
+            size_t done = 0;
+            for (int i = 0; i < msg->msg_iovlen && done < (size_t)r; i++) {
+                size_t take = msg->msg_iov[i].iov_len;
+                if (take > (size_t)r - done) take = (size_t)r - done;
+                memcpy(flat + done, msg->msg_iov[i].iov_base, take);
+                done += take;
+            }
+            ant_feed_rx(fd, flat, done, 4);
+            free(flat);
+        }
     }
     return r;
 }
@@ -246,7 +315,8 @@ typedef struct {
     int count;          // pointers rewritten
 } AntRebind;
 
-static AntRebind g_rebinds[3];
+static AntRebind g_rebinds[8];
+#define ANT_REBIND_COUNT 8
 static BOOL g_rebindCallbackRegistered = NO;
 
 static BOOL ant_image_is_guest(const char *path, const void *header) {
@@ -320,7 +390,7 @@ static void ant_rebind_image(const struct mach_header *mh, intptr_t slide,
                             symIndex == INDIRECT_SYMBOL_LOCAL ||
                             symIndex >= symtab->nsyms) continue;
                         const char *name = strs + syms[symIndex].n_un.n_strx;
-                        for (int r = 0; r < 3; r++) {
+                        for (int r = 0; r < ANT_REBIND_COUNT; r++) {
                             if (strcmp(name, g_rebinds[r].name) != 0) continue;
                             if (pointers[j] == g_rebinds[r].replacement)
                                 continue;
@@ -361,18 +431,31 @@ static void ant_install_hooks(void) {
     // Manual only (menu button, after entering the city).
     if (g_hookInstalled || g_hookAttempted) return;
     g_hookAttempted = YES;
-    ant_hook_step("dang tim send/recv/connect goc...");
+    ant_hook_step("dang tim ham socket goc...");
     orig_send = (void *)dlsym(RTLD_DEFAULT, "send");
+    orig_sendto = (void *)dlsym(RTLD_DEFAULT, "sendto");
+    orig_write = (void *)dlsym(RTLD_DEFAULT, "write");
     orig_recv = (void *)dlsym(RTLD_DEFAULT, "recv");
+    orig_recvfrom = (void *)dlsym(RTLD_DEFAULT, "recvfrom");
+    orig_read = (void *)dlsym(RTLD_DEFAULT, "read");
+    orig_recvmsg = (void *)dlsym(RTLD_DEFAULT, "recvmsg");
     orig_connect = (void *)dlsym(RTLD_DEFAULT, "connect");
-    if (!orig_send || !orig_recv || !orig_connect) {
-        ant_hook_step("CHUA gan (khong tim thay send/recv/connect goc)");
+    if (!orig_send || !orig_connect ||
+        (!orig_recv && !orig_recvfrom && !orig_read && !orig_recvmsg)) {
+        ant_hook_step("CHUA gan (khong tim thay ham socket goc)");
         g_hookAttempted = NO;
         return;
     }
+    // Game RX on Android arrives via recvfrom (read/recvmsg fallback),
+    // not recv; live iOS TX rose while RX stayed 0 with recv only.
     g_rebinds[0] = (AntRebind){"_send", (void *)hook_send, 0};
-    g_rebinds[1] = (AntRebind){"_recv", (void *)hook_recv, 0};
-    g_rebinds[2] = (AntRebind){"_connect", (void *)hook_connect, 0};
+    g_rebinds[1] = (AntRebind){"_sendto", (void *)hook_sendto, 0};
+    g_rebinds[2] = (AntRebind){"_write", (void *)hook_write, 0};
+    g_rebinds[3] = (AntRebind){"_recv", (void *)hook_recv, 0};
+    g_rebinds[4] = (AntRebind){"_recvfrom", (void *)hook_recvfrom, 0};
+    g_rebinds[5] = (AntRebind){"_read", (void *)hook_read, 0};
+    g_rebinds[6] = (AntRebind){"_recvmsg", (void *)hook_recvmsg, 0};
+    g_rebinds[7] = (AntRebind){"_connect", (void *)hook_connect, 0};
     ant_hook_step("dang rebind symbol pointer trong image game...");
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
@@ -380,8 +463,11 @@ static void ant_install_hooks(void) {
                          _dyld_get_image_vmaddr_slide(i),
                          _dyld_get_image_name(i));
     }
-    if (g_rebinds[0].count == 0 && g_rebinds[1].count == 0) {
-        ant_hook_step("CHUA gan (khong tim thay symbol pointer send/recv)");
+    int txPtrs = g_rebinds[0].count + g_rebinds[1].count + g_rebinds[2].count;
+    int rxPtrs = g_rebinds[3].count + g_rebinds[4].count +
+                 g_rebinds[5].count + g_rebinds[6].count;
+    if (txPtrs == 0 || rxPtrs == 0) {
+        ant_hook_step("CHUA gan (rebind TX:%d RX:%d)", txPtrs, rxPtrs);
         g_hookAttempted = NO;
         return;
     }
@@ -390,9 +476,12 @@ static void ant_install_hooks(void) {
         g_rebindCallbackRegistered = YES;
         _dyld_register_func_for_add_image(ant_rebind_new_image);
     }
-    ant_hook_step("da gan (rebind send:%d recv:%d connect:%d)",
+    ant_hook_step("da gan (send:%d sendto:%d write:%d recv:%d "
+                  "recvfrom:%d read:%d recvmsg:%d connect:%d)",
                   g_rebinds[0].count, g_rebinds[1].count,
-                  g_rebinds[2].count);
+                  g_rebinds[2].count, g_rebinds[3].count,
+                  g_rebinds[4].count, g_rebinds[5].count,
+                  g_rebinds[6].count, g_rebinds[7].count);
 }
 
 // ---- auto daily-task engine (socket injection into the game connection) ----
