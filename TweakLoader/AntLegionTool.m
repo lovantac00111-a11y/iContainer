@@ -5841,7 +5841,7 @@ static NSString *ant_require_args_lua(const AntRequireDef *def,
         id v = [args objectForKey:key];
         NSString *lit = nil;
         if ([type isEqualToString:@"int"]) {
-            long long n;
+            long long n = 0;
             if ([v isKindOfClass:[NSNumber class]]) n = [v longLongValue];
             else if ([v isKindOfClass:[NSString class]] &&
                      [v length] &&
@@ -6427,7 +6427,7 @@ static int ant_interp_one(AntInterp *cx, NSDictionary *step) {
                 id v = [rawArgs objectForKey:key];
                 if ([v isKindOfClass:[NSString class]] &&
                     [v hasPrefix:@"$"]) {
-                    NSString *resolved = ant_ctx_resolve(cx, v);
+                    NSString *resolved = ant_interp_str(cx, v);
                     if (!resolved) {
                         ant_log_line("[GUARD] require %s: khong "
                                      "resolve duoc %s",
