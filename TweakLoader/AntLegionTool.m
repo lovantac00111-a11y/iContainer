@@ -17,6 +17,8 @@
 #import "AntLegionTool.h"
 #import "../LiveContainer/utils.h"
 #import <QuartzCore/QuartzCore.h>
+#import <Security/Security.h>
+#import <CommonCrypto/CommonDigest.h>
 #include "AntPacket.h"
 #include "QuizAnswers.h"
 #include <stdarg.h>
@@ -126,6 +128,255 @@ static void ant_setup_log_path(void) {
     snprintf(dir, sizeof(dir), "%s/Documents/AntTweak", home);
     mkdir(dir, 0755);
     snprintf(g_logPath, sizeof(g_logPath), "%s/ant8085.log", dir);
+}
+
+
+// ---- Auto-update script rieng (khong can IPA moi) ----
+// Ken may chu luu: https://ant.autoantlegion.online/lua-update/
+// ios-manifest.json (+ .sig ECDSA P-256 khoa rieng iOS) -> bundle
+// ios-script-<version>.json {version,name,snippets:{ten:lua},defaults:{}}.
+// Snippet ghi de theo ten kSnip*/ant_snip_* (template {0},{1}...);
+// ban nhung trong IPA la fallback. Tai xong chi nap tu luot chay ke
+// tiep (pending -> active o dau luot), nap loi quay ban cu + danh dau
+// ban loi. Rao kim cuong/guard shop nam native: snippet guard/probe
+// khong ghi de duoc, bundle chua lenh kim cuong bi chan bi tu choi.
+static int g_scriptVersion = 0; // 0 = ban nhung trong IPA
+static NSDictionary *g_scriptSnippets = nil;
+static NSDictionary *g_scriptDefaults = nil;
+static char g_scriptStatus[160] = "chua kiem tra";
+static long long g_scriptCheckedAt = 0;
+static BOOL g_scriptChecking = NO;
+static NSString *const kScriptBaseURL =
+    @"https://ant.autoantlegion.online/lua-update/";
+static NSString *const kScriptPublicKeyB64 =
+    @"MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE9gRpHxlaB1B+dj6Cz4jTGupAtHBAMenUTf7SJ50OAcu6WOfNcjoN15uoY9yTMiqRjbcsFeDDGnZ13Gf24dMGEg==";
+
+static NSString *ant_script_path(NSString *name) {
+    if (!g_logPath[0]) ant_setup_log_path();
+    NSString *dir = [NSSTR(g_logPath) stringByDeletingLastPathComponent];
+    return [dir stringByAppendingPathComponent:name];
+}
+static BOOL ant_script_validate(NSData *data, int *versionOut,
+                                NSDictionary **snipsOut,
+                                NSDictionary **defaultsOut) {
+    if (!data || [data length] == 0 || [data length] > 512 * 1024)
+        return NO;
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0
+                                               error:nil];
+    if (![obj isKindOfClass:[NSDictionary class]]) return NO;
+    int version = [[obj objectForKey:@"version"] intValue];
+    if (version <= 0) return NO;
+    NSDictionary *snips = [obj objectForKey:@"snippets"];
+    if (snips && ![snips isKindOfClass:[NSDictionary class]]) return NO;
+    static NSArray *nativeOnly = nil;
+    static NSArray *banned = nil;
+    if (!nativeOnly) {
+        nativeOnly = @[@"UiSnapshot", @"Probe", @"MainCheck", @"NavScene",
+                       @"Back", @"GotoCity", @"VipCheck", @"VipClose"];
+        banned = @[@"(99,3", @"(1043,4", @"(1043,8", @"(1043,12",
+                   @"(135,7", @"(1001,6", @"(1522,4", @"(1504,8",
+                   @"(1029,25", @"(1029,6"];
+    }
+    for (id name in snips) {
+        id code = [snips objectForKey:name];
+        if (![name isKindOfClass:[NSString class]] ||
+            ![code isKindOfClass:[NSString class]] ||
+            [code length] > 65536 ||
+            [nativeOnly containsObject:name])
+            return NO;
+        NSString *flat = [code stringByReplacingOccurrencesOfString:@" "
+                                                         withString:@""];
+        for (NSString *bad in banned)
+            if ([flat rangeOfString:bad].location != NSNotFound) return NO;
+    }
+    NSDictionary *defs = [obj objectForKey:@"defaults"];
+    if (defs && ![defs isKindOfClass:[NSDictionary class]]) return NO;
+    if (versionOut) *versionOut = version;
+    if (snipsOut) *snipsOut = snips ?: @{};
+    if (defaultsOut) *defaultsOut = defs ?: @{};
+    return YES;
+}
+static BOOL ant_script_load_data(NSData *data) {
+    int version = 0;
+    NSDictionary *snips = nil, *defs = nil;
+    if (!ant_script_validate(data, &version, &snips, &defs)) return NO;
+    g_scriptVersion = version;
+    g_scriptSnippets = snips;
+    g_scriptDefaults = defs;
+    return YES;
+}
+// Nap ban active; pending moi hon (chua bi danh dau loi) chi kich hoat
+// o day = dau luot chay / mo panel, khong bao gio giua luot.
+static void ant_script_load_active(void) {
+    if (g_autoRunning) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *active = ant_script_path(@"script_active.json");
+    NSString *pending = ant_script_path(@"script_pending.json");
+    NSString *prev = ant_script_path(@"script_prev.json");
+    NSString *badPath = ant_script_path(@"script_bad.txt");
+    int badVersion = [[NSString stringWithContentsOfFile:badPath
+        encoding:NSUTF8StringEncoding error:nil] intValue];
+    NSData *pendData = [NSData dataWithContentsOfFile:pending];
+    int pendVersion = 0;
+    if (pendData &&
+        ant_script_validate(pendData, &pendVersion, nil, nil) &&
+        pendVersion > g_scriptVersion && pendVersion != badVersion) {
+        [fm removeItemAtPath:prev error:nil];
+        [fm moveItemAtPath:active toPath:prev error:nil];
+        [fm moveItemAtPath:pending toPath:active error:nil];
+        ant_log_line("[SCRIPT] kich hoat script v%d tu luot nay",
+                     pendVersion);
+    } else if (pendData && pendVersion == badVersion) {
+        [fm removeItemAtPath:pending error:nil];
+    }
+    NSData *data = [NSData dataWithContentsOfFile:active];
+    if (!data) return; // chua co ban tai ve: dung ban nhung v0
+    if (ant_script_load_data(data)) return;
+    // Nap loi: danh dau ban loi, quay ban cu.
+    int badV = [[[NSJSONSerialization JSONObjectWithData:data options:0
+        error:nil] objectForKey:@"version"] intValue];
+    if (badV > 0)
+        [[NSString stringWithFormat:@"%d", badV]
+            writeToFile:badPath atomically:YES
+               encoding:NSUTF8StringEncoding error:nil];
+    [fm removeItemAtPath:active error:nil];
+    [fm moveItemAtPath:prev toPath:active error:nil];
+    NSData *prevData = [NSData dataWithContentsOfFile:active];
+    if (!prevData || !ant_script_load_data(prevData)) {
+        g_scriptVersion = 0;
+        g_scriptSnippets = nil;
+        g_scriptDefaults = nil;
+    }
+    ant_log_line("[SCRIPT] ban v%d nap loi, da quay script v%d",
+                 badV, g_scriptVersion);
+    snprintf(g_scriptStatus, sizeof(g_scriptStatus),
+             "ban v%d loi, da quay v%d", badV, g_scriptVersion);
+}
+static NSString *ant_snip_named(NSString *name, NSString *builtin) {
+    NSString *over = [g_scriptSnippets objectForKey:name];
+    return over ?: builtin;
+}
+static NSString *ant_snip_template(NSString *name, NSArray *args) {
+    NSString *tpl = [g_scriptSnippets objectForKey:name];
+    if (!tpl) return nil;
+    NSString *out = tpl;
+    for (NSUInteger i = 0; i < [args count]; i++)
+        out = [out stringByReplacingOccurrencesOfString:
+            [NSString stringWithFormat:@"{%lu}", (unsigned long)i]
+            withString:[args objectAtIndex:i]];
+    return out;
+}
+static NSString *ant_sha256_hex(NSData *data) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256([data bytes], (CC_LONG)[data length], digest);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+        [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+static BOOL ant_script_verify_sig(NSData *manifest, NSData *sig) {
+    NSData *spki = [[NSData alloc]
+        initWithBase64EncodedString:kScriptPublicKeyB64 options:0];
+    // iOS SecKeyCreateWithData can diem EC tho 04||X||Y (65 byte cuoi
+    // cua X.509 SPKI), khong phai ca SPKI.
+    NSData *keyData = [spki length] > 65
+        ? [spki subdataWithRange:NSMakeRange([spki length] - 65, 65)]
+        : spki;
+    NSDictionary *attrs = @{
+        (id)kSecAttrKeyType: (id)kSecAttrKeyTypeECSECPrimeRandom,
+        (id)kSecAttrKeyClass: (id)kSecAttrKeyClassPublic,
+        (id)kSecAttrKeySizeInBits: @256};
+    SecKeyRef key = SecKeyCreateWithData((CFDataRef)keyData,
+                                         (CFDictionaryRef)attrs, nil);
+    if (!key) return NO;
+    BOOL ok = SecKeyVerifySignature(
+        key, kSecKeyAlgorithmECDSASignatureMessageX962SHA256,
+        (CFDataRef)manifest, (CFDataRef)sig, nil);
+    CFRelease(key);
+    return ok;
+}
+static NSData *ant_script_fetch(NSString *url, NSUInteger maxLen) {
+    NSURLRequest *req = [NSURLRequest
+        requestWithURL:[NSURL URLWithString:url]
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+        timeoutInterval:15];
+    __block NSData *result = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp,
+                            NSError *err) {
+            NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
+            if (!err && http.statusCode == 200 && data &&
+                [data length] <= maxLen)
+                result = data;
+            dispatch_semaphore_signal(sem);
+        }] resume];
+    dispatch_semaphore_wait(sem,
+        dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+    return result;
+}
+// Kiem tra cap nhat script ngam (toi da 30 phut/lan khi mo panel,
+// manual=YES khi bam nut). Chi GET file tinh, khong gui token/thong so.
+static void ant_script_check(BOOL manual) {
+    if (g_scriptChecking) return;
+    long long now = (long long)time(NULL);
+    if (!manual && now - g_scriptCheckedAt < 1800) return;
+    g_scriptCheckedAt = now;
+    g_scriptChecking = YES;
+    dispatch_async(dispatch_get_global_queue(
+        DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+        NSString *status = nil;
+        NSData *manifestData = ant_script_fetch(
+            [kScriptBaseURL stringByAppendingString:@"ios-manifest.json"],
+            65536);
+        NSData *sigData = ant_script_fetch(
+            [kScriptBaseURL stringByAppendingString:
+                @"ios-manifest.json.sig"], 10240);
+        if (!manifestData || !sigData) {
+            status = @"khong doc duoc manifest (mang/may chu)";
+        } else if (!ant_script_verify_sig(manifestData, sigData)) {
+            status = @"chu ky manifest khong dung, bo qua";
+            ant_log_line("[SCRIPT] chu ky manifest SAI, khong tai");
+        } else {
+            id m = [NSJSONSerialization JSONObjectWithData:manifestData
+                                                   options:0 error:nil];
+            int version = [[m objectForKey:@"version"] intValue];
+            NSString *bundle = [m objectForKey:@"bundle"];
+            NSString *sha = [m objectForKey:@"bundleSha256"];
+            if (![[m objectForKey:@"kind"] isEqual:@"ios-script"] ||
+                version <= 0 ||
+                ![bundle hasPrefix:@"ios-script-"] ||
+                [bundle rangeOfString:@"/"].location != NSNotFound) {
+                status = @"manifest khong dung dinh dang";
+            } else if (version <= g_scriptVersion) {
+                status = [NSString stringWithFormat:
+                    @"da moi nhat (v%d)", g_scriptVersion];
+            } else {
+                NSData *data = ant_script_fetch(
+                    [kScriptBaseURL stringByAppendingString:bundle],
+                    512 * 1024);
+                int bv = 0;
+                if (!data ||
+                    ![ant_sha256_hex(data) isEqualToString:sha] ||
+                    !ant_script_validate(data, &bv, nil, nil) ||
+                    bv != version) {
+                    status = @"bundle loi hash/dinh dang, giu ban cu";
+                    ant_log_line("[SCRIPT] bundle v%d loi, giu v%d",
+                                 version, g_scriptVersion);
+                } else {
+                    [data writeToFile:ant_script_path(
+                        @"script_pending.json") atomically:YES];
+                    status = [NSString stringWithFormat:
+                        @"da tai v%d, nap tu luot chay ke tiep", version];
+                    ant_log_line("[SCRIPT] da tai script v%d (pending), "
+                                 "nap tu luot ke tiep", version);
+                }
+            }
+        }
+        snprintf(g_scriptStatus, sizeof(g_scriptStatus), "%s",
+                 [status UTF8String]);
+        g_scriptChecking = NO;
+    });
 }
 
 // Record each manual hook step in status + log + a small file, so if the
@@ -3556,6 +3807,7 @@ static NSString *const kSnipWorshipPress =
     @"pcall(function() _btns[1]:SendMessage('OnClick') end); if not _ok then return 'WORSHIP_PRESS fail err=' .. tostring(_err) end; return 'WORSHIP_PRESS ok via=BtnWorship'";
 
 static NSString *ant_snip_check_panel(NSString *panel) {
+    NSString *_tpl = ant_snip_template(@"check_panel", @[[NSString stringWithFormat:@"%@", panel]]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local g = GameObject.Find('UI Root/Layer_UI/%@') or GameObject.Find('UI Root/Layer_SCENE/%@') or GameObject.Find('UI Root/Layer_TOP_UI/%@'); "
         @"local function kids(path) local root=GameObject.Find(path); if root==nil then return '' end; local tr=root.transform; local names={}; "
@@ -3568,6 +3820,7 @@ static NSString *ant_snip_check_panel(NSString *panel) {
 }
 
 static NSString *ant_snip_press_path(NSString *path) {
+    NSString *_tpl = ant_snip_template(@"press_path", @[path]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local btn = GameObject.Find('%@'); if btn == nil or btn.activeInHierarchy ~= true then return 'PRESS no-btn %@' end; local ok, err = pcall(function() "
         @"btn:SendMessage('OnClick') end); if not ok then return 'PRESS fail err=' .. tostring(err) end; return 'PRESS ok name=' .. tostring(btn.name)",
@@ -3575,6 +3828,7 @@ static NSString *ant_snip_press_path(NSString *path) {
 }
 
 static NSString *ant_snip_press_root_name(NSString *root, NSString *name) {
+    NSString *_tpl = ant_snip_template(@"press_root_name", @[root, name]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local root = GameObject.Find('%@'); if root == nil then return 'PRESS no-root %@' end; local btn = nil; local function walk(tr) if btn ~= nil then return end; if tr.name "
         @"== '%@' and tr.gameObject.activeInHierarchy == true then btn = tr.gameObject; return end; for i = 0, tr.childCount - 1 do walk(tr:GetChild(i)) end end; "
@@ -3584,6 +3838,7 @@ static NSString *ant_snip_press_root_name(NSString *root, NSString *name) {
 }
 
 static NSString *ant_snip_building_jump(int buildType) {
+    NSString *_tpl = ant_snip_template(@"building_jump", @[[NSString stringWithFormat:@"%d", buildType]]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local _bd = BuildingData:GetTopLevelBuild(%d); if _bd == nil then _bd = BuildingData:GetBuildDataForId(%d) end; if _bd == nil then return 'BUILD_JUMP no_build type=%d' "
         @"end; local _posId = _bd.positionId; if _posId == nil then return 'BUILD_JUMP no_position type=%d' end; CityCameraManager:JumpBuildPos(_posId); return 'BUILD_JUMP ok pos=' "
@@ -3592,6 +3847,7 @@ static NSString *ant_snip_building_jump(int buildType) {
 }
 
 static NSString *ant_snip_building_click(int buildType) {
+    NSString *_tpl = ant_snip_template(@"building_click", @[[NSString stringWithFormat:@"%d", buildType]]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local _bd = BuildingData:GetTopLevelBuild(%d); if _bd == nil then _bd = BuildingData:GetBuildDataForId(%d) end; if _bd == nil then return 'BUILD_PRESS no_build type=%d' "
         @"end; local _ok, _err = pcall(function() BuildTableData:OpenBuildWin(_bd) end); if not _ok then return 'BUILD_PRESS fail err=' .. tostring(_err) end; return 'BUILD_PRESS "
@@ -3600,6 +3856,7 @@ static NSString *ant_snip_building_click(int buildType) {
 }
 
 static NSString *ant_snip_building_click_item(int buildType) {
+    NSString *_tpl = ant_snip_template(@"building_click_item", @[[NSString stringWithFormat:@"%d", buildType]]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local _bd = BuildingData:GetTopLevelBuild(%d); if _bd == nil then _bd = BuildingData:GetBuildDataForId(%d) end; if _bd == nil then return 'BUILD_PRESS no_build type=%d' "
         @"end; local _go = BuildController.GetBuildingPositionGameObject(_bd.positionId); local _h = nil; if _go ~= nil then local function _find(tr) if _h ~= nil then return end; "
@@ -3612,6 +3869,7 @@ static NSString *ant_snip_building_click_item(int buildType) {
 }
 
 static NSString *ant_snip_wishing_press(int rewardType) {
+    NSString *_tpl = ant_snip_template(@"wishing_press", @[[NSString stringWithFormat:@"%d", rewardType]]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local _type = %d; local _icons = {[1]='ico_liangshi', [2]='ico_mutou', [4]='ico_jinshu', [5]='ico_jinbi'}; local _want = _icons[_type]; if _want == nil then return "
         @"'WISH_PRESS no-item type=' .. _type end; local _w = GameObject.Find('UI Root/Layer_UI/TreviFountainWin(Clone)'); if _w == nil or not _w.activeInHierarchy then return "
@@ -3629,6 +3887,7 @@ static NSString *ant_snip_wishing_press(int rewardType) {
 }
 
 static NSString *ant_snip_pub_select(int pool) {
+    NSString *_tpl = ant_snip_template(@"pub_select", @[[NSString stringWithFormat:@"%d", pool]]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local _pool = %d; local _w = GameObject.Find('UI Root/Layer_UI/PubMainView(Clone)'); if _w == nil or not _w.activeInHierarchy then return 'PUB_SELECT no-win' end; local "
         @"_c = _w:GetComponent(LuaWindows); local _win = _c and _c._luaInstance or nil; if _win == nil then local _li = _w:GetComponent(LuaItems); _win = _li and _li.luaTable or "
@@ -3643,6 +3902,7 @@ static NSString *ant_snip_pub_select(int pool) {
 }
 
 static NSString *ant_snip_pub_draw(int way, BOOL free, long long ticket) {
+    NSString *_tpl = ant_snip_template(@"pub_draw", @[[NSString stringWithFormat:@"%d", way], free ? @"true" : @"false", [NSString stringWithFormat:@"%lld", ticket]]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local _way = %d; local _free_want = %@; local _ticket = %lld; local _w = GameObject.Find('UI Root/Layer_UI/PubMainView(Clone)'); if _w == nil or not _w.activeInHierarchy "
         @"then return 'PUB_DRAW no-win' end; local _c = _w:GetComponent(LuaWindows); local _win = _c and _c._luaInstance or nil; if _win == nil then local _li = "
@@ -3668,6 +3928,7 @@ static NSString *const kSnipPubInfo =
     @"tostring(_hp.costOnceLo and _hp.costOnceLo.id) .. ' costN=' .. tostring(_hp.costOnceLo and _hp.costOnceLo.count)";
 
 static NSString *ant_snip_quiz_select(int answer) {
+    NSString *_tpl = ant_snip_template(@"quiz_select", @[[NSString stringWithFormat:@"%d", answer]]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local _ans = %d; local _w = GameObject.Find('UI Root/Layer_UI/OnlineGiftFAQWin(Clone)'); if _w == nil or not _w.activeInHierarchy then return 'QUIZ_SELECT no-win' end; "
         @"local _d = OnlineGiftData and OnlineGiftData.playerAnswerInfoDto or nil; if _d == nil or _d.subjectId == nil then return 'QUIZ_SELECT no-info' end; if "
@@ -3682,6 +3943,7 @@ static NSString *ant_snip_quiz_select(int answer) {
 }
 
 static NSString *ant_snip_dismiss(NSString *excludePanel) {
+    NSString *_tpl = ant_snip_template(@"dismiss", @[excludePanel]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local _exclude = '%@'; local _keys = {'REWARD', 'CONGRAT', 'TRIGGER', 'POPGIFT', 'GIFTWIN', 'REWARDPOP', 'VIPLOGIN'}; local _closed = {}; local function _is_pop(_nm) "
         @"local _u = string.upper(tostring(_nm or '')); if _u == string.upper(_exclude) then return false end; for _i, _kw in ipairs(_keys) do if string.find(_u, _kw, 1, true) then "
@@ -3697,6 +3959,7 @@ static NSString *ant_snip_dismiss(NSString *excludePanel) {
 }
 
 static NSString *ant_snip_other_press(NSString *panel, NSString *btn) {
+    NSString *_tpl = ant_snip_template(@"other_press", @[panel, btn]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local _g = GameObject.Find('UI Root/Layer_UI/%@') or GameObject.Find('UI Root/Layer_TOP_UI/%@') or GameObject.Find('UI Root/Layer_SCENE/%@'); if _g == nil or "
         @"_g.activeInHierarchy ~= true then return 'OTHER_PRESS no-panel panel=%@ btn=%@' end; local _btn = nil; local function _walk(_tr) if _btn ~= nil then return end; if "
@@ -3707,6 +3970,7 @@ static NSString *ant_snip_other_press(NSString *panel, NSString *btn) {
 }
 
 static NSString *ant_snip_union_scroll(double amount) {
+    NSString *_tpl = ant_snip_template(@"union_scroll", @[[NSString stringWithFormat:@"%.2f", amount]]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local _g = GameObject.Find('UI Root/Layer_UI/UnionGift(Clone)'); if _g == nil or _g.activeInHierarchy ~= true then return 'UNION_SCROLL no-panel' end; local _svt = "
         @"_g.transform:Find('ScrollView'); local _sv = _svt and _svt.gameObject:GetComponent(UIScrollView) or nil; if _sv == nil then return 'UNION_SCROLL no-sv' end; local _ok, "
@@ -3716,6 +3980,7 @@ static NSString *ant_snip_union_scroll(double amount) {
 }
 
 static NSString *ant_snip_daily_box(int index) {
+    NSString *_tpl = ant_snip_template(@"daily_box", @[[NSString stringWithFormat:@"%d", index]]); if (_tpl) return _tpl;
     return [NSString stringWithFormat:
         @"local w = GameObject.Find('UI Root/Layer_UI/TaskPanel(Clone)'); if w == nil or w.activeInHierarchy ~= true then return 'NO_PANEL' end; local grid = "
         @"w.transform:Find('PanelAnchor/TabContents/PersonalActiveRewardSubPanel/top/progress/ScrollView/BoxGrid'); if grid == nil then return 'NO_BOXGRID' end; local items = {}; "
@@ -4476,7 +4741,7 @@ static BOOL ant_lua_daily_boxes_state(AntDailyBoxes *out) {
     memset(out, 0, sizeof(*out));
     out->score = -1;
     AntLuaResult r;
-    if (!ant_lua_read("daily-boxes", kSnipDailyBoxes, &r)) return NO;
+    if (!ant_lua_read("daily-boxes", ant_snip_named(@"DailyBoxes", kSnipDailyBoxes), &r)) return NO;
     if (strcmp(r.result, "NO_DTO") == 0 || !r.result[0]) return NO;
     NSString *text = NSSTR(r.result);
     if (!text) return NO;
@@ -4519,11 +4784,11 @@ static BOOL ant_lua_daily_boxes_state(AntDailyBoxes *out) {
 
 static BOOL ant_lua_open_daily_panel(void) {
     AntLuaResult r;
-    if (ant_lua_read("daily-personal", kSnipDailyPersonal, &r) &&
+    if (ant_lua_read("daily-personal", ant_snip_named(@"DailyPersonal", kSnipDailyPersonal), &r) &&
         strcmp(r.result, "PERSONAL") == 0)
         return YES;
     if (!ant_lua_check_panel(@"TaskPanel(Clone)")) {
-        int step = ant_lua_step_expect("daily-taskbtn", kSnipDailyTaskBtn,
+        int step = ant_lua_step_expect("daily-taskbtn", ant_snip_named(@"DailyTaskBtn", kSnipDailyTaskBtn),
                                        "CLICKED_TASKBTN", &r,
                                        @"__MAIN__");
         if (step != ANT_STEP_OK) {
@@ -4539,10 +4804,10 @@ static BOOL ant_lua_open_daily_panel(void) {
             if (!ant_lua_wait_ms(300)) return NO;
         }
     }
-    if (!(ant_lua_read("daily-personal", kSnipDailyPersonal, &r) &&
+    if (!(ant_lua_read("daily-personal", ant_snip_named(@"DailyPersonal", kSnipDailyPersonal), &r) &&
           strcmp(r.result, "PERSONAL") == 0)) {
         int step = ant_lua_step_expect("daily-personalbtn",
-                                       kSnipDailyPersonalBtn,
+                                       ant_snip_named(@"DailyPersonalBtn", kSnipDailyPersonalBtn),
                                        "CLICKED_PERSONALBTN", &r,
                                        @"TaskPanel(Clone)");
         if (step != ANT_STEP_OK) {
@@ -4551,7 +4816,7 @@ static BOOL ant_lua_open_daily_panel(void) {
         }
         double end = ant_now_sec() + 6.0;
         for (;;) {
-            if (ant_lua_read("daily-personal", kSnipDailyPersonal, &r) &&
+            if (ant_lua_read("daily-personal", ant_snip_named(@"DailyPersonal", kSnipDailyPersonal), &r) &&
                 strcmp(r.result, "PERSONAL") == 0)
                 break;
             if (ant_now_sec() >= end) {
@@ -4600,7 +4865,7 @@ static BOOL ant_lua_claim_end_ui(void) {
             ant_log_line("[LUA-UI] claim UI: khong doc duoc diem/moc "
                          "trong bang NV ngay, fallback socket");
             AntLuaResult r;
-            ant_lua_step_expect("daily-close", kSnipDailyClose,
+            ant_lua_step_expect("daily-close", ant_snip_named(@"DailyClose", kSnipDailyClose),
                                 "CLICKED_BACK", &r, @"TaskPanel(Clone)");
             goto done;
         }
@@ -4618,7 +4883,7 @@ static BOOL ant_lua_claim_end_ui(void) {
             int scoreBeforePress = state.score;
             AntLuaResult r;
             if (ant_lua_step_expect("daily-can-receive",
-                                    kSnipDailyCanReceive,
+                                    ant_snip_named(@"DailyCanReceive", kSnipDailyCanReceive),
                                     "CLICKED_CAN_RECEIVE", &r,
                                     @"TaskPanel(Clone)") != ANT_STEP_OK) {
                 ant_log_line("[LUA-UI] con %d NV xong nhung khong an duoc "
@@ -4687,7 +4952,7 @@ static BOOL ant_lua_claim_end_ui(void) {
             scoreAfter = finalState.score;
         }
         AntLuaResult r;
-        int closeStep = ant_lua_step_expect("daily-close", kSnipDailyClose,
+        int closeStep = ant_lua_step_expect("daily-close", ant_snip_named(@"DailyClose", kSnipDailyClose),
                                             "CLICKED_BACK", &r,
                                             @"TaskPanel(Clone)");
         double end = ant_now_sec() + 4.0;
@@ -4757,7 +5022,7 @@ static int run_daily37_lua(int remaining, int progressBefore) {
                               "truoc khi an Thu hoach"))
         return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV37");
     AntLuaResult r;
-    int step = ant_lua_step_expect("flower-click", kSnipFlowerClick,
+    int step = ant_lua_step_expect("flower-click", ant_snip_named(@"FlowerClick", kSnipFlowerClick),
                                    "HARVESTED", &r,
                                    @"WaterFlowerWin(Clone)");
     if (step == ANT_STEP_OK) {
@@ -4765,7 +5030,7 @@ static int run_daily37_lua(int remaining, int progressBefore) {
         for (int i = 0; i < 6; i++) {
             if (!ant_lua_wait_ms(500)) break;
             AntLuaResult sr;
-            if (ant_lua_read("flower-state", kSnipFlowerState, &sr) &&
+            if (ant_lua_read("flower-state", ant_snip_named(@"FlowerState", kSnipFlowerState), &sr) &&
                 strstr(sr.result, "FLOWER_STATE ok")) {
                 statusAfter = ant_lua_result_int(&sr, @"status", -1);
                 if (statusAfter != 1) break;
@@ -4799,16 +5064,16 @@ static int run_daily11_lua(int remaining, int progressBefore) {
     // code/already snippet gan dong vi la NSString const
     AntPressStep dyn[3];
     memcpy(dyn, steps, sizeof(dyn));
-    dyn[0].code = kSnipWorshipMore;
-    dyn[0].alreadyCode = kSnipWorshipMoreOpen;
-    dyn[1].code = kSnipWorshipBxh;
+    dyn[0].code = ant_snip_named(@"WorshipMore", kSnipWorshipMore);
+    dyn[0].alreadyCode = ant_snip_named(@"WorshipMoreOpen", kSnipWorshipMoreOpen);
+    dyn[1].code = ant_snip_named(@"WorshipBxh", kSnipWorshipBxh);
     int open = ant_lua_open_press_steps(dyn, 3, @"PersonalRankView(Clone)");
     if (open != ANT_TASK_OK) return open;
     if (!ant_lua_expect_panel(@"PersonalRankView(Clone)",
                               "truoc khi an Quy Le"))
         return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV11");
     AntLuaResult r;
-    int step = ant_lua_step_expect("worship-press", kSnipWorshipPress,
+    int step = ant_lua_step_expect("worship-press", ant_snip_named(@"WorshipPress", kSnipWorshipPress),
                                    "WORSHIP_PRESS ok", &r,
                                    @"PersonalRankView(Clone)");
     if (step == ANT_STEP_OK) {
@@ -4857,7 +5122,7 @@ static int run_daily20_lua(int remaining, int progressBefore) {
                               "truoc khi an Giup tat ca"))
         return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV20");
     AntLuaResult r;
-    int step = ant_lua_step_expect("union-help", kSnipUnionHelpPress,
+    int step = ant_lua_step_expect("union-help", ant_snip_named(@"UnionHelpPress", kSnipUnionHelpPress),
                                    "UNION_HELP ok", &r,
                                    @"UnionHelpBuilding(Clone)");
     if (step == ANT_STEP_OK) {
@@ -4909,7 +5174,7 @@ static int run_daily19_lua(int remaining, int progressBefore) {
         return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV19");
     AntLuaResult r;
     int free0 = -1;
-    if (ant_lua_read("wish-free", kSnipWishingFree, &r) &&
+    if (ant_lua_read("wish-free", ant_snip_named(@"WishingFree", kSnipWishingFree), &r) &&
         strstr(r.result, "WISH_FREE ok"))
         free0 = ant_lua_result_int(&r, @"free", -1);
     if (free0 == 0) {
@@ -4944,7 +5209,7 @@ static int run_daily19_lua(int remaining, int progressBefore) {
         for (int p = 0; p < 6; p++) {
             if (!ant_lua_wait_ms(400)) break;
             AntLuaResult fr;
-            if (ant_lua_read("wish-free", kSnipWishingFree, &fr) &&
+            if (ant_lua_read("wish-free", ant_snip_named(@"WishingFree", kSnipWishingFree), &fr) &&
                 strstr(fr.result, "WISH_FREE ok")) {
                 freeAfter = ant_lua_result_int(&fr, @"free", -1);
                 if (freeBefore < 0 || freeAfter < freeBefore) {
@@ -4967,7 +5232,7 @@ static int run_daily19_lua(int remaining, int progressBefore) {
 static BOOL ant_lua_pub_back_to_room(void) {
     for (int i = 0; i < 4; i++) {
         AntLuaResult r;
-        if (!ant_lua_read("pub-room", kSnipPubRoom, &r)) return NO;
+        if (!ant_lua_read("pub-room", ant_snip_named(@"PubRoom", kSnipPubRoom), &r)) return NO;
         BOOL exists = strstr(r.result, "exists=true") != NULL;
         BOOL room = strstr(r.result, "room=true") != NULL;
         const char *ov = strstr(r.result, "overlays=");
@@ -4980,7 +5245,7 @@ static BOOL ant_lua_pub_back_to_room(void) {
         if (!ant_lua_wait_ms(250)) return NO;
     }
     AntLuaResult r;
-    if (!ant_lua_read("pub-room", kSnipPubRoom, &r)) return NO;
+    if (!ant_lua_read("pub-room", ant_snip_named(@"PubRoom", kSnipPubRoom), &r)) return NO;
     const char *ov = strstr(r.result, "overlays=");
     return strstr(r.result, "room=true") && !(ov && ov[9] != 0);
 }
@@ -4998,7 +5263,7 @@ static NSString *const kSnipPubTickets =
 
 static BOOL ant_lua_pub_tickets(long long out[3], int *kinds) {
     AntLuaResult r;
-    if (!ant_lua_read("pub-tickets", kSnipPubTickets, &r)) return NO;
+    if (!ant_lua_read("pub-tickets", ant_snip_named(@"PubTickets", kSnipPubTickets), &r)) return NO;
     if (!strstr(r.result, "PUB_TICKETS")) return NO;
     out[0] = ant_lua_result_int(&r, @"t1", -1);
     out[1] = ant_lua_result_int(&r, @"t2", -1);
@@ -5156,7 +5421,7 @@ static int run_daily10_lua(int remaining, int progressBefore) {
             if (!ant_lua_wait_ms(400)) return ANT_TASK_STOPPED;
             {
                 AntLuaResult ir;
-                if (ant_lua_read("pub-info", kSnipPubInfo, &ir))
+                if (ant_lua_read("pub-info", ant_snip_named(@"PubInfo", kSnipPubInfo), &ir))
                     ant_log_line("[LUA-UI] NV10 way %d (%s) truoc khi an: %s",
                                  way, freeWay ? "mien phi" : "ve", ir.result);
             }
@@ -5250,7 +5515,7 @@ static int run_daily35_lua(int remaining, int progressBefore) {
     int panelSubject = 0;
     for (int i = 0; i < 4 && !panelSubject; i++) {
         AntLuaResult r;
-        if (ant_lua_read("quiz-question", kSnipQuizQuestion, &r) &&
+        if (ant_lua_read("quiz-question", ant_snip_named(@"QuizQuestion", kSnipQuizQuestion), &r) &&
             strstr(r.result, "QUIZ_Q ok"))
             panelSubject = ant_lua_result_int(&r, @"subjectId", 0);
         else if (i < 3 && !ant_lua_wait_ms(500))
@@ -5275,7 +5540,7 @@ static int run_daily35_lua(int remaining, int progressBefore) {
         return ant_lua_finish_item(ant_task_code_for_fail(), "NV35");
     }
     if (!ant_lua_wait_ms(300)) return ANT_TASK_STOPPED;
-    if (ant_lua_step_expect("quiz-ok", kSnipQuizOk, "QUIZ_OK ok", &r,
+    if (ant_lua_step_expect("quiz-ok", ant_snip_named(@"QuizOk", kSnipQuizOk), "QUIZ_OK ok", &r,
                             @"OnlineGiftFAQWin(Clone)") != ANT_STEP_OK) {
         ant_log_line("[LUA-UI] NV35 an BtnOk that bai: %s, dung sach "
                      "(da tich dap an, khong fallback socket)", r.result);
@@ -5295,7 +5560,7 @@ static int run_gain_harvest_lua(void) {
         if (g_luaDangerAbort) return ANT_TASK_DANGER;
         if (g_autoStop) return ANT_TASK_STOPPED;
         AntLuaResult st;
-        if (!ant_lua_read("gain-state", kSnipGainState, &st) ||
+        if (!ant_lua_read("gain-state", ant_snip_named(@"GainState", kSnipGainState), &st) ||
             !strstr(st.result, "OTHER_STATE kind=d_gain")) {
             ant_log_line("[LUA-UI] gain_harvest khong doc duoc trang thai: "
                          "%s", st.result);
@@ -5306,7 +5571,7 @@ static int run_gain_harvest_lua(void) {
         if (pop <= 0) break;
         int poptotal = ant_lua_result_int(&st, @"poptotal", 0);
         AntLuaResult r;
-        if (ant_lua_step_expect("gain-bubble", kSnipGainBubble,
+        if (ant_lua_step_expect("gain-bubble", ant_snip_named(@"GainBubble", kSnipGainBubble),
                                 "OTHERD_PRESS ok", &r,
                                 @"__MAIN__") != ANT_STEP_OK) {
             ant_log_line("[LUA-UI] gain_harvest con %d nha du nguong nhung "
@@ -5318,7 +5583,7 @@ static int run_gain_harvest_lua(void) {
         ant_lua_dismiss_popups(YES, 2, 100);
         AntLuaResult st2;
         int pop2 = pop;
-        if (ant_lua_read("gain-state", kSnipGainState, &st2)) {
+        if (ant_lua_read("gain-state", ant_snip_named(@"GainState", kSnipGainState), &st2)) {
             pop2 = ant_lua_result_int(&st2, @"pop", -1);
             if (pop2 < 0) pop2 = ant_lua_result_int(&st2, @"count", pop);
         }
@@ -5336,7 +5601,7 @@ static int run_gain_harvest_lua(void) {
     }
     AntLuaResult st;
     int popLeft = -1, below = -1;
-    if (ant_lua_read("gain-state", kSnipGainState, &st)) {
+    if (ant_lua_read("gain-state", ant_snip_named(@"GainState", kSnipGainState), &st)) {
         popLeft = ant_lua_result_int(&st, @"pop", -1);
         if (popLeft < 0) popLeft = ant_lua_result_int(&st, @"count", 0);
         below = ant_lua_result_int(&st, @"below", -1);
@@ -5386,7 +5651,7 @@ static BOOL ant_lua_other_press(NSString *panel, NSString *btn,
 
 static BOOL ant_lua_union_gift_state(int *tot, int *unrec, int *canDelete) {
     AntLuaResult r;
-    if (!ant_lua_read("union-gift-state", kSnipUnionGiftState, &r) ||
+    if (!ant_lua_read("union-gift-state", ant_snip_named(@"UnionGiftState", kSnipUnionGiftState), &r) ||
         !strstr(r.result, "OTHER_STATE kind=union_gift"))
         return NO;
     if (tot) *tot = ant_lua_result_int(&r, @"tot", 0);
@@ -5401,7 +5666,7 @@ static BOOL ant_lua_union_gift_open(void) {
         // chua o UnionMain: an UnionBtn tu man hinh chinh
         if (!ant_lua_main_gate("union_gift")) return NO;
         AntLuaResult r;
-        if (ant_lua_step_expect("union-main", kSnipUnionMain,
+        if (ant_lua_step_expect("union-main", ant_snip_named(@"UnionMain", kSnipUnionMain),
                                 "UNION_MAIN ok", &r,
                                 @"__MAIN__") != ANT_STEP_OK) {
             ant_log_line("[LUA-UI] union_gift an UnionBtn that bai: %s",
@@ -5415,7 +5680,7 @@ static BOOL ant_lua_union_gift_open(void) {
         }
     }
     AntLuaResult r;
-    if (ant_lua_step_expect("union-gift-entry", kSnipUnionGiftEntry,
+    if (ant_lua_step_expect("union-gift-entry", ant_snip_named(@"UnionGiftEntry", kSnipUnionGiftEntry),
                             "UNION_GIFT_ENTRY ok", &r,
                             @"UnionMain(Clone)") != ANT_STEP_OK) {
         ant_log_line("[LUA-UI] union_gift khong an duoc muc Qua "
@@ -5516,7 +5781,7 @@ static int run_union_gift_lua(void) {
                         }
                         AntLuaResult cr;
                         if (ant_lua_step_expect("union-claim",
-                                                kSnipUnionGiftClaim,
+                                                ant_snip_named(@"UnionGiftClaim", kSnipUnionGiftClaim),
                                                 "UNION_CLAIM ok", &cr,
                                                 @"UnionGift(Clone)")
                                 != ANT_STEP_OK) {
@@ -7820,17 +8085,18 @@ static void ant_delayed_init(void);
         [_panel addSubview:b];
     }
 
-    CGFloat btnW = (w - 24 - 16) / 5;
+    CGFloat btnW = (w - 24 - 20) / 6;
     NSArray *ctrlNames = [NSArray arrayWithObjects:
-        @"Chọn hết", @"Bỏ chọn", @"Đọc lại", @"Tìm Lua", @"Thử Lua", nil];
-    SEL ctrlActions[5] = {@selector(selectAll), @selector(selectNone),
+        @"Chọn hết", @"Bỏ chọn", @"Đọc lại", @"Tìm Lua", @"Thử Lua",
+        @"Cập nhật script", nil];
+    SEL ctrlActions[6] = {@selector(selectAll), @selector(selectNone),
                           @selector(refreshLive), @selector(findLua),
-                          @selector(tryLua)};
-    for (int i = 0; i < 5; i++) {
+                          @selector(tryLua), @selector(updateScript)};
+    for (int i = 0; i < 6; i++) {
         [_panel addSubview:ant_button(self, ctrlActions[i],
             [ctrlNames objectAtIndex:i],
             (CGRect){{12 + i * (btnW + 4), 284}, {btnW, 32}},
-            ant_color(0.10, 0.30, 0.45, 1), 12)];
+            ant_color(0.10, 0.30, 0.45, 1), i == 5 ? 10 : 12)];
     }
 
     CGFloat logH = 84;
@@ -7943,13 +8209,13 @@ static void ant_delayed_init(void);
     [_status setText:[NSString stringWithFormat:
         @"Hook: %@ · Socket: %@ · TX %ld / RX %ld\n"
         @"%@ · Kim cương: %@\n"
-        @"Lua: %@\nLần trước dừng ở: %@\nBước trước: %@\n%@",
+        @"Lua: %@ · Script v%d (%@)\nLần trước dừng ở: %@\nBước trước: %@\n%@",
         NSSTR(g_hookStatus), g_gameFd >= 0 ? @"đã thấy" : @"chưa thấy",
         g_txCount, g_rxCount, liveLine,
         g_crystalBalance >= 0
             ? [NSString stringWithFormat:@"%lld", g_crystalBalance]
             : @"chưa đọc được (bấm Thử Lua để đọc)",
-        NSSTR(g_luaStatus),
+        NSSTR(g_luaStatus), g_scriptVersion, NSSTR(g_scriptStatus),
         g_prevLuaStep[0] ? NSSTR(g_prevLuaStep) : @"-",
         g_prevLuaStepPrev[0] ? NSSTR(g_prevLuaStepPrev) : @"-",
         NSSTR(g_autoStatus)]];
@@ -7981,6 +8247,8 @@ static void ant_delayed_init(void);
     }
     [_panel setHidden:![_panel isHidden]];
     if (![_panel isHidden]) {
+        ant_script_load_active();
+        ant_script_check(NO);
         ant_lua_step_load_last();
         [window bringSubviewToFront:_panel];
         if (!g_hookInstalled) ant_install_hooks(); // rebinding is live-safe
@@ -8080,6 +8348,7 @@ static void ant_delayed_init(void);
         [self refreshStatus];
         return;
     }
+    ant_script_load_active(); // pending nap tu luot nay, khong giua luot
     g_autoStop = NO;
     g_autoRunning = YES; // dong bo truoc dispatch: chong 2 luot chong
     NSArray *dailyIds = [selected[0] copy];
@@ -8113,6 +8382,11 @@ static void ant_delayed_init(void);
     [self refreshStatus];
 }
 
+- (void)updateScript {
+    ant_script_check(YES);
+    ant_auto_status("Đang kiểm tra cập nhật script...");
+    [self refreshStatus];
+}
 - (void)findLua {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSString *report = ant_lua_diagnostic();
