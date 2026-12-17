@@ -3651,9 +3651,9 @@ static NSString *ant_snip_pub_draw(int way, BOOL free, long long ticket) {
         @"or 0; local _once_id = _hp.drawOnceLo and tonumber(_hp.drawOnceLo.id) or 0; local _cost_id = _hp.costOnceLo and tonumber(_hp.costOnceLo.id) or 0; local _cost_n = "
         @"_hp.costOnceLo and math.abs(tonumber(_hp.costOnceLo.count) or 0) or 0; if _free_want then if not _free or _free_id ~= _way then return 'PUB_DRAW not-free way=' .. _way .. "
         @"' free=' .. tostring(_free) .. ' freeId=' .. _free_id .. ' onceId=' .. _once_id end else if _free or _once_id ~= _way or _cost_id ~= _ticket or _cost_n ~= 1 then return "
-        @"'PUB_DRAW cost-mismatch way=' .. _way .. ' free=' .. tostring(_free) .. ' freeId=' .. _free_id .. ' onceId=' .. _once_id .. ' costId=' .. _cost_id .. ' costN=' .. _cost_n .. ' ticketWant=' .. _ticket end; end; local _btn = "
+        @"'PUB_DRAW cost-mismatch way=' .. _way .. ' free=' .. tostring(_free) .. ' freeId=' .. _free_id .. ' onceId=' .. _once_id .. ' costId=' .. _cost_id .. ' costN=' .. _cost_n .. ' ticketWant=' .. _ticket end; local _have = 0; if ItemData and ItemData.GetItemCountByItemId then local _okh, _hv = pcall(function() return ItemData.GetItemCountByItemId(_ticket) end); if _okh then _have = tonumber(_hv) or 0 end end; if _have < 1 then return 'PUB_DRAW no-ticket way=' .. _way .. ' ticket=' .. _ticket .. ' have=' .. _have end; end; local _btn = "
         @"_hp.BtnOnce; if _btn == nil or not _btn.activeInHierarchy then return 'PUB_DRAW no-btn' end; local _ok, _err = pcall(function() _btn:SendMessage('OnClick') end); if not "
-        @"_ok then return 'PUB_DRAW fail err=' .. tostring(_err) end; return 'PUB_DRAW ok way=' .. _way .. ' free=' .. tostring(_free) .. ' costId=' .. _cost_id .. ' via=BtnOnce'",
+        @"_ok then return 'PUB_DRAW fail err=' .. tostring(_err) end; return 'PUB_DRAW ok way=' .. _way .. ' free=' .. tostring(_free) .. ' costId=' .. _cost_id .. ' have=' .. tostring(_have or 0) .. ' via=BtnOnce'",
         way, free ? @"true" : @"false", ticket];
 }
 
@@ -4985,6 +4985,61 @@ static BOOL ant_lua_pub_back_to_room(void) {
     return strstr(r.result, "room=true") && !(ov && ov[9] != 0);
 }
 
+
+// NV10 ve ap trung doc tu model game (ItemData) sau khi nap day tui
+// qua ItemSend.RequireListItem(1,2000) nhu PC ensure_bag_loaded.
+// KHONG doc ve bang socket (5,1) tung trang: handler ListItem reset
+// ItemData theo trang cuoi, xoa ve khoi model -> an BtnOnce bao
+// "khong du vat pham" du server con ve (live luu 2026-12-17).
+static NSString *const kSnipPubTickets =
+    @"local _k = 0; if ItemData and ItemData.itemCount then for _a, _b in pairs(ItemData.itemCount) do _k = _k + 1 end end; "
+    @"local function _c(_id) if ItemData and ItemData.GetItemCountByItemId then local _ok, _v = pcall(function() return ItemData.GetItemCountByItemId(_id) end); if _ok then return tonumber(_v) or 0 end end; return -1 end; "
+    @"return 'PUB_TICKETS kinds=' .. _k .. ' t1=' .. _c(12041001) .. ' t2=' .. _c(12041002) .. ' t3=' .. _c(12041003)";
+
+static BOOL ant_lua_pub_tickets(long long out[3], int *kinds) {
+    AntLuaResult r;
+    if (!ant_lua_read("pub-tickets", kSnipPubTickets, &r)) return NO;
+    if (!strstr(r.result, "PUB_TICKETS")) return NO;
+    out[0] = ant_lua_result_int(&r, @"t1", -1);
+    out[1] = ant_lua_result_int(&r, @"t2", -1);
+    out[2] = ant_lua_result_int(&r, @"t3", -1);
+    if (kinds) *kinds = ant_lua_result_int(&r, @"kinds", -1);
+    return out[0] >= 0 && out[1] >= 0 && out[2] >= 0;
+}
+
+// Nap day tui 1 lan, cho kinds on dinh (PC: poll 0.4s, stable 2 lan,
+// toi da 4s). Tra YES neu doc duoc ve sau khi nap.
+static BOOL ant_lua_ensure_bag_loaded(long long tickets[3]) {
+    int kindsBefore = -1;
+    long long before[3] = {-1, -1, -1};
+    ant_lua_pub_tickets(before, &kindsBefore);
+    AntLuaResult r;
+    if (!ant_lua_read("bag-load",
+                      @"if ItemSend and ItemSend.RequireListItem then "
+                      @"ItemSend.RequireListItem(1, 2000); return 'BAG_LOAD sent' end; "
+                      @"return 'BAG_LOAD no-api'", &r) ||
+        !strstr(r.result, "sent")) {
+        ant_log_line("[LUA-UI] NV10 nap tui loi: %s", r.result);
+        return NO;
+    }
+    int kinds = kindsBefore, stable = 0;
+    for (int i = 0; i < 10 && !g_autoStop; i++) {
+        if (!ant_lua_wait_ms(400)) break;
+        int cur = -1;
+        long long t[3] = {-1, -1, -1};
+        if (!ant_lua_pub_tickets(t, &cur)) continue;
+        tickets[0] = t[0]; tickets[1] = t[1]; tickets[2] = t[2];
+        if (cur == kinds && cur > 0) {
+            if (++stable >= 2) break;
+        } else stable = 0;
+        kinds = cur;
+    }
+    ant_log_line("[LUA-UI] NV10 nap tui ItemData: %d -> %d loai, "
+                 "ve Thuong=%lld Trung=%lld Cao=%lld",
+                 kindsBefore, kinds, tickets[0], tickets[1], tickets[2]);
+    return tickets[0] >= 0;
+}
+
 static int run_daily10_lua(int remaining, int progressBefore) {
     // prepare PC: pubInfoMap (1002,3) biet luot mien phi; ve trong tui
     // qua ant_bag_counts (chi doc). Snippet BtnOnce tu guard chi phi
@@ -5016,7 +5071,19 @@ static int run_daily10_lua(int remaining, int progressBefore) {
     static const long long ticketOf[6] = {0, 0, 0,
                                           12041001, 12041002, 12041003};
     BOOL exhausted[6] = {NO, NO, NO, NO, NO, NO};
-    NSDictionary *bag = nil;
+    // Ve doc tu model game sau nap tui day (khong socket (5,1)).
+    long long tickets[3] = {-1, -1, -1};
+    BOOL bagLoaded = ant_lua_ensure_bag_loaded(tickets);
+    for (int pool = 1; pool <= 4; pool++) {
+        if (pool == 2) continue;
+        char key[8]; snprintf(key, sizeof(key), "%d", pool);
+        id pinfo = dict_get(pubMap, key);
+        int freeCount = [pinfo isKindOfClass:[NSDictionary class]]
+                            ? dict_int(pinfo, "freeCount", -1) : -1;
+        int ti = pool == 1 ? 0 : (pool == 3 ? 1 : 2);
+        ant_log_line("[LUA-UI] NV10 pool %d: free=%d ve %lld con=%lld",
+                     pool, freeCount, ticketOf[ti + 3], tickets[ti]);
+    }
     int done = 0;
     for (int round = 0; round < 3 && done < remaining; round++) {
         int hatched = 0;
@@ -5034,17 +5101,33 @@ static int run_daily10_lua(int remaining, int progressBefore) {
                     dict_has(pinfo, "freeCount") &&
                     dict_int(pinfo, "freeCount", 0) <= 0) {
                     exhausted[wi] = YES;
+                    ant_log_line("[LUA-UI] NV10 pool %d het luot mien phi "
+                                 "(way %d), bo qua", poolOf[wi], way);
                     continue;
                 }
             }
             if (!freeWay) {
-                if (!bag) bag = ant_bag_counts();
-                if (bag_get(bag, ticketOf[wi]) < 1) {
+                // Doc lai ve tu model ngay truoc khi an (sau lan ap
+                // truoc ve da giam); thieu thi bo pool nay, thu pool
+                // khac con ve, khong an de game bao thieu vat pham.
+                if (!bagLoaded || !ant_lua_pub_tickets(tickets, NULL)) {
                     exhausted[wi] = YES;
-                    ant_log_line("[LUA-UI] NV10 het ve %lld, bo qua way %d",
-                                 ticketOf[wi], way);
+                    ant_log_line("[LUA-UI] NV10 khong doc duoc ve pool %d "
+                                 "(way %d), bo qua khong an mu",
+                                 poolOf[wi], way);
                     continue;
                 }
+                if (tickets[wi - 3] < 1) {
+                    exhausted[wi] = YES;
+                    ant_log_line("[LUA-UI] NV10 pool %d het ve %lld "
+                                 "(con %lld), bo qua way %d, thu pool khac",
+                                 poolOf[wi], ticketOf[wi],
+                                 tickets[wi - 3], way);
+                    continue;
+                }
+                ant_log_line("[LUA-UI] NV10 pool %d chon way %d ve %lld "
+                             "con=%lld", poolOf[wi], way, ticketOf[wi],
+                             tickets[wi - 3]);
             }
             if (!ant_lua_expect_panel(@"PubMainView(Clone)",
                                       "truoc khi chon loai trung")) {
@@ -5102,13 +5185,7 @@ static int run_daily10_lua(int remaining, int progressBefore) {
             }
             ant_log_line("[LUA-UI] NV10 da an ap way %d (%s)", way,
                          freeWay ? "mien phi" : "ve");
-            if (!freeWay && bag) {
-                NSMutableDictionary *m = [bag mutableCopy];
-                long long left = bag_get(bag, ticketOf[wi]) - 1;
-                [m setObject:[NSNumber numberWithLongLong:left]
-                      forKey:[NSNumber numberWithLongLong:ticketOf[wi]]];
-                bag = m;
-            }
+            if (!freeWay && tickets[wi - 3] > 0) tickets[wi - 3]--;
             ant_lua_wait_ms(200);
             ant_lua_pub_back_to_room();
             int progressed = -1;
@@ -5132,11 +5209,16 @@ static int run_daily10_lua(int remaining, int progressBefore) {
         if (fatal) return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV10");
         if (!hatched) break;
     }
-    ant_log_line("[LUA-UI] NV10 ap duoc %d/%d (mien phi truoc, ve sau, "
-                 "khong mua ve)", done, remaining);
+    ant_lua_pub_tickets(tickets, NULL);
+    ant_log_line("[LUA-UI] NV10 ap duoc %d/%d tien do %d/%d (mien phi "
+                 "truoc, ve sau, khong mua ve); ve con Thuong=%lld "
+                 "Trung=%lld Cao=%lld",
+                 done, remaining, progressBefore + done,
+                 progressBefore + remaining,
+                 tickets[0], tickets[1], tickets[2]);
     if (done < remaining)
-        ant_log_line("[LUA-UI] NV10 het luot mien phi/ve dung duoc "
-                     "(con thieu %d), dung sach khong dung kim cuong",
+        ant_log_line("[LUA-UI] NV10 PARTIAL het luot mien phi/ve dung "
+                     "duoc (con thieu %d), dung sach khong dung kim cuong",
                      remaining - done);
     return ant_lua_finish_item(done >= remaining ? ANT_TASK_OK
                                                   : ANT_TASK_PARTIAL,
