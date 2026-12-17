@@ -138,6 +138,46 @@ static void ant_hook_step(const char *fmt, ...) {
     FILE *f = fopen(path, "w");
     if (f) { fprintf(f, "%s\n", g_hookStatus); fclose(f); }
 }
+// Crash forensics for Lua snippets: synchronously record the exact step
+// (tag + phase) before/after every snippet in last-lua-step.txt, fsync'd,
+// so if the game dies mid-snippet the next panel open shows where.
+static char g_prevLuaStep[256] = "";
+static BOOL g_prevLuaStepLoaded = NO;
+static void ant_lua_step_write(const char *tag, const char *phase,
+                               const char *detail) {
+    if (!g_logPath[0]) ant_setup_log_path();
+    char path[1100];
+    snprintf(path, sizeof(path), "%s", g_logPath);
+    char *slash = strrchr(path, '/');
+    if (slash) strcpy(slash + 1, "last-lua-step.txt");
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "%s:%s %s\n", tag ? tag : "?", phase ? phase : "?",
+            detail ? detail : "");
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+}
+static void ant_lua_step_load_last(void) {
+    if (g_prevLuaStepLoaded) return;
+    g_prevLuaStepLoaded = YES;
+    if (!g_logPath[0]) ant_setup_log_path();
+    char path[1100];
+    snprintf(path, sizeof(path), "%s", g_logPath);
+    char *slash = strrchr(path, '/');
+    if (slash) strcpy(slash + 1, "last-lua-step.txt");
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char buf[256] = {0};
+    if (fgets(buf, sizeof(buf), f)) {
+        buf[strcspn(buf, "\r\n")] = 0;
+        snprintf(g_prevLuaStep, sizeof(g_prevLuaStep), "%s", buf);
+    }
+    fclose(f);
+    if (g_prevLuaStep[0])
+        ant_log_line("[LUA] lan truoc dung o: %s", g_prevLuaStep);
+}
+
 static void ant_hook_load_last_step(void) {
     if (!g_logPath[0]) ant_setup_log_path();
     char path[1100];
@@ -410,12 +450,14 @@ typedef int (*AntLuaGetTop)(void *L);
 typedef void (*AntLuaSetTop)(void *L, int idx);
 typedef const char *(*AntLuaToLString)(void *L, int idx, size_t *len);
 typedef int (*AntLuaType)(void *L, int idx);
+typedef void (*AntLuaPushCFunction)(void *L, int (*fn)(void *));
 static AntLuaPcall fn_lua_pcall = NULL;
 static AntLuaLoadString fn_luaL_loadstring = NULL;
 static AntLuaGetTop fn_lua_gettop = NULL;
 static AntLuaSetTop fn_lua_settop = NULL;
 static AntLuaToLString fn_lua_tolstring = NULL;
 static AntLuaType fn_lua_type = NULL;
+static AntLuaPushCFunction fn_lua_pushcfunction = NULL;
 
 typedef void *(*AntIl2cppDomainGet)(void);
 typedef const void **(*AntIl2cppGetAssemblies)(void *domain, size_t *size);
@@ -450,6 +492,8 @@ static BOOL ant_lua_resolve(void) {
         fn_lua_tolstring = (AntLuaToLString)dlsym(RTLD_DEFAULT, "lua_tolstring");
     if (!fn_lua_type)
         fn_lua_type = (AntLuaType)dlsym(RTLD_DEFAULT, "lua_type");
+    if (!fn_lua_pushcfunction)
+        fn_lua_pushcfunction = (AntLuaPushCFunction)dlsym(RTLD_DEFAULT, "lua_pushcfunction");
     if (!fn_il2cpp_domain_get)
         fn_il2cpp_domain_get = (AntIl2cppDomainGet)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
     if (!fn_il2cpp_domain_get_assemblies)
@@ -486,10 +530,10 @@ static void *g_luaState = NULL;
 // cap nhat cache. NULL -> xoa cache, fetch lai lan sau. Khong bao gio
 // dung L cache ma khong validate (L cu sau relogin la con tro treo).
 static void *ant_lua_state_cached(void);
-static void *ant_lua_fetch_state(void);
+static void *ant_lua_fetch_state(BOOL verbose);
 // Walk domain -> assemblies -> SLua.LuaSvr.mainState -> LuaState.l_.
 // Logs the exact step that fails; returns lua_State* or NULL.
-static void *ant_lua_fetch_state(void) {
+static void *ant_lua_fetch_state(BOOL verbose) {
     void *domain = fn_il2cpp_domain_get();
     if (!domain) { ant_lua_fail("il2cpp_domain_get=NULL"); ant_log_line("[LUA] il2cpp_domain_get = NULL"); return NULL; }
     if (fn_il2cpp_thread_attach) fn_il2cpp_thread_attach(domain);
@@ -544,8 +588,9 @@ static void *ant_lua_fetch_state(void) {
         g_luaState = L;
         g_luaCacheStale = NO;
     }
-    ant_log_line("[LUA] il2cpp: %zu assembly, mainState obj=%p, l_ offset=%zu, L=%p",
-                 nAsm, stateObj, offset, L);
+    if (verbose || !L)
+        ant_log_line("[LUA] il2cpp: %zu assembly, mainState obj=%p, l_ offset=%zu, L=%p",
+                     nAsm, stateObj, offset, L);
     if (!L) { ant_lua_fail("LuaState.l_=NULL"); ant_log_line("[LUA] LuaState.l_ = NULL"); }
     return L;
 }
@@ -578,7 +623,7 @@ static void *ant_lua_state_cached(void) {
         }
         return g_luaState;
     }
-    return ant_lua_fetch_state();
+    return ant_lua_fetch_state(YES);
 }
 
 static BOOL g_luaProbeRunning = NO;
@@ -588,6 +633,17 @@ static void ant_lua_fail(const char *step) {
     snprintf(g_luaFailStep, sizeof(g_luaFailStep), "%s", step);
     snprintf(g_luaStatus, sizeof(g_luaStatus), "lỗi ở bước %s", step);
 }
+// Read-only probe snippet, shared verbatim by Thử Lua (main queue) and
+// the runner self-test at the start of every auto run (worker -> runner),
+// so a crash on the first runner snippet is isolated from task snippets.
+static NSString *const kSnipProbe =
+    @"local kc='-' local ok,v=pcall(function() return PlayerData:GetCrystal() end) "
+    @"if ok and v then kc=tostring(v) end "
+    @"return tostring(_VERSION)"
+    @"..\" Wins=\"..type(WinsManager)"
+    @"..\"/\"..(type(WinsManager)==\"table\" and type(WinsManager.instance) or \"-\")"
+    @"..\" GameLuaMain=\"..type(GameLuaMain)"
+    @"..\" PlayerData=\"..type(PlayerData)..\" KC=\"..kc";
 static void ant_run_lua_probe(void) {
     if (g_luaProbeRunning) return;
     if (!ant_lua_resolve()) {
@@ -597,16 +653,8 @@ static void ant_run_lua_probe(void) {
     }
     g_luaProbeRunning = YES;
     ant_log_line("[LUA] Thu Lua tren main thread=%d", pthread_main_np());
-    static NSString *const snippet =
-        @"local kc='-' local ok,v=pcall(function() return PlayerData:GetCrystal() end) "
-        @"if ok and v then kc=tostring(v) end "
-        @"return tostring(_VERSION)"
-        @"..\" Wins=\"..type(WinsManager)"
-        @"..\"/\"..(type(WinsManager)==\"table\" and type(WinsManager.instance) or \"-\")"
-        @"..\" GameLuaMain=\"..type(GameLuaMain)"
-        @"..\" PlayerData=\"..type(PlayerData)..\" KC=\"..kc";
     AntLuaResult r;
-    ant_lua_exec_here("probe", snippet, &r);
+    ant_lua_exec_here("probe", kSnipProbe, &r);
     if (r.rc == ANT_LUA_OK) {
         ant_log_line("[LUA] Thu Lua OK: %s", r.result);
         snprintf(g_luaStatus, sizeof(g_luaStatus), "OK %s", r.result);
@@ -670,37 +718,59 @@ static void ant_lua_cancel_pending(void) {
     ant_log_line("[LUA-UI] huy job Lua dang cho (gen=%ld)", ant_lua_gen_current());
 }
 
+static int ant_lua_err_handler(void *L) {
+    // Keep the error object as-is (usually a string); no logging or
+    // allocation here, this runs inside lua_pcall error unwinding.
+    (void)L;
+    return 1;
+}
+
 // Main thread only: noi duy nhat cham Lua (pump + probe dung chung).
 static void ant_lua_exec_here(const char *tag, NSString *snippet,
                               AntLuaResult *out) {
     memset(out, 0, sizeof(*out));
     out->rc = ANT_LUA_ERR_RUNTIME;
+    {
+        char detail[128];
+        snprintf(detail, sizeof(detail), "len=%lu main=%d",
+                 (unsigned long)[snippet length], pthread_main_np());
+        ant_lua_step_write(tag, "begin", detail);
+    }
     if (!pthread_main_np()) {
+        ant_lua_step_write(tag, "done", "rc=no-state not-main-thread");
         ant_log_line("[LUA-UI] %s: LOI goi exec_here ngoai main thread", tag);
         out->rc = ANT_LUA_ERR_NO_STATE;
         snprintf(out->result, sizeof(out->result), "<not-main-thread>");
         return;
     }
     if (g_luaBusy) {
+        ant_lua_step_write(tag, "done", "rc=busy");
         out->rc = ANT_LUA_BUSY;
         snprintf(out->result, sizeof(out->result), "<busy>");
         ant_log_line("[LUA-UI] %s: BUSY (snippet khac dang chay)", tag);
         return;
     }
     if (!snippet || [snippet length] == 0 || [snippet length] > 8192) {
+        ant_lua_step_write(tag, "done", "rc=load snippet-length");
         out->rc = ANT_LUA_ERR_LOAD;
         snprintf(out->result, sizeof(out->result), "<snippet-length>");
         ant_log_line("[LUA-UI] %s: snippet rong/qua dai, khong chay", tag);
         return;
     }
     if (!ant_lua_resolve()) {
+        ant_lua_step_write(tag, "done", "rc=no-state missing-symbol");
         out->rc = ANT_LUA_ERR_NO_STATE;
         snprintf(out->result, sizeof(out->result), "<missing-symbol>");
         ant_log_line("[LUA-UI] %s: thieu symbol lua_*/il2cpp_*", tag);
         return;
     }
-    void *L = ant_lua_state_cached();
+    // Fresh lua_State through the full IL2CPP walk on every snippet,
+    // exactly like the first Thử Lua probe; never trust a cached L
+    // (a stale L after relogin/restart is a dangling pointer = crash).
+    ant_lua_step_write(tag, "fetch-state", "il2cpp mainState->l_");
+    void *L = ant_lua_fetch_state(NO);
     if (!L) {
+        ant_lua_step_write(tag, "done", "rc=no-state fetch-state fail");
         out->rc = ANT_LUA_ERR_NO_STATE;
         snprintf(out->result, sizeof(out->result), "<no-state>");
         ant_log_line("[LUA-UI] %s: khong lay duoc lua_State", tag);
@@ -708,8 +778,10 @@ static void ant_lua_exec_here(const char *tag, NSString *snippet,
     }
     g_luaBusy = YES;
     double t0 = ant_now_sec();
+    ant_lua_step_write(tag, "gettop", "stack guard");
     int top = fn_lua_gettop(L);
     if (top < 0 || top > 10000) {
+        ant_lua_step_write(tag, "done", "rc=no-state bad-stack");
         ant_log_line("[LUA-UI] %s: stack la top=%d, khong tin L", tag, top);
         g_luaCacheStale = YES;
         out->rc = ANT_LUA_ERR_NO_STATE;
@@ -717,9 +789,20 @@ static void ant_lua_exec_here(const char *tag, NSString *snippet,
         g_luaBusy = NO;
         return;
     }
+    // pcall with a C error handler (keeps the Lua error message, never
+    // throws through native frames). Handler sits below the chunk.
+    int errFunc = 0;
+    if (fn_lua_pushcfunction) {
+        fn_lua_pushcfunction(L, ant_lua_err_handler);
+        errFunc = top + 1;
+    }
+    ant_lua_step_write(tag, "loadstring", "compile snippet");
     int rc = fn_luaL_loadstring(L, [snippet UTF8String]);
     BOOL loadErr = (rc != 0);
-    if (rc == 0) rc = fn_lua_pcall(L, 0, 1, 0);
+    if (rc == 0) {
+        ant_lua_step_write(tag, "pcall", "run snippet");
+        rc = fn_lua_pcall(L, 0, 1, errFunc);
+    }
     out->luaRc = rc;
     int type = fn_lua_type(L, -1);
     if (rc == 0 && type == 4) { // LUA_TSTRING
@@ -768,6 +851,12 @@ static void ant_lua_exec_here(const char *tag, NSString *snippet,
         }
     } else if (out->rc == ANT_LUA_OK) {
         g_luaRuntimeStreak = 0;
+    }
+    {
+        char detail[160];
+        snprintf(detail, sizeof(detail), "rc=%d luaRc=%d exec=%dms",
+                 out->rc, out->luaRc, out->execMs);
+        ant_lua_step_write(tag, "done", detail);
     }
     char shown[220];
     snprintf(shown, sizeof(shown), "%.200s", out->result);
@@ -833,7 +922,10 @@ static BOOL ant_lua_exec(const char *tag, NSString *snippet,
     job.state = 0;
     double queuedAt = ant_now_sec();
     double deadline = queuedAt + queueTimeoutMs / 1000.0;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    // Next runloop turn (+30ms): never run a snippet in the same turn
+    // the worker queued it; the game gets a frame boundary first.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * 1000 * 1000),
+                   dispatch_get_main_queue(), ^{
         ant_lua_pump_job(job, queuedAt);
     });
     for (;;) {
@@ -894,6 +986,33 @@ static BOOL ant_lua_wait_ms(int ms) {
         if (left <= 0) return YES;
         usleep((useconds_t)((left < 0.05 ? left : 0.05) * 1000000));
     }
+}
+
+static volatile BOOL g_luaRunnerReady = YES;
+// First Lua send of every run: the exact Thử Lua read-only snippet
+// through the exact runner path (worker -> main queue -> fresh state).
+// If this crashes, step file says runner-probe:<phase>; if it passes,
+// a later crash is in a task snippet, not the runner. Worker only.
+static BOOL ant_lua_runner_selftest(void) {
+    AntLuaResult r;
+    ant_log_line("[LUA-UI] runner-probe: snippet chi doc y het Thu Lua "
+                 "qua duong runner");
+    BOOL ok = ant_lua_exec("runner-probe", kSnipProbe, 0, &r);
+    if (ok) {
+        ant_log_line("[LUA-UI] runner-probe OK: %s", r.result);
+        const char *kc = strstr(r.result, "KC=");
+        if (kc) {
+            long long bal = strtoll(kc + 3, NULL, 10);
+            if (bal > 0) g_crystalBalance = bal;
+        }
+        snprintf(g_luaStatus, sizeof(g_luaStatus), "OK %.200s", r.result);
+    } else {
+        ant_log_line("[LUA-UI] runner-probe LOI rc=%d luaRc=%d: %s — "
+                     "tat Lua UI luot nay, chay socket", r.rc, r.luaRc,
+                     r.result);
+    }
+    g_luaRunnerReady = ok;
+    return ok;
 }
 
 static BOOL ant_lua_result_is(const AntLuaResult *r, const char *prefix) {
@@ -3164,17 +3283,20 @@ static NSString *const kSnipGotoCity =
     @"GameLevelManager:LoadLevel(SceneName.CITY_SCENE,nil,nil,false,nil,nil); return 'NAV_GOTO_CITY sent'";
 
 static NSString *const kSnipMainCheck =
-    @"local city = (GameLevelManager ~= nil and SceneName ~= nil and GameLevelManager.curScene == SceneName.CITY_SCENE); local mp = GameObject.Find('UI "
-    @"Root/Layer_MENU/MainPanel(Clone)'); local menu = (mp ~= nil and mp.activeSelf == true); local function _active_kids(path, skip_set)   local g = GameObject.Find(path); if g == nil "
-    @"then return '' end;   local tr = g.transform; local names = {};   for i = 0, tr.childCount - 1 do local c = tr:GetChild(i);     if c ~= nil and c.gameObject.activeSelf and not "
-    @"(skip_set and skip_set[tostring(c.name)]) then       names[#names + 1] = tostring(c.name) end end;   return table.concat(names, ',') end; local ui = _active_kids('UI "
-    @"Root/Layer_UI', nil); local top = _active_kids('UI Root/Layer_TOP_UI', nil); local sc = _active_kids('UI Root/Layer_SCENE', nil); local tips = _active_kids('UI Root/Layer_TIPS', "
-    @"{['UIFlyWordPanel(Clone)']=true, ['ActStageTipsWin(Clone)']=true}); local eff = _active_kids('UI Root/Layer_EFFECT', {['FlyRewardWin(Clone)']=true, "
-    @"['RollNoticePanel(Clone)']=true}); return 'MAIN_CHECK city=' .. tostring(city) .. ' menu=' .. tostring(menu)   .. ' ui=' .. ui .. ' top=' .. top .. ' scene=' .. sc .. ' tips=' .. "
-    @"tips .. ' effect=' .. eff";
+    @"local city = false; pcall(function() city = (GameLevelManager ~= nil and SceneName ~= nil and GameLevelManager.curScene == SceneName.CITY_SCENE) end); "
+    @"local ok, res = pcall(function() local mp = GameObject.Find('UI Root/Layer_MENU/MainPanel(Clone)'); local menu = (mp ~= nil and mp.activeSelf == true); "
+    @"local function _active_kids(path, skip_set) local g = GameObject.Find(path); if g == nil then return '' end; local tr = g.transform; local names = {}; "
+    @"for i = 0, tr.childCount - 1 do local c = tr:GetChild(i); if c ~= nil and c.gameObject.activeSelf and not (skip_set and skip_set[tostring(c.name)]) then "
+    @"names[#names + 1] = tostring(c.name) end end; return table.concat(names, ',') end; "
+    @"return 'MAIN_CHECK city=' .. tostring(city) .. ' menu=' .. tostring(menu) .. ' ui=' .. _active_kids('UI Root/Layer_UI', nil) .. ' top=' .. "
+    @"_active_kids('UI Root/Layer_TOP_UI', nil) .. ' scene=' .. _active_kids('UI Root/Layer_SCENE', nil) .. ' tips=' .. "
+    @"_active_kids('UI Root/Layer_TIPS', {['UIFlyWordPanel(Clone)']=true, ['ActStageTipsWin(Clone)']=true}) .. ' effect=' .. "
+    @"_active_kids('UI Root/Layer_EFFECT', {['FlyRewardWin(Clone)']=true, ['RollNoticePanel(Clone)']=true}) end); "
+    @"if ok and res then return res end; return 'MAIN_CHECK city=' .. tostring(city) .. ' menu=false ui=unknown top= scene= tips= effect='";
 
 static NSString *const kSnipNavScene =
-    @"return 'NAV_SCENE city=' .. tostring(GameLevelManager.curScene == SceneName.CITY_SCENE)";
+    @"local city = false; pcall(function() city = (GameLevelManager ~= nil and SceneName ~= nil and GameLevelManager.curScene == SceneName.CITY_SCENE) end); "
+    @"return 'NAV_SCENE city=' .. tostring(city)";
 
 static NSString *const kSnipPubRoom =
     @"local _r = GameObject.Find('UI Root/Layer_UI/PubMainView(Clone)') local _exists = (_r ~= nil) local _room = (_r ~= nil and _r.activeInHierarchy == true) local _ov = {} for _, ln in "
@@ -3948,6 +4070,10 @@ static BOOL ant_lua_open_daily_panel(void) {
 }
 
 static BOOL ant_lua_claim_end_ui(void) {
+    if (!g_luaRunnerReady) {
+        ant_log_line("[LUA-UI] claim UI: runner-probe loi, fallback socket");
+        return NO;
+    }
     // ke ca khi Dung: claim la buoc cuoi bat buoc
     g_luaStopExempt = YES;
     g_luaPressedInItem = NO;
@@ -4916,6 +5042,7 @@ static int ant_run_lua_guarded(NSString *itemId, int tid, int remaining,
                                int progressBefore) {
     const AntLuaCap *cap = ant_lua_cap(itemId);
     if (!cap) return ANT_TASK_NOT_READY;
+    if (!g_luaRunnerReady) return ANT_TASK_NOT_READY;
     g_luaPressedInItem = NO;
     g_luaItemDeadline = ant_now_sec() + 120.0;
     long long kc0 = ant_lua_crystal();
@@ -6773,6 +6900,14 @@ static void ant_run_selected(NSArray *dailyIds, NSArray *otherIds, NSArray *even
              (unsigned long)[eventIds count]];
         ant_log_line("%s", [modes UTF8String]);
     }
+    {
+        BOOL needLua = [dailyIds count] > 0;
+        for (NSString *oid in otherIds)
+            if (ant_item_mode(oid) == ANT_MODE_LUA) needLua = YES;
+        g_luaRunnerReady = YES;
+        if (needLua && !g_autoStop) ant_lua_runner_selftest();
+        else if (needLua) g_luaRunnerReady = NO;
+    }
     if ([dailyIds count]) {
         NSMutableArray *tids = [NSMutableArray array];
         for (NSString *itemId in dailyIds)
@@ -6984,12 +7119,12 @@ static void ant_delayed_init(void);
     [_panel addSubview:ant_button(self, @selector(hidePanel), @"Đóng",
         (CGRect){{w - 70, 8}, {60, 32}}, ant_color(0.45, 0.16, 0.16, 1), 13)];
 
-    _status = ant_label((CGRect){{12, 38}, {w - 24, 90}}, 12,
+    _status = ant_label((CGRect){{12, 38}, {w - 24, 108}}, 12,
                         ant_color(0.85, 0.95, 0.85, 1), NO);
     [_panel addSubview:_status];
 
     _startBtn = ant_button(self, @selector(startStop), @"▶ Bắt đầu",
-        (CGRect){{12, 130}, {w - 24, 42}}, ant_color(0.16, 0.42, 0.24, 1), 16);
+        (CGRect){{12, 148}, {w - 24, 42}}, ant_color(0.16, 0.42, 0.24, 1), 16);
     [_panel addSubview:_startBtn];
 
     _tabButtons = [NSMutableArray array];
@@ -6999,7 +7134,7 @@ static void ant_delayed_init(void);
     for (int i = 0; i < 3; i++) {
         UIButton *b = ant_button(self, @selector(switchTab:),
             [tabNames objectAtIndex:i],
-            (CGRect){{12 + i * (tabW + 4), 178}, {tabW, 36}},
+            (CGRect){{12 + i * (tabW + 4), 196}, {tabW, 36}},
             ant_color(0.20, 0.20, 0.20, 1), 13);
         [b setTag:i];
         [_tabButtons addObject:b];
@@ -7015,13 +7150,13 @@ static void ant_delayed_init(void);
     for (int i = 0; i < 5; i++) {
         [_panel addSubview:ant_button(self, ctrlActions[i],
             [ctrlNames objectAtIndex:i],
-            (CGRect){{12 + i * (btnW + 4), 220}, {btnW, 32}},
+            (CGRect){{12 + i * (btnW + 4), 238}, {btnW, 32}},
             ant_color(0.10, 0.30, 0.45, 1), 12)];
     }
 
     CGFloat logH = 84;
     _scroll = [[UIScrollView alloc] initWithFrame:
-        (CGRect){{8, 258}, {w - 16, h - 258 - logH - 8}}];
+        (CGRect){{8, 276}, {w - 16, h - 276 - logH - 8}}];
     [_scroll setBackgroundColor:ant_color(1, 1, 1, 0.04)];
     [[_scroll layer] setCornerRadius:10];
     [_panel addSubview:_scroll];
@@ -7124,13 +7259,15 @@ static void ant_delayed_init(void);
     [_status setText:[NSString stringWithFormat:
         @"Hook: %@ · Socket: %@ · TX %ld / RX %ld\n"
         @"Tài khoản: %@ · Thành lv%d · Điểm ngày %d · Kim cương: %@\n"
-        @"Lua: %@\n%@",
+        @"Lua: %@\nLần trước dừng ở: %@\n%@",
         NSSTR(g_hookStatus), g_gameFd >= 0 ? @"đã thấy" : @"chưa thấy",
         g_txCount, g_rxCount, acc, g_castleLevel, g_dailyScore,
         g_crystalBalance >= 0
             ? [NSString stringWithFormat:@"%lld", g_crystalBalance]
             : @"chưa đọc được (gắn hook sau đăng nhập; bấm Thử Lua để đọc)",
-        NSSTR(g_luaStatus), NSSTR(g_autoStatus)]];
+        NSSTR(g_luaStatus),
+        g_prevLuaStep[0] ? NSSTR(g_prevLuaStep) : @"-",
+        NSSTR(g_autoStatus)]];
     [_startBtn setTitle:g_autoRunning ? @"■ Dừng (vẫn nhận điểm cuối lượt)"
                                       : @"▶ Bắt đầu"
                forState:UIControlStateNormal];
@@ -7157,6 +7294,7 @@ static void ant_delayed_init(void);
     }
     [_panel setHidden:![_panel isHidden]];
     if (![_panel isHidden]) {
+        ant_lua_step_load_last();
         [window bringSubviewToFront:_panel];
         if (!g_hookInstalled) ant_install_hooks(); // rebinding is live-safe
         [self refreshStatus];
@@ -7240,13 +7378,21 @@ static void ant_delayed_init(void);
     NSArray *dailyIds = [selected[0] copy];
     NSArray *otherIds = [selected[1] copy];
     NSArray *eventIds = [selected[2] copy];
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+    // Thu panel truoc khi an UI game (nhu VMOS), cho game mot nhip
+    // frame on dinh roi moi gui Lua dau tien. Bam ANT de xem/dung.
+    [_panel setHidden:YES];
+    ant_auto_status("Đang chạy, panel đã thu nhỏ — bấm ANT để xem/dừng");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700 * 1000 * 1000),
+                   dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         ant_run_selected(dailyIds, otherIds, eventIds);
         ant_refresh_live();
         g_autoRunning = NO;
         dispatch_async(dispatch_get_main_queue(), ^{
             ant_auto_status(g_autoStop ? "Đã dừng, đã nhận điểm cuối lượt"
                                        : "Xong lượt chạy");
+            [_panel setHidden:NO];
+            if ([_panel superview])
+                [[_panel superview] bringSubviewToFront:_panel];
             [self rebuildRows];
             [self renderList];
             [self refreshStatus];
@@ -7417,6 +7563,7 @@ static void ant_delayed_init(void) {
     if (!g_controller) g_controller = [[LCAntLegionTool alloc] init];
     [g_controller ensureUI];
     ant_hook_load_last_step();
+    ant_lua_step_load_last();
     ant_watchdog();
 }
 
