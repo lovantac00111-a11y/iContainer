@@ -80,7 +80,7 @@ static void ant_log_ship_enqueue(const char *msg);
 static void ant_log_ship_kick(void);
 static NSString *ant_script_path(NSString *name);
 // Native framework version: bundle "minNative" must be <= this.
-enum { ANT_NATIVE_VERSION = 3 };
+enum { ANT_NATIVE_VERSION = 4 };
 // Crystal guard window (one Lua item at a time, worker thread owns it).
 static volatile BOOL g_guardWindow = NO;
 static volatile long long g_guardKcBaseline = -1;
@@ -88,6 +88,18 @@ static volatile long long g_guardKcAllowance = 0; // NV29 verified price
 static volatile BOOL g_guardViolation = NO;       // blocked TX / KC drop
 static volatile BOOL g_canaryRun = NO;   // first run of a downloaded script
 static volatile BOOL g_canaryFailed = NO;
+static char g_canaryFailureReason[160] = {0};
+// Set by a press/require/script-read since the last snapshot with no
+// undeclared paid-shop panel. This attributes a later shop overlay to
+// our action; a shop already open before any such action is handled
+// cleanly (Back/X) and must not fail canary.
+static volatile BOOL g_actionSinceCleanSnapshot = NO;
+static void ant_canary_fail(const char *reason) {
+    if (!g_canaryRun || g_canaryFailed) return;
+    g_canaryFailed = YES;
+    snprintf(g_canaryFailureReason, sizeof(g_canaryFailureReason),
+             "%s", reason ? reason : "loi that o luot canary");
+}
 static char g_prepStatus[256] = "chưa chuẩn bị";
 static volatile BOOL g_prepRunning = NO;
 static volatile BOOL g_luaReady = NO;
@@ -830,6 +842,11 @@ static int ant_script_bad_version(void) {
         ant_script_path(@"script_bad.txt")
         encoding:NSUTF8StringEncoding error:nil] intValue];
 }
+static int ant_script_canary_running_version(void) {
+    return [[NSString stringWithContentsOfFile:
+        ant_script_path(@"script_canary_running.txt")
+        encoding:NSUTF8StringEncoding error:nil] intValue];
+}
 static int ant_script_canary_ok_version(void) {
     return [[NSString stringWithContentsOfFile:
         ant_script_path(@"script_canary_ok.txt")
@@ -873,6 +890,18 @@ static void ant_script_load_active(void) {
     NSString *prev = ant_script_path(@"script_prev.json");
     int badVersion = ant_script_bad_version();
     int activeVersion = ant_script_file_version(@"script_active.json");
+    int runningVersion = ant_script_canary_running_version();
+    if (runningVersion > 0 && runningVersion == activeVersion &&
+        runningVersion != ant_script_canary_ok_version()) {
+        // Marker only survives if the previous canary process died or
+        // was killed before finishing: rollback that script version.
+        [fm removeItemAtPath:
+            ant_script_path(@"script_canary_running.txt") error:nil];
+        ant_script_mark_bad(runningVersion,
+                            "crash/dung giua luot canary");
+        badVersion = ant_script_bad_version();
+        activeVersion = ant_script_file_version(@"script_active.json");
+    }
     NSData *pendData = [NSData dataWithContentsOfFile:pending];
     int pendVersion = 0;
     BOOL pendOk = pendData &&
@@ -1226,7 +1255,7 @@ static void ant_on_packet(void *ctx, const AntPacket *p) {
             g_guardViolation = YES;
             g_luaDangerAbort = YES;
             g_autoStop = YES;
-            if (g_canaryRun) g_canaryFailed = YES;
+            ant_canary_fail("kim cuong giam/vi pham TX o luot dau");
             snprintf(g_guardStatus, sizeof(g_guardStatus),
                      "VI PHAM TX (%d,%d) trong cua so Lua: phat hien + "
                      "dung luot (goi phan manh, khong nuot duoc)",
@@ -1339,7 +1368,7 @@ static uint8_t *ant_tx_gate_filter(int fd, const void *buf, size_t n,
             g_guardViolation = YES;
             g_luaDangerAbort = YES;
             g_autoStop = YES;
-            if (g_canaryRun) g_canaryFailed = YES;
+            ant_canary_fail("kim cuong giam/vi pham TX o luot dau");
             snprintf(g_guardStatus, sizeof(g_guardStatus),
                      "da NUOT goi KC bi chan (%d,%d) tai cong TX, "
                      "dung luot", dest, cmd);
@@ -1905,6 +1934,10 @@ static void ant_lua_exec_here_ex(const char *tag, NSString *snippet,
             snprintf(out->result, sizeof(out->result), "<type %d>", type);
         }
     }
+    if ((scriptCode || ant_snippet_is_script(snippet)) &&
+        (out->rc == ANT_LUA_ERR_LOAD ||
+         out->rc == ANT_LUA_ERR_RUNTIME))
+        ant_canary_fail("script loi load/runtime o luot dau");
     fn_lua_settop(L, top);
     int topAfter = fn_lua_gettop(L);
     if (topAfter != top) {
@@ -2913,6 +2946,23 @@ static NSString *const kSnipBack =
     @"WinsOpenManager.hasBackUIWinList = false; local _ok, _err = pcall(function() WinsOpenManager:BackUIWinList() end); return 'BACK ok=' .. tostring(_ok) .. ' handled=' .. "
     @"tostring(WinsOpenManager.hasBackUIWinList)";
 
+// Pre-existing GiftWin only: exact close button (BtnClose/CloseBtn/
+// btnClose/CloseButton/BtnX) inside GiftWin, or its closeHandler.
+// Never a buy/price/gift button. Used only after Back fails.
+static NSString *const kSnipGiftWinClose =
+    @"local _closed={}; local function _find_close(_t) local _nm=tostring(_t.name); "
+    @"if (_nm=='BtnClose' or _nm=='CloseBtn' or _nm=='btnClose' or _nm=='CloseButton' or _nm=='BtnX') "
+    @"and _t.gameObject.activeInHierarchy==true then return _t.gameObject end; "
+    @"for _j=0,_t.childCount-1 do local _f=_find_close(_t:GetChild(_j)); if _f~=nil then return _f end end; return nil end; "
+    @"for _li,_lp in ipairs({'UI Root/Layer_TOP_UI','UI Root/Layer_TIPS','UI Root/Layer_EFFECT','UI Root/Layer_UI','UI Root/Layer_SCENE'}) do "
+    @"local _lay=GameObject.Find(_lp); if _lay~=nil then for _i=_lay.transform.childCount-1,0,-1 do "
+    @"local _c=_lay.transform:GetChild(_i); if _c~=nil and _c.gameObject.activeSelf and tostring(_c.name)=='GiftWin(Clone)' then "
+    @"local _cb=_find_close(_c); if _cb~=nil then local _ok,_err=pcall(function() _cb:SendMessage('OnClick') end); "
+    @"if _ok then _closed[#_closed+1]='GiftWin(Clone):x' end else local _comp=_c.gameObject:GetComponent(LuaWindows); "
+    @"local _inst=_comp and _comp._luaInstance; if type(_inst)=='table' and type(_inst.closeHandler)=='function' then "
+    @"local _ok,_err=pcall(function() _inst:closeHandler() end); if _ok then _closed[#_closed+1]='GiftWin(Clone):closeHandler' end end end end end end end; "
+    @"if #_closed==0 then return 'GIFTWIN_CLOSE none' end; return 'GIFTWIN_CLOSE ok closed='..table.concat(_closed,',')";
+
 static NSString *const kSnipDailyBoxes =
     @"local d = ActiveRewardData and ActiveRewardData.ActiveRewardDto; if not d then return 'NO_DTO' end; local out = {'score=' .. tostring(d.score)}; local bl = "
     @"ActiveRewardData:GetBoxDataList(1); local function _box(i, b) out[#out+1] = 'BOX|' .. tostring(i) .. '|' .. tostring(b.id) .. '|' .. tostring(b.score) .. '|' .. "
@@ -3310,6 +3360,8 @@ enum { ANT_STEP_OK = 0, ANT_STEP_NO_PRESS = 1, ANT_STEP_FAIL = 2,
 // item clean with no socket fallback, log the actual panels. A press
 // that itself opens a paid shop is caught by the after-snapshot, which
 // names the exact tag that opened it.
+static BOOL ant_snapshot_danger(const char *snap, char *danger,
+                                size_t dangerSize);
 static BOOL ant_lua_snapshot(char *out, size_t outSize) {
     AntLuaResult r;
     if (out && outSize) out[0] = 0;
@@ -3317,6 +3369,10 @@ static BOOL ant_lua_snapshot(char *out, size_t outSize) {
     if (!ant_lua_result_is(&r, "UI_SNAP ")) return NO;
     if (strstr(r.result, "ui=unknown")) return NO;
     if (out && outSize) snprintf(out, outSize, "%s", r.result);
+    // A clean snapshot breaks attribution: a shop appearing after this
+    // point is pre-existing unless we press/require again first.
+    if (!ant_snapshot_danger(r.result, NULL, 0))
+        g_actionSinceCleanSnapshot = NO;
     return YES;
 }
 static void ant_snapshot_field(const char *snap, const char *key,
@@ -3475,16 +3531,27 @@ static BOOL ant_snapshot_is_main_clean(const char *snap) {
     return strstr(snap, "city=true") && strstr(snap, "menu=true") &&
            !ant_snapshot_extra_panels(snap, NULL, NULL, 0);
 }
-// Back out of a paid-shop panel. Back only: never search for or press
-// any button inside the shop. Sets the danger abort so the item stops
-// clean even if Back succeeds.
-static BOOL ant_lua_escape_danger(const char *why) {
+// Back out of a paid-shop panel. Back first; for a pre-existing
+// GiftWin that Back cannot close, exact X/closeHandler inside GiftWin
+// only. Never a buy/price/gift button.
+// causedByAction=YES: our press/require opened it -> abort item and
+// fail canary. causedByAction=NO: overlay was already there before
+// any action since the last clean snapshot; if handled cleanly it is
+// NOT a script failure and does not roll back.
+static BOOL ant_lua_escape_danger_ex(const char *why,
+                                     BOOL causedByAction) {
     char snap[1024], danger[160] = {0};
     if (!ant_lua_snapshot(snap, sizeof(snap))) return NO;
-    if (!ant_snapshot_danger(snap, danger, sizeof(danger))) return YES;
-    g_luaDangerAbort = YES;
-    ant_log_line("[LUA-UI] NGUY HIEM shop nap: bang %s dang mo (%s), "
-                 "khong an tiep, chi Back ve man hinh chinh. %s",
+    if (!ant_snapshot_danger(snap, danger, sizeof(danger))) {
+        if (!causedByAction) g_luaDangerAbort = NO;
+        return YES;
+    }
+    char firstDanger[160];
+    snprintf(firstDanger, sizeof(firstDanger), "%s", danger);
+    ant_log_line("[LUA-UI] %s shop nap: bang %s dang mo (%s), "
+                 "khong an mua, chi Back/X dong bang. %s",
+                 causedByAction ? "NGUY HIEM an/require vua mo"
+                                : "shop co san truoc nhiem vu",
                  danger, why ? why : "?", snap);
     for (int i = 0; i < 4; i++) {
         AntLuaResult r;
@@ -3492,18 +3559,58 @@ static BOOL ant_lua_escape_danger(const char *why) {
         ant_log_line("[LUA-UI] Back khoi %s lan %d: ok=%d %s",
                      danger, i + 1, ok, r.result);
         if (!ant_lua_wait_ms(450)) break;
-        if (!ant_lua_snapshot(snap, sizeof(snap))) return NO;
+        if (!ant_lua_snapshot(snap, sizeof(snap))) break;
         if (!ant_snapshot_danger(snap, danger, sizeof(danger))) {
-            ant_log_line("[LUA-UI] da Back khoi shop nap, UI hien tai: %s",
-                         snap);
+            ant_log_line("[LUA-UI] da Back khoi shop nap %s, UI hien "
+                         "tai: %s", firstDanger, snap);
+            if (causedByAction) {
+                g_luaDangerAbort = YES;
+                ant_canary_fail("an/require mo shop nap o luot dau");
+            } else {
+                g_luaDangerAbort = NO;
+                ant_log_line("[SCRIPT] shop co san %s da xu ly sach, "
+                             "khong rollback canary", firstDanger);
+            }
             return YES;
         }
         if (!ok || !strstr(r.result, "handled=true")) break;
     }
-    ant_log_line("[LUA-UI] Back chua thoat duoc shop nap %s, dung muc, "
-                 "anh dong bang nay bang nut quay lai trong game. %s",
-                 danger, snap);
+    // Back failed: exact X / closeHandler, GiftWin only.
+    if (strstr(danger, "GiftWin")) {
+        AntLuaResult r;
+        BOOL ok = ant_lua_exec("giftwin-close-x", kSnipGiftWinClose,
+                               0, &r);
+        ant_log_line("[LUA-UI] dong GiftWin bang X/closeHandler: "
+                     "ok=%d %s", ok, r.result);
+        if (ok && strstr(r.result, "GIFTWIN_CLOSE ok") &&
+            ant_lua_wait_ms(450) &&
+            ant_lua_snapshot(snap, sizeof(snap)) &&
+            !ant_snapshot_danger(snap, danger, sizeof(danger))) {
+            ant_log_line("[LUA-UI] da dong GiftWin bang X, UI hien "
+                         "tai: %s", snap);
+            if (causedByAction) {
+                g_luaDangerAbort = YES;
+                ant_canary_fail("an/require mo shop nap o luot dau");
+            } else {
+                g_luaDangerAbort = NO;
+                ant_log_line("[SCRIPT] GiftWin co san da dong sach, "
+                             "khong rollback canary");
+            }
+            return YES;
+        }
+    }
+    g_luaDangerAbort = YES;
+    if (causedByAction)
+        ant_canary_fail("an/require mo shop nap o luot dau");
+    ant_log_line("[LUA-UI] chua thoat duoc shop nap %s, dung muc%s. %s",
+                 danger,
+                 causedByAction ? " + canary fail"
+                                : " (shop co san, khong rollback)",
+                 snap);
     return NO;
+}
+static BOOL ant_lua_escape_danger(const char *why) {
+    return ant_lua_escape_danger_ex(why, g_actionSinceCleanSnapshot);
 }
 
 // Chay 1 snippet; successSubstr (neu co) quyet dinh da an that chua:
@@ -3538,11 +3645,18 @@ static int ant_lua_step_expect_ex(const char *tag, NSString *snippet,
         }
         ant_log_line("[LUA-UI] guard %s truoc khi an: %s", tag, snap);
         if (ant_snapshot_danger(snap, danger, sizeof(danger))) {
-            ant_lua_escape_danger(tag);
-            out->rc = ANT_LUA_ERR_RUNTIME;
-            snprintf(out->result, sizeof(out->result),
-                     "<danger-panel:%s>", danger);
-            return ANT_STEP_FAIL;
+            BOOL caused = g_actionSinceCleanSnapshot;
+            BOOL clean = ant_lua_escape_danger_ex(tag, caused);
+            if (!clean || caused ||
+                !ant_lua_snapshot(snap, sizeof(snap)) ||
+                ant_snapshot_danger(snap, danger, sizeof(danger))) {
+                out->rc = ANT_LUA_ERR_RUNTIME;
+                snprintf(out->result, sizeof(out->result),
+                         "<danger-panel:%s>", danger);
+                return ANT_STEP_FAIL;
+            }
+            ant_log_line("[LUA-UI] %s: shop co san da dong sach, "
+                         "tiep tuc buoc an", tag);
         }
         if (expected) {
             BOOL match = [expected isEqualToString:@"__MAIN__"]
@@ -3569,6 +3683,7 @@ static int ant_lua_step_expect_ex(const char *tag, NSString *snippet,
             }
         }
     }
+    if (!isBack) g_actionSinceCleanSnapshot = YES;
     BOOL ok = ant_lua_exec_ex(tag, snippet, 0, out, scriptCode);
     int code;
     if (!ok) {
@@ -3591,7 +3706,7 @@ static int ant_lua_step_expect_ex(const char *tag, NSString *snippet,
             if (ant_snapshot_danger(snap, danger, sizeof(danger))) {
                 ant_log_line("[LUA-UI] %s vua mo bang shop nap %s, "
                              "dung muc ngay", tag, danger);
-                ant_lua_escape_danger(tag);
+                ant_lua_escape_danger_ex(tag, YES);
                 return ANT_STEP_FAIL;
             }
         } else {
@@ -3635,7 +3750,7 @@ static void ant_guard_crystal_check(const char *tag) {
         g_guardViolation = YES;
         g_luaDangerAbort = YES;
         g_autoStop = YES;
-        if (g_canaryRun) g_canaryFailed = YES;
+        ant_canary_fail("kim cuong giam/vi pham TX o luot dau");
         ant_lua_cancel_pending();
         return;
     }
@@ -3646,41 +3761,53 @@ static void ant_guard_crystal_check(const char *tag) {
     g_guardKcAllowance = 0;
 }
 // Read cung qua snapshot truoc/sau + danger shop, nhu press.
+// Shop co san truoc read: dong sach roi doc lai, khong rollback.
+// Shop xuat hien sau press/require/script-read: dung muc + canary fail.
 static BOOL ant_lua_read_ex(const char *tag, NSString *snippet,
                             AntLuaResult *out, BOOL scriptCode) {
-    if (g_luaDangerAbort) {
-        memset(out, 0, sizeof(*out));
-        out->rc = ANT_LUA_ERR_RUNTIME;
-        snprintf(out->result, sizeof(out->result), "<danger-abort>");
-        return NO;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (g_luaDangerAbort) {
+            memset(out, 0, sizeof(*out));
+            out->rc = ANT_LUA_ERR_RUNTIME;
+            snprintf(out->result, sizeof(out->result), "<danger-abort>");
+            return NO;
+        }
+        char snap[1024], danger[160] = {0};
+        if (!ant_lua_snapshot(snap, sizeof(snap))) {
+            memset(out, 0, sizeof(*out));
+            out->rc = ANT_LUA_ERR_NO_STATE;
+            snprintf(out->result, sizeof(out->result),
+                     "<ui-snapshot-fail truoc read>");
+            ant_log_line("[LUA-UI] %s: khong doc duoc bang dang mo truoc "
+                         "read, dung sach", tag);
+            return NO;
+        }
+        if (ant_snapshot_danger(snap, danger, sizeof(danger))) {
+            BOOL caused = g_actionSinceCleanSnapshot;
+            BOOL clean = ant_lua_escape_danger_ex(tag, caused);
+            if (clean && !caused && attempt == 0) continue;
+            memset(out, 0, sizeof(*out));
+            out->rc = ANT_LUA_ERR_RUNTIME;
+            snprintf(out->result, sizeof(out->result),
+                     "<danger-panel:%s>", danger);
+            return NO;
+        }
+        if (scriptCode) g_actionSinceCleanSnapshot = YES;
+        BOOL ok = ant_lua_exec_ex(tag, snippet, 0, out, scriptCode);
+        if (ant_lua_snapshot(snap, sizeof(snap)) &&
+            ant_snapshot_danger(snap, danger, sizeof(danger))) {
+            BOOL caused = g_actionSinceCleanSnapshot;
+            ant_log_line("[LUA-UI] %s: shop nap %s xuat hien sau read%s",
+                         tag, danger,
+                         caused ? ", dung muc"
+                                : " (co san, dong sach roi doc lai)");
+            BOOL clean = ant_lua_escape_danger_ex(tag, caused);
+            if (clean && !caused && attempt == 0) continue;
+            return NO;
+        }
+        return ok;
     }
-    char snap[1024], danger[160] = {0};
-    if (!ant_lua_snapshot(snap, sizeof(snap))) {
-        memset(out, 0, sizeof(*out));
-        out->rc = ANT_LUA_ERR_NO_STATE;
-        snprintf(out->result, sizeof(out->result),
-                 "<ui-snapshot-fail truoc read>");
-        ant_log_line("[LUA-UI] %s: khong doc duoc bang dang mo truoc "
-                     "read, dung sach", tag);
-        return NO;
-    }
-    if (ant_snapshot_danger(snap, danger, sizeof(danger))) {
-        ant_lua_escape_danger(tag);
-        memset(out, 0, sizeof(*out));
-        out->rc = ANT_LUA_ERR_RUNTIME;
-        snprintf(out->result, sizeof(out->result),
-                 "<danger-panel:%s>", danger);
-        return NO;
-    }
-    BOOL ok = ant_lua_exec_ex(tag, snippet, 0, out, scriptCode);
-    if (ant_lua_snapshot(snap, sizeof(snap)) &&
-        ant_snapshot_danger(snap, danger, sizeof(danger))) {
-        ant_log_line("[LUA-UI] %s: shop nap %s xuat hien sau read, "
-                     "dung muc", tag, danger);
-        ant_lua_escape_danger(tag);
-        return NO;
-    }
-    return ok;
+    return NO;
 }
 static BOOL ant_lua_read(const char *tag, NSString *snippet,
                          AntLuaResult *out) {
@@ -3693,22 +3820,24 @@ static int ant_task_code_for_fail(void) {
 }
 
 static BOOL ant_lua_check_panel(NSString *panel) {
-    AntLuaResult r;
-    if (!ant_lua_read("check-panel", ant_snip_check_panel(panel), &r))
-        return NO;
-    // A paid-shop panel anywhere active means the expected panel is not
-    // safely on top, even if it exists underneath.
-    char danger[160] = {0};
-    if (ant_snapshot_danger(r.result, danger, sizeof(danger))) {
-        if (!g_luaDangerAbort)
+    for (int attempt = 0; attempt < 2; attempt++) {
+        AntLuaResult r;
+        if (!ant_lua_read("check-panel", ant_snip_check_panel(panel), &r))
+            return NO;
+        char danger[160] = {0};
+        if (ant_snapshot_danger(r.result, danger, sizeof(danger))) {
+            BOOL caused = g_actionSinceCleanSnapshot;
             ant_log_line("[LUA-UI] check-panel %s: shop nap %s dang mo, "
                          "khong coi panel duoi la dung UI. %s",
                          [panel UTF8String], danger, r.result);
-        g_luaDangerAbort = YES;
-        return NO;
+            BOOL clean = ant_lua_escape_danger_ex("check-panel", caused);
+            if (clean && !caused && attempt == 0) continue;
+            return NO;
+        }
+        return strstr(r.result, "panel=true") &&
+               strstr(r.result, "active=true");
     }
-    return strstr(r.result, "panel=true") &&
-           strstr(r.result, "active=true");
+    return NO;
 }
 
 // MAIN_CHECK parse: city/menu + blockers (ui/top/scene/tips/effect).
@@ -3724,10 +3853,19 @@ static BOOL ant_lua_main_state(BOOL *city, BOOL *menu,
     if (!ant_lua_result_is(&r, "MAIN_CHECK ")) return NO;
     char danger[160] = {0};
     if (ant_snapshot_danger(r.result, danger, sizeof(danger))) {
-        if (!g_luaDangerAbort)
-            ant_log_line("[LUA-UI] main-check: shop nap %s dang mo. %s",
-                         danger, r.result);
-        g_luaDangerAbort = YES;
+        BOOL caused = g_actionSinceCleanSnapshot;
+        ant_log_line("[LUA-UI] main-check: shop nap %s dang mo. %s",
+                     danger, r.result);
+        BOOL clean = ant_lua_escape_danger_ex("main-check", caused);
+        static int mainStateRetryDepth = 0;
+        if (clean && !caused && mainStateRetryDepth == 0) {
+            mainStateRetryDepth++;
+            BOOL retry = ant_lua_main_state(city, menu, blockers,
+                                            blockersSize, uiList, uiSize);
+            mainStateRetryDepth--;
+            return retry;
+        }
+        return NO;
     }
     NSString *text = NSSTR(r.result);
     for (NSString *tok in [text componentsSeparatedByString:@" "]) {
@@ -3773,8 +3911,10 @@ static BOOL ant_lua_dismiss_popups_ex(BOOL keepTaskPanel, int maxRounds,
         char snap[1024], danger[160] = {0};
         if (ant_lua_snapshot(snap, sizeof(snap)) &&
             ant_snapshot_danger(snap, danger, sizeof(danger))) {
-            ant_lua_escape_danger("dismiss-popups");
-            return NO;
+            BOOL caused = g_actionSinceCleanSnapshot;
+            if (!ant_lua_escape_danger_ex("dismiss-popups", caused) ||
+                caused)
+                return NO;
         }
     }
     if (g_luaDangerAbort) return NO;
@@ -3857,7 +3997,7 @@ static BOOL ant_lua_dismiss_popups(BOOL keepTaskPanel, int maxRounds,
 // popup thuong -> dismiss X -> kiem lai; shop nap/bang la con lai ->
 // Back/dung sach, log actual vs expected.
 static BOOL ant_lua_expect_panel(NSString *panel, const char *label) {
-    for (int attempt = 0; attempt < 2; attempt++) {
+    for (int attempt = 0; attempt < 3; attempt++) {
         char snap[1024], danger[160] = {0}, extra[512] = {0};
         if (!ant_lua_snapshot(snap, sizeof(snap))) {
             ant_log_line("[LUA-UI] %s: khong doc duoc bang dang mo, "
@@ -3866,14 +4006,16 @@ static BOOL ant_lua_expect_panel(NSString *panel, const char *label) {
             return NO;
         }
         if (ant_snapshot_danger(snap, danger, sizeof(danger))) {
-            ant_lua_escape_danger(label);
+            BOOL caused = g_actionSinceCleanSnapshot;
+            BOOL clean = ant_lua_escape_danger_ex(label, caused);
+            if (clean && !caused) continue;
             return NO;
         }
         BOOL has = ant_snapshot_has_panel(snap, [panel UTF8String]);
         BOOL hasExtra = ant_snapshot_extra_panels(
             snap, [panel UTF8String], extra, sizeof(extra));
         if (has && !hasExtra) return YES;
-        if (attempt == 0) {
+        if (attempt < 2) {
             ant_lua_dismiss_popups_ex(YES, 2, 150, panel);
             if (g_luaDangerAbort) return NO;
             continue;
@@ -3992,16 +4134,19 @@ static BOOL ant_lua_back_to_main(void) {
     return clean;
 }
 
-// Main-screen gate dau muc: shop nap xuat hien o gate = dung muc, ke
-// ca khi Back ve main thanh cong.
+// Main-screen gate dau muc: shop co san truoc muc thi Back/X dong
+// sach roi tiep tuc; shop do an/require mo thi dung muc + canary fail.
 static BOOL ant_lua_main_gate(const char *label) {
     char snap[1024], danger[160] = {0};
     if (ant_lua_snapshot(snap, sizeof(snap))) {
         if (ant_snapshot_danger(snap, danger, sizeof(danger))) {
-            ant_lua_escape_danger(label);
-            return NO;
-        }
-        if (ant_snapshot_is_main_clean(snap)) return YES;
+            BOOL caused = g_actionSinceCleanSnapshot;
+            BOOL clean = ant_lua_escape_danger_ex(label, caused);
+            if (!clean || caused) return NO;
+            if (ant_lua_snapshot(snap, sizeof(snap)) &&
+                ant_snapshot_is_main_clean(snap))
+                return YES;
+        } else if (ant_snapshot_is_main_clean(snap)) return YES;
     }
     ant_log_line("[LUA-UI] %s: chua o man hinh chinh sach, Back ve truoc",
                  label);
@@ -4420,6 +4565,7 @@ done:
         if (kc1 >= 0 && kc1 < kc0) {
             ant_log_line("[LUA-UI] KIM CUONG GIAM %lld->%lld o claim cuoi "
                          "luot, dung ca luot", kc0, kc1);
+            ant_canary_fail("kim cuong giam o claim cuoi luot dau");
             g_autoStop = YES;
         }
     }
@@ -5936,10 +6082,12 @@ static BOOL ant_require_endpoint(NSString *endpoint, NSDictionary *args,
             return NO;
         }
         if (ant_snapshot_danger(snap, danger, sizeof(danger))) {
-            ant_lua_escape_danger("require");
-            return NO;
+            BOOL caused = g_actionSinceCleanSnapshot;
+            BOOL clean = ant_lua_escape_danger_ex("require", caused);
+            if (!clean || caused) return NO;
         }
     }
+    g_actionSinceCleanSnapshot = YES;
     AntLuaResult r;
     BOOL ok = ant_lua_exec("require", code, 0, &r) &&
               strstr(r.result, "REQUIRE ok=true") != NULL;
@@ -5949,7 +6097,7 @@ static BOOL ant_require_endpoint(NSString *endpoint, NSDictionary *args,
     if (g_guardWindow) {
         if (ant_lua_snapshot(snap, sizeof(snap)) &&
             ant_snapshot_danger(snap, danger, sizeof(danger))) {
-            ant_lua_escape_danger("require");
+            ant_lua_escape_danger_ex("require", YES);
             return NO;
         }
         ant_guard_crystal_check("require");
@@ -6618,10 +6766,45 @@ static int ant_run_item_guarded(NSString *itemId, int tid, int remaining,
                  "%lld, playerId %s", [itemId UTF8String],
                  task ? "script" : "nhung", kc0,
                  g_playerId[0] ? g_playerId : "?");
-    int code = task
-        ? ant_run_script_task(itemId, tid, remaining, progressBefore)
-        : (cap->dailyFn ? cap->dailyFn(remaining, progressBefore)
+    int code;
+    {
+        // Preflight before the task itself: close a pre-existing
+        // paid-shop overlay (GiftWin) with Back/X, never buy. Clean
+        // handling proceeds and does not fail canary. A shop caused
+        // by an earlier press/require, or one that cannot be closed,
+        // stops this item before any new press.
+        char snap[1024], danger[160] = {0};
+        if (!ant_lua_snapshot(snap, sizeof(snap))) {
+            ant_log_line("[LUA-UI] %s preflight: khong doc duoc UI, "
+                         "khong chay muc", [itemId UTF8String]);
+            code = ANT_TASK_NOT_READY;
+        } else if (ant_snapshot_danger(snap, danger, sizeof(danger))) {
+            BOOL caused = g_actionSinceCleanSnapshot;
+            BOOL clean = ant_lua_escape_danger_ex(
+                [[NSString stringWithFormat:@"preflight-%@",
+                    itemId] UTF8String], caused);
+            if (clean && !caused) {
+                ant_log_line("[LUA-UI] %s preflight: shop co san %s "
+                             "da dong sach, chay tiep",
+                             [itemId UTF8String], danger);
+                code = task
+                    ? ant_run_script_task(itemId, tid, remaining,
+                                          progressBefore)
+                    : (cap->dailyFn
+                        ? cap->dailyFn(remaining, progressBefore)
                         : cap->otherFn());
+            } else {
+                code = ANT_TASK_DANGER;
+            }
+        } else {
+            code = task
+                ? ant_run_script_task(itemId, tid, remaining,
+                                      progressBefore)
+                : (cap->dailyFn
+                    ? cap->dailyFn(remaining, progressBefore)
+                    : cap->otherFn());
+        }
+    }
     g_luaItemDeadline = 0;
     long long kc1 = ant_lua_crystal();
     g_guardWindow = NO;
@@ -6638,12 +6821,15 @@ static int ant_run_item_guarded(NSString *itemId, int tid, int remaining,
         ant_log_line("[GUARD] KIM CUONG GIAM/vi pham %lld->%lld o muc "
                      "%s, dung ca luot", kc0, kc1,
                      [itemId UTF8String]);
-        if (g_canaryRun) g_canaryFailed = YES;
+        ant_canary_fail("kim cuong giam/vi pham TX o luot dau");
         g_autoStop = YES;
         ant_lua_cancel_pending();
         return ANT_TASK_PARTIAL;
     }
-    if (g_luaDangerAbort && g_canaryRun) g_canaryFailed = YES;
+    // No blanket canary fail for dangerAbort: pre-existing shop,
+    // wrong UI, or unclosed overlay stop the item only. Rollback is
+    // reserved for press/require-caused shop, KC drop, TX violation,
+    // script load/runtime error, or crash (marker on next launch).
     g_guardKcBaseline = -1;
     return code;
 }
@@ -7251,9 +7437,15 @@ static void ant_run_selected(NSArray *dailyIds, NSArray *otherIds,
     g_canaryRun = runScriptVersion > 0 &&
         runScriptVersion != ant_script_canary_ok_version();
     g_canaryFailed = NO;
-    if (g_canaryRun)
+    g_canaryFailureReason[0] = 0;
+    g_actionSinceCleanSnapshot = NO;
+    if (g_canaryRun) {
+        [[NSString stringWithFormat:@"%d", runScriptVersion]
+            writeToFile:ant_script_path(@"script_canary_running.txt")
+             atomically:YES encoding:NSUTF8StringEncoding error:nil];
         ant_log_line("[SCRIPT] luot canary dau tien cua script v%d",
                      runScriptVersion);
+    }
     ant_log_line("[AUTO] Lua-only: NV ngay x%lu, NV khac x%lu, "
                  "su kien x%lu (script v%d)",
                  (unsigned long)[dailyIds count],
@@ -7263,6 +7455,8 @@ static void ant_run_selected(NSArray *dailyIds, NSArray *otherIds,
     if (!g_autoStop) ant_lua_runner_selftest();
     if (!g_luaRunnerReady) {
         ant_log_line("[AUTO] probe Lua loi, khong chay (khong socket)");
+        [[NSFileManager defaultManager] removeItemAtPath:
+            ant_script_path(@"script_canary_running.txt") error:nil];
         g_canaryRun = NO;
         return;
     }
@@ -7304,7 +7498,9 @@ static void ant_run_selected(NSArray *dailyIds, NSArray *otherIds,
     if (g_canaryRun) {
         if (g_canaryFailed) {
             ant_script_mark_bad(runScriptVersion,
-                                "danger/KC giam/vi pham TX o luot dau");
+                                g_canaryFailureReason[0]
+                                    ? g_canaryFailureReason
+                                    : "loi that o luot dau");
         } else {
             [[NSString stringWithFormat:@"%d", runScriptVersion]
                 writeToFile:ant_script_path(@"script_canary_ok.txt")
@@ -7314,6 +7510,8 @@ static void ant_run_selected(NSArray *dailyIds, NSArray *otherIds,
                          runScriptVersion);
         }
     }
+    [[NSFileManager defaultManager] removeItemAtPath:
+        ant_script_path(@"script_canary_running.txt") error:nil];
     g_canaryRun = NO;
     ant_log_ship_kick();
 }
