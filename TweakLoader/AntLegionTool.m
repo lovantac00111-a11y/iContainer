@@ -57,6 +57,7 @@ static int g_castleLevel = -1, g_dailyScore = -1;
 static BOOL g_liveValid = NO;
 static char g_liveError[256] = "chưa đọc live";
 static long long g_liveReadAt = 0;
+static char g_liveSource[32] = "";
 static volatile BOOL g_luaDangerAbort = NO;
 static void ant_ui_log_push(const char *msg);
 static BOOL ant_blocked_send(int dest, int cmd);
@@ -350,10 +351,15 @@ static int g_txSource[MAX_FD];
 static int g_rxSource[MAX_FD];
 
 static int peer_port(int fd) {
-    struct sockaddr_in addr; socklen_t len = sizeof(addr);
+    struct sockaddr_storage addr; socklen_t len = sizeof(addr);
     if (getpeername(fd, (struct sockaddr *)&addr, &len) != 0) return -1;
-    if (addr.sin_family != 2) return -1; // AF_INET
-    return (addr.sin_port >> 8) | ((addr.sin_port & 0xff) << 8);
+    unsigned short port = 0;
+    if (addr.ss_family == 2)        // AF_INET
+        port = ((struct sockaddr_in *)&addr)->sin_port;
+    else if (addr.ss_family == 30)  // AF_INET6 (iOS)
+        port = ((struct sockaddr_in6 *)&addr)->sin6_port;
+    else return -1;
+    return (port >> 8) | ((port & 0xff) << 8);
 }
 
 static int ant_feed_tx(int fd, const void *buf, size_t n, int source) {
@@ -439,13 +445,21 @@ static long hook_recvmsg(int fd, struct msghdr *msg, int flags) {
 }
 static int hook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
     int r = orig_connect(fd, addr, len);
-    if (addr && addr->sa_family == 2) {
+    if (addr && (addr->sa_family == 2 || addr->sa_family == 30)) {
         const struct sockaddr_in *in = (const struct sockaddr_in *)addr;
-        int port = (in->sin_port >> 8) | ((in->sin_port & 0xff) << 8);
+        unsigned short rawPort = addr->sa_family == 2
+            ? in->sin_port
+            : ((const struct sockaddr_in6 *)addr)->sin6_port;
+        int port = (rawPort >> 8) | ((rawPort & 0xff) << 8);
         if (port == 8085) { g_gameFd = fd; g_luaCacheStale = YES; }
         if (port == 8085 && g_logPath[0]) {
             char ip[64] = {0};
-            inet_ntop(2, &in->sin_addr, ip, sizeof(ip));
+            if (addr->sa_family == 2)
+                inet_ntop(2, &in->sin_addr, ip, sizeof(ip));
+            else
+                inet_ntop(30,
+                          &((const struct sockaddr_in6 *)addr)->sin6_addr,
+                          ip, sizeof(ip));
             os_unfair_lock_lock(&g_lock);
             FILE *f = fopen(g_logPath, "a");
             if (f) { fprintf(f, "CONNECT %s:8085 rc=%d\n", ip, r); fclose(f); }
@@ -1408,15 +1422,102 @@ static int task_goal(int taskId) {
     }
 }
 
+
+// Doc live bang Lua khi socket chua bat duoc fd (hook gan sau dang
+// nhap, chua co traffic 8085): gui (102,1) qua duong game
+// (ActiverewardSend.RequireQuery, nhu PC read_daily_state) roi doc
+// model ActiveRewardData + PlayerData. Worker thread only.
+static BOOL ant_lua_daily_state(int *score, int *castle,
+                                int status[64], int progress[64]) {
+    AntLuaResult r;
+    static NSString *const kSend =
+        @"if ActiverewardSend and ActiverewardSend.RequireQuery then "
+        @"local ok,err=pcall(function() ActiverewardSend.RequireQuery() end) "
+        @"return 'SEND ok='..tostring(ok)..' err='..tostring(err) end "
+        @"return 'SEND no-fn'";
+    if (ant_lua_exec("live-send", kSend, 0, &r))
+        ant_log_line("[AUTO] doc live Lua gui (102,1): %s", r.result);
+    else
+        ant_log_line("[AUTO] doc live Lua gui (102,1) loi: %s", r.result);
+    usleep(1200000);
+    static NSString *const kRead =
+        @"local d=ActiveRewardData and ActiveRewardData.ActiveRewardDto "
+        @"local acc='-' local ok,v=pcall(function() return PlayerData:GetPlayerId() end) "
+        @"if ok and v then acc=tostring(v) end "
+        @"if acc=='-' and PlayerData and PlayerData.playerId then acc=tostring(PlayerData.playerId) end "
+        @"local kc='-' local ok2,v2=pcall(function() return PlayerData:GetCrystal() end) "
+        @"if ok2 and v2 then kc=tostring(v2) end "
+        @"local castle=d and tonumber(d.castleLevel) or -1 "
+        @"if castle<0 then local ok3,v3=pcall(function() return BuildingData:GetBuildLevelForId(1001) end) "
+        @"if ok3 and v3 then castle=tonumber(v3) or -1 end end "
+        @"local out={'LIVE acc='..acc..' castle='..castle..' score='..tostring(d and d.score or -1)..' kc='..kc..' tasks='} "
+        @"local tl=ActiveRewardData and ActiveRewardData.TaskList local n=0 "
+        @"if tl then n=tonumber(tl.length) or #tl end "
+        @"for i=0,n-1 do local t=(tl.GetItem and tl:GetItem(i)) or tl[i+1] "
+        @"if t and t.taskId then local prog=0 "
+        @"if t.taskContent then prog=tonumber(string.match(tostring(t.taskContent),'\"value\"%s*:%s*(%d+)')) or 0 end "
+        @"out[#out+1]=tostring(t.taskId)..':'..tostring(t.taskStatus)..':'..prog..',' end end "
+        @"return table.concat(out)";
+    if (!ant_lua_exec("live-read", kRead, 0, &r)) {
+        ant_log_line("[AUTO] doc live Lua that bai rc=%d: %s", r.rc, r.result);
+        return NO;
+    }
+    char acc[64] = {0};
+    int sc = -1, ca = -1;
+    long long kc = -1;
+    const char *a = strstr(r.result, "acc=");
+    if (a) sscanf(a + 4, "%63s", acc);
+    const char *c = strstr(r.result, "castle=");
+    if (c) ca = atoi(c + 7);
+    const char *q = strstr(r.result, "score=");
+    if (q) sc = atoi(q + 6);
+    const char *k = strstr(r.result, "kc=");
+    if (k) kc = strtoll(k + 3, NULL, 10);
+    if (strlen(acc) <= 6 || ca < 0 || sc < 0) {
+        ant_log_line("[AUTO] doc live Lua thieu du lieu: %s", r.result);
+        return NO;
+    }
+    snprintf(g_playerId, sizeof(g_playerId), "%s", acc);
+    if (kc >= 0) g_crystalBalance = kc;
+    *score = sc; *castle = ca;
+    for (int i = 0; i < 64; i++) { status[i] = -1; progress[i] = 0; }
+    const char *t = strstr(r.result, "tasks=");
+    if (t) {
+        t += 6;
+        while (*t) {
+            int tid, st, pr, used = 0;
+            if (sscanf(t, "%d:%d:%d,%n", &tid, &st, &pr, &used) == 3 &&
+                used > 0) {
+                if (tid >= 0 && tid < 64) {
+                    status[tid] = st; progress[tid] = pr;
+                }
+                t += used;
+            } else break;
+        }
+    }
+    g_dailyScore = sc; g_castleLevel = ca;
+    g_liveValid = YES;
+    g_liveReadAt = (long long)time(NULL);
+    snprintf(g_liveSource, sizeof(g_liveSource), "Lua");
+    snprintf(g_liveError, sizeof(g_liveError), "%s", "");
+    ant_log_line("[AUTO] doc live bang Lua OK: acc=%s thanh lv%d diem %d kc=%lld",
+                 g_playerId, ca, sc, kc);
+    return YES;
+}
+
 // Parse (102,1) into score/castle + per-task status/progress arrays (id<64).
 static BOOL ant_daily_state_timeout(int *score, int *castle,
                                     int status[64], int progress[64],
                                     int secs) {
-    id resp = ant_query_timeout(102, 1, "{}", secs);
+    id resp = (g_gameFd >= 0) ? ant_query_timeout(102, 1, "{}", secs) : nil;
     if (!resp) {
+        ant_log_line("[AUTO] (102,1) socket %s, thu doc bang Lua",
+                     g_gameFd >= 0 ? "khong phan hoi" : "chua thay fd");
+        if (ant_lua_daily_state(score, castle, status, progress))
+            return YES;
         snprintf(g_liveError, sizeof(g_liveError),
-                 "không nhận phản hồi (102,1) sau %ds (socket=%s TX=%ld RX=%ld)",
-                 secs, g_gameFd >= 0 ? "đã thấy" : "chưa thấy",
+                 "socket %s (TX=%ld RX=%ld), Lua cũng không đọc được acc/thành/điểm",
+                 g_gameFd >= 0 ? "không phản hồi (102,1)" : "chưa thấy fd 8085",
                  g_txCount, g_rxCount);
         return NO;
     }
@@ -1439,6 +1540,7 @@ static BOOL ant_daily_state_timeout(int *score, int *castle,
     g_castleLevel = *castle;
     g_liveValid = YES;
     g_liveReadAt = (long long)time(NULL);
+    snprintf(g_liveSource, sizeof(g_liveSource), "socket");
     snprintf(g_liveError, sizeof(g_liveError), "%s", "");
     id dtos = dict_get(resp, "taskDtos");
     if (!dtos) dtos = dict_get(content, "taskDtos");
@@ -3549,11 +3651,21 @@ static NSString *ant_snip_pub_draw(int way, BOOL free, long long ticket) {
         @"or 0; local _once_id = _hp.drawOnceLo and tonumber(_hp.drawOnceLo.id) or 0; local _cost_id = _hp.costOnceLo and tonumber(_hp.costOnceLo.id) or 0; local _cost_n = "
         @"_hp.costOnceLo and math.abs(tonumber(_hp.costOnceLo.count) or 0) or 0; if _free_want then if not _free or _free_id ~= _way then return 'PUB_DRAW not-free way=' .. _way .. "
         @"' free=' .. tostring(_free) .. ' freeId=' .. _free_id .. ' onceId=' .. _once_id end else if _free or _once_id ~= _way or _cost_id ~= _ticket or _cost_n ~= 1 then return "
-        @"'PUB_DRAW cost-mismatch way=' .. _way .. ' free=' .. tostring(_free) .. ' onceId=' .. _once_id .. ' costId=' .. _cost_id .. ' costN=' .. _cost_n end; end; local _btn = "
+        @"'PUB_DRAW cost-mismatch way=' .. _way .. ' free=' .. tostring(_free) .. ' freeId=' .. _free_id .. ' onceId=' .. _once_id .. ' costId=' .. _cost_id .. ' costN=' .. _cost_n .. ' ticketWant=' .. _ticket end; end; local _btn = "
         @"_hp.BtnOnce; if _btn == nil or not _btn.activeInHierarchy then return 'PUB_DRAW no-btn' end; local _ok, _err = pcall(function() _btn:SendMessage('OnClick') end); if not "
         @"_ok then return 'PUB_DRAW fail err=' .. tostring(_err) end; return 'PUB_DRAW ok way=' .. _way .. ' free=' .. tostring(_free) .. ' costId=' .. _cost_id .. ' via=BtnOnce'",
-        way, ticket, free ? @"true" : @"false"];
+        way, free ? @"true" : @"false", ticket];
 }
+
+// Chi doc trang thai bang ap trung: pool dang chon, luot mien phi/chi
+// phi hien thi. Log truoc moi lan an de doi chieu PC.
+static NSString *const kSnipPubInfo =
+    @"local _w = GameObject.Find('UI Root/Layer_UI/PubMainView(Clone)'); if _w == nil or not _w.activeInHierarchy then return 'PUB_INFO no-win' end; local "
+    @"_c = _w:GetComponent(LuaWindows); local _win = _c and _c._luaInstance or nil; if _win == nil then local _li = _w:GetComponent(LuaItems); _win = _li and _li.luaTable or "
+    @"nil end; if _win == nil or _win.heroPanel == nil then return 'PUB_INFO no-panel' end; local _hp = _win.heroPanel; local _cur = _hp.CurrentPoolLo; local _free = "
+    @"_hp.FreeLabel ~= nil and _hp.FreeLabel.gameObject.activeInHierarchy == true; return 'PUB_INFO pool=' .. tostring(_cur and _cur.id) .. ' free=' .. tostring(_free) .. "
+    @"' freeId=' .. tostring(_hp.freeDrawLo and _hp.freeDrawLo.id) .. ' onceId=' .. tostring(_hp.drawOnceLo and _hp.drawOnceLo.id) .. ' costId=' .. "
+    @"tostring(_hp.costOnceLo and _hp.costOnceLo.id) .. ' costN=' .. tostring(_hp.costOnceLo and _hp.costOnceLo.count)";
 
 static NSString *ant_snip_quiz_select(int answer) {
     return [NSString stringWithFormat:
@@ -4884,6 +4996,18 @@ static int run_daily10_lua(int remaining, int progressBefore) {
         pubMap = dict_get(content, "pubInfoMap");
         if (!pubMap) pubMap = dict_get(info, "pubInfoMap");
     }
+    if ([pubMap isKindOfClass:[NSDictionary class]]) {
+        for (int pool = 1; pool <= 4; pool++) {
+            char key[8]; snprintf(key, sizeof(key), "%d", pool);
+            id pinfo = dict_get(pubMap, key);
+            if ([pinfo isKindOfClass:[NSDictionary class]])
+                ant_log_line("[LUA-UI] NV10 pool %d: freeCount=%d",
+                             pool, dict_int(pinfo, "freeCount", -1));
+        }
+    } else {
+        ant_log_line("[LUA-UI] NV10 khong doc duoc pubInfoMap (1002,3), "
+                     "dua vao FreeLabel tren bang de quyet mien phi");
+    }
     if (!ant_lua_main_gate("NV10")) return ant_task_code_for_fail();
     int open = ant_lua_open_building(5008, NO, @"PubMainView(Clone)");
     if (open != ANT_TASK_OK) return open;
@@ -4947,6 +5071,12 @@ static int run_daily10_lua(int remaining, int progressBefore) {
                 continue;
             }
             if (!ant_lua_wait_ms(400)) return ANT_TASK_STOPPED;
+            {
+                AntLuaResult ir;
+                if (ant_lua_read("pub-info", kSnipPubInfo, &ir))
+                    ant_log_line("[LUA-UI] NV10 way %d (%s) truoc khi an: %s",
+                                 way, freeWay ? "mien phi" : "ve", ir.result);
+            }
             if (!ant_lua_expect_panel(@"PubMainView(Clone)",
                                       "truoc khi an BtnOnce")) {
                 return ant_lua_finish_item(ANT_TASK_PARTIAL, "NV10");
@@ -5004,7 +5134,13 @@ static int run_daily10_lua(int remaining, int progressBefore) {
     }
     ant_log_line("[LUA-UI] NV10 ap duoc %d/%d (mien phi truoc, ve sau, "
                  "khong mua ve)", done, remaining);
-    return ant_lua_finish_item(ANT_TASK_OK, "NV10");
+    if (done < remaining)
+        ant_log_line("[LUA-UI] NV10 het luot mien phi/ve dung duoc "
+                     "(con thieu %d), dung sach khong dung kim cuong",
+                     remaining - done);
+    return ant_lua_finish_item(done >= remaining ? ANT_TASK_OK
+                                                  : ANT_TASK_PARTIAL,
+                               "NV10");
 }
 
 static int run_daily35_lua(int remaining, int progressBefore) {
@@ -7282,12 +7418,12 @@ static BOOL ant_refresh_live(void) {
     g_liveValid = NO;
     g_dailyRead = NO;
     g_otherRead = NO;
-    if (g_gameFd < 0) {
-        snprintf(g_liveError, sizeof(g_liveError),
-                 "chưa thấy socket game 8085 (vào thành rồi bấm Đọc lại)");
-        ant_log_line("[AUTO] doc live loi: %s", g_liveError);
-        return NO;
-    }
+    // Hook gan sau dang nhap: fd chi xuat hien khi co traffic 8085
+    // (heartbeat). Cho toi 8s thay vi bao loi ngay luc mo panel;
+    // het cho ma chua thay thi doc bang Lua o ant_daily_state_timeout.
+    for (int i = 0; i < 40 && g_gameFd < 0; i++) usleep(200000);
+    ant_log_line("[AUTO] doc live: socket fd=%d TX=%ld RX=%ld",
+                 g_gameFd, g_txCount, g_rxCount);
     int score = -1, castle = -1, status[64], progress[64];
     BOOL dailyOk = NO;
     for (int attempt = 1; attempt <= 3 && !dailyOk; attempt++) {
@@ -7310,6 +7446,15 @@ static BOOL ant_refresh_live(void) {
     memcpy(g_dailyStatus, status, sizeof(status));
     memcpy(g_dailyProgress, progress, sizeof(progress));
     g_dailyRead = YES;
+    if (g_gameFd < 0) {
+        // Lua-only: identity + NV ngay da doc duoc, khong khoa panel.
+        // Gate NV khac/su kien chua xac dinh, kiem tra lai khi chay.
+        g_otherRead = YES;
+        ant_log_line("[AUTO] doc live OK bang Lua (chua thay socket): "
+                     "acc=%s thanh lv%d diem %d", g_playerId,
+                     g_castleLevel, g_dailyScore);
+        return g_liveValid;
+    }
     // other-tab gates + unlock buildings
     NSMutableArray *dests = [NSMutableArray array];
     for (unsigned i = 0; i < ANT_OTHER_COUNT; i++)
@@ -7327,7 +7472,8 @@ static BOOL ant_refresh_live(void) {
     }
     g_otherRead = YES;
     ant_event_scan();
-    ant_log_line("[AUTO] doc live OK: acc=%s thanh lv%d diem %d",
+    ant_log_line("[AUTO] doc live OK (%s): acc=%s thanh lv%d diem %d",
+                 g_liveSource,
                  g_playerId, g_castleLevel, g_dailyScore);
     return g_liveValid;
 }
@@ -7708,8 +7854,8 @@ static void ant_delayed_init(void);
     if (!_status) return;
     NSString *acc = g_playerId[0] ? NSSTR(g_playerId) : @"chưa đọc được";
     NSString *liveLine = g_liveValid
-        ? [NSString stringWithFormat:@"Live: OK acc %@ thành lv%d điểm %d",
-           acc, g_castleLevel, g_dailyScore]
+        ? [NSString stringWithFormat:@"Live: OK (%s) acc %@ thành lv%d điểm %d",
+           g_liveSource[0] ? g_liveSource : "?", acc, g_castleLevel, g_dailyScore]
         : [NSString stringWithFormat:@"Live: CHƯA ĐỌC ĐƯỢC — %@",
            NSSTR(g_liveError)];
     [_status setText:[NSString stringWithFormat:
