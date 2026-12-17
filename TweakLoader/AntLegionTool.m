@@ -31,6 +31,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 
 #define NSSTR(s) [NSString stringWithUTF8String:(s)]
 
@@ -67,7 +68,7 @@ static void ant_log_line(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
-    NSLog(NSSTR("[AntTweak] %s"), msg);
+    NSLog(@"[AntTweak] %@", NSSTR(msg));
     ant_ui_log_push(msg);
     if (!g_logPath[0]) return;
     os_unfair_lock_lock(&g_lock);
@@ -351,6 +352,80 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
     return r;
 }
 
+
+// ---- Lua bridge step 1 (read-only probe) ----
+// Tim Lua found lua_* symbols exported in the game image. Rebind
+// _lua_pcall like the socket functions; when the user taps Thu Lua, the
+// next game lua_pcall runs one read-only snippet on the game's own Lua
+// thread/state (type() checks only: no window, no command, no state
+// change), preserving the stack with gettop/settop.
+typedef int (*AntLuaPcall)(void *L, int nargs, int nresults, int errfunc);
+typedef int (*AntLuaLoadString)(void *L, const char *str);
+typedef int (*AntLuaGetTop)(void *L);
+typedef void (*AntLuaSetTop)(void *L, int idx);
+typedef const char *(*AntLuaToLString)(void *L, int idx, size_t *len);
+static AntLuaPcall orig_lua_pcall = NULL;
+static AntLuaLoadString fn_luaL_loadstring = NULL;
+static AntLuaGetTop fn_lua_gettop = NULL;
+static AntLuaSetTop fn_lua_settop = NULL;
+static AntLuaToLString fn_lua_tolstring = NULL;
+static atomic_int g_luaPending = 0;
+static atomic_int g_luaRunning = 0;
+static long g_luaPcallSeen = 0;
+
+static BOOL ant_lua_resolve(void) {
+    if (!orig_lua_pcall)
+        orig_lua_pcall = (AntLuaPcall)dlsym(RTLD_DEFAULT, "lua_pcall");
+    if (!fn_luaL_loadstring)
+        fn_luaL_loadstring = (AntLuaLoadString)dlsym(RTLD_DEFAULT, "luaL_loadstring");
+    if (!fn_lua_gettop)
+        fn_lua_gettop = (AntLuaGetTop)dlsym(RTLD_DEFAULT, "lua_gettop");
+    if (!fn_lua_settop)
+        fn_lua_settop = (AntLuaSetTop)dlsym(RTLD_DEFAULT, "lua_settop");
+    if (!fn_lua_tolstring)
+        fn_lua_tolstring = (AntLuaToLString)dlsym(RTLD_DEFAULT, "lua_tolstring");
+    return orig_lua_pcall && fn_luaL_loadstring && fn_lua_gettop &&
+           fn_lua_settop && fn_lua_tolstring;
+}
+
+static void ant_run_lua_probe(void *L) {
+    static const char *snippet =
+        "return tostring(_VERSION)"
+        "..\" Wins=\"..type(WinsManager)"
+        "..\"/\"..(type(WinsManager)==\"table\" and type(WinsManager.instance) or \"-\")"
+        "..\" GameLuaMain=\"..type(GameLuaMain)"
+        "..\" PlayerData=\"..type(PlayerData)";
+    if (!ant_lua_resolve()) {
+        ant_log_line("[LUA] Thu Lua: thieu symbol lua_* (xem Tim Lua)");
+        return;
+    }
+    int top = fn_lua_gettop(L);
+    int rc = fn_luaL_loadstring(L, snippet);
+    if (rc == 0) rc = orig_lua_pcall(L, 0, 1, 0);
+    const char *text = fn_lua_tolstring(L, -1, NULL);
+    if (rc == 0)
+        ant_log_line("[LUA] Thu Lua OK: %s", text ? text : "(khong co ket qua)");
+    else
+        ant_log_line("[LUA] Thu Lua loi rc=%d: %s", rc,
+                     text ? text : "(khong co thong bao)");
+    fn_lua_settop(L, top);
+}
+
+static int hook_lua_pcall(void *L, int nargs, int nresults, int errfunc) {
+    if (!orig_lua_pcall) return 1;
+    int r = orig_lua_pcall(L, nargs, nresults, errfunc);
+    g_luaPcallSeen++;
+    // Fast path above; only the tap-queued probe runs, once, after the
+    // game's own call returns, with the stack restored afterwards.
+    if (atomic_load(&g_luaPending) &&
+        atomic_exchange(&g_luaPending, 0) == 1 &&
+        atomic_exchange(&g_luaRunning, 1) == 0) {
+        ant_run_lua_probe(L);
+        atomic_store(&g_luaRunning, 0);
+    }
+    return r;
+}
+
 // ---- fishhook-style rebinding (no inline patching) ----
 // MSHookFunction(send) returned orig NULL live and the game exited, so we
 // never patch libSystem code. Instead rewrite the _send/_recv/_connect
@@ -367,8 +442,8 @@ typedef struct {
     int count;          // pointers rewritten
 } AntRebind;
 
-static AntRebind g_rebinds[8];
-#define ANT_REBIND_COUNT 8
+static AntRebind g_rebinds[9];
+#define ANT_REBIND_COUNT 9
 static BOOL g_rebindCallbackRegistered = NO;
 
 static BOOL ant_image_is_guest(const char *path, const void *header) {
@@ -508,6 +583,11 @@ static void ant_install_hooks(void) {
     g_rebinds[5] = (AntRebind){"_read", (void *)hook_read, 0};
     g_rebinds[6] = (AntRebind){"_recvmsg", (void *)hook_recvmsg, 0};
     g_rebinds[7] = (AntRebind){"_connect", (void *)hook_connect, 0};
+    // Lua bridge: only rebind _lua_pcall when the real function resolved,
+    // so the hook can always call through to it.
+    ant_lua_resolve();
+    g_rebinds[8] = (AntRebind){orig_lua_pcall ? "_lua_pcall" : "_lua_pcall_absent",
+                               (void *)hook_lua_pcall, 0};
     ant_hook_step("dang rebind symbol pointer trong image game...");
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
@@ -529,11 +609,12 @@ static void ant_install_hooks(void) {
         _dyld_register_func_for_add_image(ant_rebind_new_image);
     }
     ant_hook_step("da gan (send:%d sendto:%d write:%d recv:%d "
-                  "recvfrom:%d read:%d recvmsg:%d connect:%d)",
+                  "recvfrom:%d read:%d recvmsg:%d connect:%d lua_pcall:%d)",
                   g_rebinds[0].count, g_rebinds[1].count,
                   g_rebinds[2].count, g_rebinds[3].count,
                   g_rebinds[4].count, g_rebinds[5].count,
-                  g_rebinds[6].count, g_rebinds[7].count);
+                  g_rebinds[6].count, g_rebinds[7].count,
+                  g_rebinds[8].count);
 }
 
 // ---- auto daily-task engine (socket injection into the game connection) ----
@@ -3877,6 +3958,11 @@ static NSString *ant_lua_diagnostic(void) {
         "lua_tolstring","luaL_newstate","lua_pushstring","lua_tostring",
         "il2cpp_domain_get","il2cpp_thread_attach"
     };
+    int foundCount = 0;
+    for (unsigned i = 0; i < sizeof(symbols)/sizeof(symbols[0]); i++)
+        if (dlsym(RTLD_DEFAULT, symbols[i])) foundCount++;
+    [report appendFormat:@"FOUND %d/%u symbol (RTLD_DEFAULT)\n",
+        foundCount, (unsigned)(sizeof(symbols)/sizeof(symbols[0]))];
     [report appendString:@"-- dlsym RTLD_DEFAULT --\n"];
     for (unsigned i = 0; i < sizeof(symbols)/sizeof(symbols[0]); i++) {
         dlerror();
@@ -4063,7 +4149,7 @@ static NSMutableArray *build_daily_rows(void) {
     for (unsigned i = 0; i < ANT_DAILY_COUNT; i++) {
         const AntDailyDef *def = &kDaily[i];
         NSString *itemId = [NSString stringWithFormat:@"daily_%d", def->tid];
-        NSString *name = [NSString stringWithFormat:@"NV%d · %s", def->tid, def->name];
+        NSString *name = [NSString stringWithFormat:@"NV%d · %@", def->tid, NSSTR(def->name)];
         NSString *detail;
         BOOL locked = NO;
         NSString *reason = @"";
@@ -4073,7 +4159,7 @@ static NSMutableArray *build_daily_rows(void) {
             detail = reason;
         } else if (!g_dailyRead) {
             detail = @"Chưa đọc được trạng thái live";
-            if (def->note[0]) detail = [NSString stringWithFormat:@"%@ · %s", detail, def->note];
+            if (def->note[0]) detail = [NSString stringWithFormat:@"%@ · %@", detail, NSSTR(def->note)];
         } else if (g_dailyStatus[def->tid] < 0) {
             locked = YES; reason = @"Chức năng chưa mở";
             detail = [NSString stringWithFormat:@"Chức năng chưa mở (cần thành lv%d)", def->castle];
@@ -4090,7 +4176,7 @@ static NSMutableArray *build_daily_rows(void) {
             detail = [NSString stringWithFormat:@"Tiến độ %d/%d",
                       g_dailyProgress[def->tid], def->goal];
             if (def->note[0])
-                detail = [NSString stringWithFormat:@"%@ · %s", detail, def->note];
+                detail = [NSString stringWithFormat:@"%@ · %@", detail, NSSTR(def->note)];
             if ((def->tid == 30 || def->tid == 31) &&
                 ![parse_shop_picks(ant_param(itemId, @"shop_picks", nil)) count]) {
                 locked = YES; reason = @"Chưa chọn món";
@@ -4194,7 +4280,7 @@ static NSMutableArray *build_event_rows(void) {
                 detail = [detail stringByAppendingFormat:
                           @" · dest %d dùng chung %d sự kiện", ev->dest, shared];
         }
-        NSString *name = [NSString stringWithFormat:@"%s (%s)", ev->name, ev->act];
+        NSString *name = [NSString stringWithFormat:@"%@ (%s)", NSSTR(ev->name), ev->act];
         [rows addObject:make_row(itemId, name, detail, locked, reason)];
     }
     NSMutableArray *sorted = [NSMutableArray array];
@@ -4434,12 +4520,12 @@ static void ant_delayed_init(void);
     [_panel addSubview:ant_button(self, @selector(hidePanel), @"Đóng",
         (CGRect){{w - 70, 8}, {60, 32}}, ant_color(0.45, 0.16, 0.16, 1), 13)];
 
-    _status = ant_label((CGRect){{12, 38}, {w - 24, 54}}, 12,
+    _status = ant_label((CGRect){{12, 38}, {w - 24, 72}}, 12,
                         ant_color(0.85, 0.95, 0.85, 1), NO);
     [_panel addSubview:_status];
 
     _startBtn = ant_button(self, @selector(startStop), @"▶ Bắt đầu",
-        (CGRect){{12, 94}, {w - 24, 42}}, ant_color(0.16, 0.42, 0.24, 1), 16);
+        (CGRect){{12, 112}, {w - 24, 42}}, ant_color(0.16, 0.42, 0.24, 1), 16);
     [_panel addSubview:_startBtn];
 
     _tabButtons = [NSMutableArray array];
@@ -4449,28 +4535,29 @@ static void ant_delayed_init(void);
     for (int i = 0; i < 3; i++) {
         UIButton *b = ant_button(self, @selector(switchTab:),
             [tabNames objectAtIndex:i],
-            (CGRect){{12 + i * (tabW + 4), 142}, {tabW, 36}},
+            (CGRect){{12 + i * (tabW + 4), 160}, {tabW, 36}},
             ant_color(0.20, 0.20, 0.20, 1), 13);
         [b setTag:i];
         [_tabButtons addObject:b];
         [_panel addSubview:b];
     }
 
-    CGFloat btnW = (w - 24 - 12) / 4;
+    CGFloat btnW = (w - 24 - 16) / 5;
     NSArray *ctrlNames = [NSArray arrayWithObjects:
-        @"Chọn hết", @"Bỏ chọn", @"Đọc lại", @"Tìm Lua", nil];
-    SEL ctrlActions[4] = {@selector(selectAll), @selector(selectNone),
-                          @selector(refreshLive), @selector(findLua)};
-    for (int i = 0; i < 4; i++) {
+        @"Chọn hết", @"Bỏ chọn", @"Đọc lại", @"Tìm Lua", @"Thử Lua", nil];
+    SEL ctrlActions[5] = {@selector(selectAll), @selector(selectNone),
+                          @selector(refreshLive), @selector(findLua),
+                          @selector(tryLua)};
+    for (int i = 0; i < 5; i++) {
         [_panel addSubview:ant_button(self, ctrlActions[i],
             [ctrlNames objectAtIndex:i],
-            (CGRect){{12 + i * (btnW + 4), 184}, {btnW, 32}},
-            ant_color(0.10, 0.30, 0.45, 1), 13)];
+            (CGRect){{12 + i * (btnW + 4), 202}, {btnW, 32}},
+            ant_color(0.10, 0.30, 0.45, 1), 12)];
     }
 
     CGFloat logH = 76;
     _scroll = [[UIScrollView alloc] initWithFrame:
-        (CGRect){{8, 222}, {w - 16, h - 222 - logH - 8}}];
+        (CGRect){{8, 240}, {w - 16, h - 240 - logH - 8}}];
     [_scroll setBackgroundColor:ant_color(1, 1, 1, 0.04)];
     [[_scroll layer] setCornerRadius:10];
     [_panel addSubview:_scroll];
@@ -4562,14 +4649,14 @@ static void ant_delayed_init(void);
     if (!_status) return;
     NSString *acc = g_playerId[0] ? NSSTR(g_playerId) : @"chưa đọc được";
     [_status setText:[NSString stringWithFormat:
-        @"Hook: %s · Socket: %@ · TX %ld / RX %ld\n"
-        @"Tài khoản: %@ · Thành lv%d · Điểm ngày %d · Kim cương: %@\n%s",
-        g_hookStatus, g_gameFd >= 0 ? @"đã thấy" : @"chưa thấy",
+        @"Hook: %@ · Socket: %@ · TX %ld / RX %ld\n"
+        @"Tài khoản: %@ · Thành lv%d · Điểm ngày %d · Kim cương: %@\n%@",
+        NSSTR(g_hookStatus), g_gameFd >= 0 ? @"đã thấy" : @"chưa thấy",
         g_txCount, g_rxCount, acc, g_castleLevel, g_dailyScore,
         g_crystalBalance >= 0
             ? [NSString stringWithFormat:@"%lld", g_crystalBalance]
             : @"chưa đọc được",
-        g_autoStatus]];
+        NSSTR(g_autoStatus)]];
     [_startBtn setTitle:g_autoRunning ? @"■ Dừng (vẫn nhận điểm cuối lượt)"
                                       : @"▶ Bắt đầu"
                forState:UIControlStateNormal];
@@ -4706,6 +4793,40 @@ static void ant_delayed_init(void);
             }
             [self refreshStatus];
         });
+    });
+}
+
+- (void)tryLua {
+    if (!g_hookInstalled) ant_install_hooks();
+    if (!ant_lua_resolve()) {
+        ant_auto_status("Thử Lua: thiếu symbol lua_*, bấm Tìm Lua xem log");
+        ant_log_line("[LUA] Thu Lua: thieu symbol lua_*");
+        [self refreshStatus];
+        return;
+    }
+    if (g_rebinds[8].count == 0) {
+        ant_auto_status("Thử Lua: chưa rebind được _lua_pcall trong image game");
+        ant_log_line("[LUA] Thu Lua: rebind _lua_pcall = 0");
+        [self refreshStatus];
+        return;
+    }
+    if (atomic_exchange(&g_luaPending, 1) == 1) {
+        ant_auto_status("Thử Lua: đang chờ game gọi lua_pcall...");
+        [self refreshStatus];
+        return;
+    }
+    ant_auto_status("Thử Lua: đã xếp hàng, chờ game gọi lua_pcall...");
+    ant_log_line("[LUA] Thu Lua: da xep hang snippet chi doc");
+    [self refreshStatus];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+        if (atomic_exchange(&g_luaPending, 0) == 1) {
+            ant_auto_status("Thử Lua: 10s chưa bắt được lua_State (pcall đã thấy %ld)",
+                            g_luaPcallSeen);
+            ant_log_line("[LUA] Thu Lua: timeout 10s, lua_pcall da thay %ld",
+                         g_luaPcallSeen);
+            [self refreshStatus];
+        }
     });
 }
 
