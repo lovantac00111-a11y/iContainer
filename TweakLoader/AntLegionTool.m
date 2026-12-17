@@ -68,6 +68,12 @@ static char g_liveError[256] = "chưa đọc live";
 static long long g_liveReadAt = 0;
 static char g_liveSource[32] = "";
 static volatile BOOL g_luaDangerAbort = NO;
+// True danger only: press/require opened a paid shop, crystals fell,
+// or a blocked TX was seen. Wrong-UI / stuck scene panels set
+// g_luaWrongUiAbort instead and must never fail canary or poison
+// later items: finally-cleanup closes them and clears the abort.
+static volatile BOOL g_trueDangerAbort = NO;
+static volatile BOOL g_luaWrongUiAbort = NO;
 // Panel shop ky vong khai bao trong flow cua muc dang chay (expect/
 // panel/keepPanel/code): chi cac panel nay moi duoc mien danger o muc
 // do, va press van bat buoc expectPanel dung panel. GiftWin/VOUCHER/
@@ -80,7 +86,7 @@ static void ant_log_ship_enqueue(const char *msg);
 static void ant_log_ship_kick(void);
 static NSString *ant_script_path(NSString *name);
 // Native framework version: bundle "minNative" must be <= this.
-enum { ANT_NATIVE_VERSION = 4 };
+enum { ANT_NATIVE_VERSION = 5 };
 // Crystal guard window (one Lua item at a time, worker thread owns it).
 static volatile BOOL g_guardWindow = NO;
 static volatile long long g_guardKcBaseline = -1;
@@ -484,7 +490,8 @@ static void ant_log_ship_kick(void) {
 // ---- schema-2 validator (mirror: tools/publish_ios_script.py) ----
 static NSArray *ant_script_ops(void) {
     static NSArray *ops = nil;
-    if (!ops) ops = @[@"mainGate", @"back", @"dismiss", @"expect",
+    if (!ops) ops = @[@"mainGate", @"worldGate", @"cleanupMain",
+        @"back", @"dismiss", @"expect",
         @"openBuilding", @"openPress", @"read", @"press", @"wait",
         @"poll", @"require", @"verifyDaily", @"if", @"repeat",
         @"forEach", @"set", @"log", @"break", @"continue", @"stop"];
@@ -587,7 +594,8 @@ static BOOL ant_script_steps_ok(id steps, NSString *itemId, int depth,
         if ([op isEqualToString:@"press"]) {
             // expectPanel bat buoc (hoac main=true): khong an mu.
             id panel = [st objectForKey:@"expectPanel"];
-            BOOL main = [[st objectForKey:@"main"] boolValue];
+            BOOL main = [[st objectForKey:@"main"] boolValue] ||
+                [[st objectForKey:@"world"] boolValue];
             if (!main && (![panel isKindOfClass:[NSString class]] ||
                           ![panel length] || [panel length] > 80))
                 return NO;
@@ -1254,6 +1262,7 @@ static void ant_on_packet(void *ctx, const AntPacket *p) {
         if (g_guardWindow) {
             g_guardViolation = YES;
             g_luaDangerAbort = YES;
+            g_trueDangerAbort = YES;
             g_autoStop = YES;
             ant_canary_fail("kim cuong giam/vi pham TX o luot dau");
             snprintf(g_guardStatus, sizeof(g_guardStatus),
@@ -1367,6 +1376,7 @@ static uint8_t *ant_tx_gate_filter(int fd, const void *buf, size_t n,
         if (blocked) {
             g_guardViolation = YES;
             g_luaDangerAbort = YES;
+            g_trueDangerAbort = YES;
             g_autoStop = YES;
             ant_canary_fail("kim cuong giam/vi pham TX o luot dau");
             snprintf(g_guardStatus, sizeof(g_guardStatus),
@@ -3029,6 +3039,36 @@ static NSString *const kSnipGainState =
 static NSString *const kSnipGotoCity =
     @"GameLevelManager:LoadLevel(SceneName.CITY_SCENE,nil,nil,false,nil,nil); return 'NAV_GOTO_CITY sent'";
 
+// NAV_CLOSE_ALL_MAIN (PC lua_send.py): close UI/TOP_UI/SCENE windows
+// and sweep SCENE/TOP/TIPS/EFFECT children via closeHandler/X. This
+// is the only path that unsticks Layer_SCENE scene windows such as
+// MineWarMapWin/CopyBattleMapWin, which Back cannot close. Native
+// only: script cannot override it, and cleanup never runs it while a
+// caused paid-shop danger is active (that path is Back/X exact only).
+static NSString *const kSnipNavCloseAll =
+    @"pcall(function() WinsManager.instance:CloseWinType(LayerManager.instance.UI, nil) end); "
+    @"pcall(function() WinsManager.instance:CloseWinType(LayerManager.instance.TOP_UI, nil) end); "
+    @"pcall(function() if LayerManager.instance.SCENE ~= nil then WinsManager.instance:CloseWinType(LayerManager.instance.SCENE, nil) end end); "
+    @"local _closed={}; local function _close_layer_kids(path, skip_set) local g = GameObject.Find(path); if g == nil then return end; local tr = g.transform; "
+    @"for i = tr.childCount - 1, 0, -1 do local c = tr:GetChild(i); if c ~= nil and c.gameObject.activeSelf and not (skip_set and skip_set[tostring(c.name)]) then "
+    @"local comp = c.gameObject:GetComponent(LuaWindows); local inst = comp and comp._luaInstance; "
+    @"if type(inst) == 'table' then if type(inst.closeHandler) == 'function' then pcall(function() inst:closeHandler() end) "
+    @"elseif type(inst.closeHandlerFunc) == 'function' then pcall(function() inst:closeHandlerFunc() end) "
+    @"elseif type(inst.OnCloseClick) == 'function' then pcall(function() inst:OnCloseClick() end) "
+    @"elseif type(inst.OnBtnCloseClick) == 'function' then pcall(function() inst:OnBtnCloseClick() end) "
+    @"elseif type(inst.Close) == 'function' then pcall(function() inst:Close() end) end end; "
+    @"if c.gameObject.activeSelf then local function _find_close(t) local nm = tostring(t.name); "
+    @"if (nm == 'BtnClose' or nm == 'CloseBtn' or nm == 'btnClose' or nm == 'CloseButton') and t.gameObject.activeInHierarchy then return t.gameObject end; "
+    @"for j = 0, t.childCount - 1 do local f = _find_close(t:GetChild(j)); if f ~= nil then return f end end; return nil end; "
+    @"local cb = _find_close(c); if cb ~= nil then pcall(function() cb:SendMessage('OnClick') end) end end; "
+    @"_closed[#_closed+1]=tostring(c.name) end end end; "
+    @"pcall(function() _close_layer_kids('UI Root/Layer_SCENE', nil) end); "
+    @"pcall(function() _close_layer_kids('UI Root/Layer_UI', nil) end); "
+    @"pcall(function() _close_layer_kids('UI Root/Layer_TOP_UI', nil) end); "
+    @"pcall(function() _close_layer_kids('UI Root/Layer_TIPS', {['UIFlyWordPanel(Clone)']=true, ['ActStageTipsWin(Clone)']=true}) end); "
+    @"pcall(function() _close_layer_kids('UI Root/Layer_EFFECT', {['FlyRewardWin(Clone)']=true, ['RollNoticePanel(Clone)']=true}) end); "
+    @"return 'NAV_CLOSE_ALL_MAIN sent closed=' .. table.concat(_closed, ',')";
+
 static NSString *const kSnipMainCheck =
     @"local city = false; pcall(function() city = (GameLevelManager ~= nil and SceneName ~= nil and GameLevelManager.curScene == SceneName.CITY_SCENE) end); "
     @"local ok, res = pcall(function() local mp = GameObject.Find('UI Root/Layer_MENU/MainPanel(Clone)'); local menu = (mp ~= nil and mp.activeSelf == true); "
@@ -3046,12 +3086,14 @@ static NSString *const kSnipMainCheck =
 // panel (GiftWin = "Shop Voucher" live) must never receive another press.
 static NSString *const kSnipUiSnapshot =
     @"local city=false; pcall(function() city=(GameLevelManager~=nil and SceneName~=nil and GameLevelManager.curScene==SceneName.CITY_SCENE) end); "
+    @"local world=false; local maptype=-1; pcall(function() world=(MapData~=nil and MapData.IsSelfScene~=nil and MapData:IsSelfScene(true)==true) end); "
+    @"pcall(function() maptype=tonumber(MapData:GetMapType()) or -1 end); "
     @"local ok,res=pcall(function() local mp=GameObject.Find('UI Root/Layer_MENU/MainPanel(Clone)'); local menu=(mp~=nil and mp.activeSelf==true); "
     @"local function kids(path) local g=GameObject.Find(path); if g==nil then return '' end; local tr=g.transform; local names={}; "
     @"for i=0,tr.childCount-1 do local c=tr:GetChild(i); if c~=nil and c.gameObject.activeSelf then names[#names+1]=tostring(c.name) end end; "
-    @"return table.concat(names,',') end; return 'UI_SNAP city='..tostring(city)..' menu='..tostring(menu)..' ui='..kids('UI Root/Layer_UI')..' top='.."
+    @"return table.concat(names,',') end; return 'UI_SNAP city='..tostring(city)..' world='..tostring(world)..' maptype='..tostring(maptype)..' menu='..tostring(menu)..' ui='..kids('UI Root/Layer_UI')..' top='.."
     @"kids('UI Root/Layer_TOP_UI')..' scene='..kids('UI Root/Layer_SCENE')..' tips='..kids('UI Root/Layer_TIPS')..' effect='..kids('UI Root/Layer_EFFECT') end); "
-    @"if ok and res then return res end; return 'UI_SNAP city='..tostring(city)..' menu=false ui=unknown top= scene= tips= effect='";
+    @"if ok and res then return res end; return 'UI_SNAP city='..tostring(city)..' world=false maptype=-1 menu=false ui=unknown top= scene= tips= effect='";
 
 static NSString *const kSnipNavScene =
     @"local city = false; pcall(function() city = (GameLevelManager ~= nil and SceneName ~= nil and GameLevelManager.curScene == SceneName.CITY_SCENE) end); "
@@ -3504,6 +3546,36 @@ static BOOL ant_snapshot_extra_panels(const char *snap,
             BOOL ok = NO;
             for (unsigned i = 0; i < sizeof(allowed)/sizeof(allowed[0]); i++)
                 if (strcmp(tok, allowed[i]) == 0) ok = YES;
+            // Panel chong hop le da biet (scene o duoi, popup tren):
+            // chi dung cap expected->extra nay, shop nap van chan o
+            // ant_snapshot_danger truoc do.
+            static const char *pairs[][2] = {
+                {"MineWarMapExitRestWin(Clone)", "MineWarMapWin(Clone)"},
+                {"MineWarMapExitRestWin(Clone)", "MineWarHoleFightWin(Clone)"},
+                {"MineWarHoleFightWin(Clone)", "MineWarMapWin(Clone)"},
+                {"MineWarHoleFightWin(Clone)", "MineWarMapExitRestWin(Clone)"},
+                {"MineWarMapWin(Clone)", "MineWarHoleFightWin(Clone)"},
+                {"MineWarOccupyWin(Clone)", "MineWarMapWin(Clone)"},
+                {"SlgWarBasePanel(Clone)", "MineWarMapWin(Clone)"},
+                {"SlgWarBasePanel(Clone)", "MineWarOccupyWin(Clone)"},
+                {"CopyBattleDetailsWin(Clone)", "CopyBattleMapWin(Clone)"},
+                {"CopyBattleSelectHeroWin(Clone)", "CopyBattleMapWin(Clone)"},
+                {"CopyBattleSelectHeroWin(Clone)", "CopyBattleDetailsWin(Clone)"},
+                {"CopyBattleDayRewardWin(Clone)", "CopyBattleMapWin(Clone)"},
+                {"CopyBattleMapWin(Clone)", "CopyBattleDetailsWin(Clone)"},
+                {"CopyBattleMapWin(Clone)", "CopyBattleSelectHeroWin(Clone)"},
+                {"CopyBattleMapWin(Clone)", "CopyBattleDayRewardWin(Clone)"},
+                {"ResourceSearchPanel(Clone)", "WorldMapIntroducePanel(Clone)"},
+                {"WorldMapFreeResInfoPanel(Clone)", "ResourceSearchPanel(Clone)"},
+                {"SlgWarBasePanel(Clone)", "WorldMapFreeResInfoPanel(Clone)"},
+                {"SlgWarBasePanel(Clone)", "ResourceSearchPanel(Clone)"},
+                {"WorldMapIntroducePanel(Clone)", "ResourceSearchPanel(Clone)"},
+            };
+            if (expected)
+                for (unsigned i = 0; i < sizeof(pairs)/sizeof(pairs[0]); i++)
+                    if (strcmp(expected, pairs[i][0]) == 0 &&
+                        strcmp(tok, pairs[i][1]) == 0)
+                        ok = YES;
             // Sub-panel shop trong panel shop ky vong dang expect.
             if (expected && ant_panel_is_expected_shop(expected) &&
                 ant_panel_is_expected_shop(tok) && ant_shop_declared(tok) &&
@@ -3529,6 +3601,13 @@ static BOOL ant_snapshot_extra_panels(const char *snap,
 }
 static BOOL ant_snapshot_is_main_clean(const char *snap) {
     return strstr(snap, "city=true") && strstr(snap, "menu=true") &&
+           !ant_snapshot_extra_panels(snap, NULL, NULL, 0);
+}
+// World-map clean: on the world scene (MapData:IsSelfScene) with no
+// window/popup open. Gathering presses declare world:true instead of
+// a panel, so a stray scene window still blocks the press.
+static BOOL ant_snapshot_is_world_clean(const char *snap) {
+    return strstr(snap, "world=true") &&
            !ant_snapshot_extra_panels(snap, NULL, NULL, 0);
 }
 // Back out of a paid-shop panel. Back first; for a pre-existing
@@ -3565,6 +3644,7 @@ static BOOL ant_lua_escape_danger_ex(const char *why,
                          "tai: %s", firstDanger, snap);
             if (causedByAction) {
                 g_luaDangerAbort = YES;
+                g_trueDangerAbort = YES;
                 ant_canary_fail("an/require mo shop nap o luot dau");
             } else {
                 g_luaDangerAbort = NO;
@@ -3590,6 +3670,7 @@ static BOOL ant_lua_escape_danger_ex(const char *why,
                          "tai: %s", snap);
             if (causedByAction) {
                 g_luaDangerAbort = YES;
+                g_trueDangerAbort = YES;
                 ant_canary_fail("an/require mo shop nap o luot dau");
             } else {
                 g_luaDangerAbort = NO;
@@ -3600,8 +3681,10 @@ static BOOL ant_lua_escape_danger_ex(const char *why,
         }
     }
     g_luaDangerAbort = YES;
-    if (causedByAction)
+    if (causedByAction) {
+        g_trueDangerAbort = YES;
         ant_canary_fail("an/require mo shop nap o luot dau");
+    }
     ant_log_line("[LUA-UI] chua thoat duoc shop nap %s, dung muc%s. %s",
                  danger,
                  causedByAction ? " + canary fail"
@@ -3661,6 +3744,8 @@ static int ant_lua_step_expect_ex(const char *tag, NSString *snippet,
         if (expected) {
             BOOL match = [expected isEqualToString:@"__MAIN__"]
                 ? ant_snapshot_is_main_clean(snap)
+                : [expected isEqualToString:@"__WORLD__"]
+                ? ant_snapshot_is_world_clean(snap)
                 : ant_snapshot_has_panel(snap, [expected UTF8String]) &&
                   !ant_snapshot_extra_panels(snap, [expected UTF8String],
                                              NULL, 0);
@@ -3668,10 +3753,12 @@ static int ant_lua_step_expect_ex(const char *tag, NSString *snippet,
                 char extra[512] = {0};
                 ant_snapshot_extra_panels(
                     snap,
-                    [expected isEqualToString:@"__MAIN__"]
+                    ([expected isEqualToString:@"__MAIN__"] ||
+                     [expected isEqualToString:@"__WORLD__"])
                         ? NULL : [expected UTF8String],
                     extra, sizeof(extra));
                 g_luaDangerAbort = YES;
+                g_luaWrongUiAbort = YES;
                 out->rc = ANT_LUA_ERR_RUNTIME;
                 snprintf(out->result, sizeof(out->result),
                          "<wrong-ui expected=%s actual-extra=%s>",
@@ -3749,6 +3836,7 @@ static void ant_guard_crystal_check(const char *tag) {
                  g_guardKcBaseline, kc, tag);
         g_guardViolation = YES;
         g_luaDangerAbort = YES;
+        g_trueDangerAbort = YES;
         g_autoStop = YES;
         ant_canary_fail("kim cuong giam/vi pham TX o luot dau");
         ant_lua_cancel_pending();
@@ -3814,7 +3902,8 @@ static BOOL ant_lua_read(const char *tag, NSString *snippet,
     return ant_lua_read_ex(tag, snippet, out, NO);
 }
 static int ant_task_code_for_fail(void) {
-    if (g_luaDangerAbort) return ANT_TASK_DANGER;
+    if (g_trueDangerAbort) return ANT_TASK_DANGER;
+    if (g_luaWrongUiAbort) return ANT_TASK_PARTIAL;
     if (g_autoStop && !g_luaStopExempt) return ANT_TASK_STOPPED;
     return g_luaPressedInItem ? ANT_TASK_PARTIAL : ANT_TASK_NOT_READY;
 }
@@ -4023,7 +4112,10 @@ static BOOL ant_lua_expect_panel(NSString *panel, const char *label) {
         ant_log_line("[LUA-UI] %s: UI hien tai khong sach, mong doi %s, "
                      "bang la [%s], dung sach khong bam tiep. %s",
                      label, [panel UTF8String], extra, snap);
-        if (hasExtra) g_luaDangerAbort = YES;
+        if (hasExtra) {
+            g_luaDangerAbort = YES;
+            g_luaWrongUiAbort = YES;
+        }
         return NO;
     }
     return NO;
@@ -4069,90 +4161,124 @@ static BOOL ant_lua_goto_city(void) {
     return NO;
 }
 
-// back_to_main, ban X-only + shop nap chi Back. Dung de don dep ke ca
-// sau danger abort; caller quyet dinh dung muc theo g_luaDangerAbort.
-static BOOL ant_lua_back_to_main(void) {
-    {
+// NAV_CLOSE_ALL_MAIN native: dong Layer_SCENE/UI/TOP/TIPS/EFFECT nhu
+// PC. Khong chay khi shop nap do an/require mo (true danger): duong
+// do chi Back/X dung trong GiftWin. Shop co san chua dong sach cung
+// khong dung NAV_CLOSE_ALL de an nut dong trong shop.
+static BOOL ant_lua_nav_close_all(const char *label) {
+    char snap[1024], danger[160] = {0};
+    if (ant_lua_snapshot(snap, sizeof(snap)) &&
+        ant_snapshot_danger(snap, danger, sizeof(danger))) {
+        ant_log_line("[LUA-UI] %s: NAV_CLOSE_ALL bi chan vi shop nap "
+                     "%s dang mo, chi Back/X", label, danger);
+        return NO;
+    }
+    AntLuaResult r;
+    BOOL ok = ant_lua_exec("nav-close-all", kSnipNavCloseAll, 0, &r);
+    ant_log_line("[LUA-UI] %s NAV_CLOSE_ALL ok=%d %s", label, ok,
+                 r.result);
+    return ok && strstr(r.result, "NAV_CLOSE_ALL_MAIN sent") != NULL;
+}
+
+// Finally-cleanup ve man hinh chinh sach sau MOI muc (ke ca abort/
+// wrong-ui/Dung): Back -> NAV_CLOSE_ALL (dong Layer_SCENE nhu
+// MineWarMapWin) -> goto city -> lap lai co tran. Wrong-ui/scene ket
+// khong phai danger: don sach thi xoa abort de muc sau chay tiep.
+// True danger (shop do an mo/KC/TX) giu nguyen abort + canary fail.
+static BOOL ant_lua_cleanup_to_main(const char *label) {
+    BOOL wasExempt = g_luaStopExempt;
+    g_luaStopExempt = YES; // cleanup co tran, ke ca khi Dung/deadline
+    // Recovery path: wrong-ui abort must not block Back/read/goto
+    // during cleanup itself. True danger keeps its abort.
+    if (!g_trueDangerAbort) g_luaDangerAbort = NO;
+    BOOL clean = NO;
+    for (int round = 0; round < 3 && !clean; round++) {
         char snap[1024], danger[160] = {0};
-        if (ant_lua_snapshot(snap, sizeof(snap)) &&
-            ant_snapshot_danger(snap, danger, sizeof(danger)))
-            ant_lua_escape_danger("back-to-main");
-    }
-    // on_main_clean tra NO khi danger abort; o day chi can UI sach that.
-    {
-        char snap[1024];
-        if (ant_lua_snapshot(snap, sizeof(snap)) &&
-            ant_snapshot_is_main_clean(snap))
-            return YES;
-    }
-    for (int i = 0; i < 6; i++) {
-        BOOL handled = NO;
-        BOOL ok = ant_lua_press_back(&handled);
-        if (ok && handled && !ant_lua_wait_ms(250)) return NO;
-        char snap[1024], danger[160] = {0};
-        if (ant_lua_snapshot(snap, sizeof(snap))) {
-            if (ant_snapshot_danger(snap, danger, sizeof(danger))) {
-                ant_lua_escape_danger("back-to-main");
-                continue;
-            }
-            if (ant_snapshot_is_main_clean(snap)) return YES;
-        }
-        BOOL city = NO, menu = NO;
-        char blockers[512];
-        ant_lua_main_state(&city, &menu, blockers, sizeof(blockers),
-                           NULL, 0);
-        if (!g_luaDangerAbort &&
-            (strstr(blockers, "top=[") || strstr(blockers, "tips=["))) {
-            ant_lua_dismiss_popups(YES, 2, 100);
-            continue;
-        }
-        if (!handled) break;
-    }
-    if (!ant_lua_goto_city()) {
-        char snap[1024];
-        return ant_lua_snapshot(snap, sizeof(snap)) &&
-               ant_snapshot_is_main_clean(snap);
-    }
-    for (int i = 0; i < 3; i++) {
-        char snap[1024], danger[160] = {0};
-        if (ant_lua_snapshot(snap, sizeof(snap))) {
+        if (!ant_lua_snapshot(snap, sizeof(snap))) break;
+        if (ant_snapshot_is_main_clean(snap)) { clean = YES; break; }
+        if (ant_snapshot_danger(snap, danger, sizeof(danger))) {
+            BOOL caused = g_trueDangerAbort ||
+                          g_actionSinceCleanSnapshot;
+            ant_lua_escape_danger_ex(label, caused);
+            if (g_trueDangerAbort) break;
+            if (!ant_lua_snapshot(snap, sizeof(snap))) break;
+            if (ant_snapshot_is_main_clean(snap)) { clean = YES; break; }
             if (ant_snapshot_danger(snap, danger, sizeof(danger)))
-                ant_lua_escape_danger("back-to-main");
-            else if (ant_snapshot_is_main_clean(snap))
-                return YES;
+                break; // shop co san chua dong: khong NAV_CLOSE_ALL
         }
-        if (!g_luaDangerAbort) ant_lua_dismiss_popups(NO, 2, 100);
+        ant_log_line("[LUA-UI] %s cleanup vong %d: %s", label,
+                     round + 1, snap);
         BOOL handled = NO;
         ant_lua_press_back(&handled);
-        if (!ant_lua_wait_ms(350)) return NO;
+        ant_lua_wait_ms(300);
+        if (ant_lua_snapshot(snap, sizeof(snap)) &&
+            ant_snapshot_is_main_clean(snap)) { clean = YES; break; }
+        if (!g_trueDangerAbort)
+            ant_lua_nav_close_all(label);
+        ant_lua_wait_ms(400);
+        if (ant_lua_snapshot(snap, sizeof(snap)) &&
+            ant_snapshot_is_main_clean(snap)) { clean = YES; break; }
+        ant_lua_goto_city();
+        ant_lua_wait_ms(400);
     }
-    char snap[1024];
-    BOOL clean = ant_lua_snapshot(snap, sizeof(snap)) &&
-                 ant_snapshot_is_main_clean(snap);
-    if (!clean)
-        ant_log_line("[LUA-UI] chua ve duoc man hinh chinh sach: %s", snap);
+    if (!clean) {
+        char snap[1024];
+        clean = ant_lua_snapshot(snap, sizeof(snap)) &&
+                ant_snapshot_is_main_clean(snap);
+        if (!clean)
+            ant_log_line("[LUA-UI] %s cleanup chua ve duoc man hinh "
+                         "chinh sach: %s", label, snap);
+    }
+    if (clean && !g_trueDangerAbort) {
+        if (g_luaWrongUiAbort || g_luaDangerAbort)
+            ant_log_line("[LUA-UI] %s cleanup sach: xoa wrong-ui "
+                         "abort, muc sau chay tiep (khong danger)",
+                         label);
+        g_luaWrongUiAbort = NO;
+        g_luaDangerAbort = NO;
+        g_actionSinceCleanSnapshot = NO;
+    }
+    g_luaStopExempt = wasExempt;
     return clean;
 }
 
-// Main-screen gate dau muc: shop co san truoc muc thi Back/X dong
-// sach roi tiep tuc; shop do an/require mo thi dung muc + canary fail.
+static BOOL ant_lua_back_to_main(void) {
+    return ant_lua_cleanup_to_main("back-to-main");
+}
+
+// Main-screen gate dau muc: shop/scene co san truoc muc thi cleanup
+// sach roi tiep tuc; chi true danger moi chan muc sau.
 static BOOL ant_lua_main_gate(const char *label) {
+    if (g_trueDangerAbort) return NO;
+    char snap[1024];
+    if (ant_lua_snapshot(snap, sizeof(snap)) &&
+        ant_snapshot_is_main_clean(snap) && !g_luaDangerAbort)
+        return YES;
+    ant_log_line("[LUA-UI] %s: chua o man hinh chinh sach, cleanup "
+                 "ve truoc", label);
+    BOOL clean = ant_lua_cleanup_to_main(label);
+    return clean && !g_trueDangerAbort;
+}
+
+// World-map gate: the gioi sach (khong cua so/popup) moi an tiep;
+// con bang la thi cleanup ve thanh roi bao sai (khong an mu).
+static BOOL ant_lua_world_gate(const char *label) {
+    if (g_trueDangerAbort) return NO;
     char snap[1024], danger[160] = {0};
-    if (ant_lua_snapshot(snap, sizeof(snap))) {
-        if (ant_snapshot_danger(snap, danger, sizeof(danger))) {
-            BOOL caused = g_actionSinceCleanSnapshot;
-            BOOL clean = ant_lua_escape_danger_ex(label, caused);
-            if (!clean || caused) return NO;
-            if (ant_lua_snapshot(snap, sizeof(snap)) &&
-                ant_snapshot_is_main_clean(snap))
-                return YES;
-        } else if (ant_snapshot_is_main_clean(snap)) return YES;
+    if (!ant_lua_snapshot(snap, sizeof(snap))) return NO;
+    if (ant_snapshot_danger(snap, danger, sizeof(danger))) {
+        BOOL caused = g_actionSinceCleanSnapshot;
+        BOOL clean = ant_lua_escape_danger_ex(label, caused);
+        return clean && !caused && !g_trueDangerAbort &&
+               ant_lua_snapshot(snap, sizeof(snap)) &&
+               ant_snapshot_is_world_clean(snap);
     }
-    ant_log_line("[LUA-UI] %s: chua o man hinh chinh sach, Back ve truoc",
-                 label);
-    BOOL clean = ant_lua_back_to_main();
-    if (g_luaDangerAbort) return NO;
-    return clean;
+    if (ant_snapshot_is_world_clean(snap)) return YES;
+    ant_log_line("[LUA-UI] %s: chua o ban do the gioi sach: %s",
+                 label, snap);
+    g_luaWrongUiAbort = YES;
+    g_luaDangerAbort = YES;
+    return NO;
 }
 
 typedef struct {
@@ -4409,9 +4535,15 @@ static BOOL ant_lua_claim_end_ui(void) {
         return NO;
     }
     // ke ca khi Dung: claim la buoc cuoi bat buoc
+    if (g_trueDangerAbort) {
+        ant_log_line("[LUA-UI] claim UI: bo qua vi danger that "
+                     "(shop/KC/TX), khong an tiep");
+        return NO;
+    }
     g_luaStopExempt = YES;
     g_luaPressedInItem = NO;
     g_luaDangerAbort = NO;
+    g_luaWrongUiAbort = NO;
     BOOL ok = NO;
     long long kc0 = ant_lua_crystal();
     if (kc0 >= 0) {
@@ -4582,13 +4714,14 @@ done:
 // Sai UI sau khi da an = PARTIAL, khong co duong socket. Chua an gi ma
 // cau/man hinh chua san sang = NOT_READY, dung sach.
 static int ant_lua_finish_item(int code, const char *label) {
-    if (g_luaDangerAbort) code = ANT_TASK_DANGER;
+    if (g_trueDangerAbort) code = ANT_TASK_DANGER;
+    else if (code == ANT_TASK_DANGER) code = ANT_TASK_PARTIAL;
     if (code == ANT_TASK_OK || code == ANT_TASK_PARTIAL ||
         code == ANT_TASK_DANGER) {
         if (!ant_lua_back_to_main())
             ant_log_line("[LUA-UI] %s: xong/dung muc nhung chua ve sach "
                          "man hinh chinh, muc sau se gate lai", label);
-        if (g_luaDangerAbort) code = ANT_TASK_DANGER;
+        if (g_trueDangerAbort) code = ANT_TASK_DANGER;
     }
     return code;
 }
@@ -6353,7 +6486,11 @@ static int ant_interp_one(AntInterp *cx, NSDictionary *step) {
         return ANT_TASK_PARTIAL;
     }
     if (g_autoStop && !g_luaStopExempt) return ANT_TASK_STOPPED;
-    if (g_luaDangerAbort) return ANT_TASK_DANGER;
+    if (g_trueDangerAbort) return ANT_TASK_DANGER;
+    if (g_luaDangerAbort &&
+        ![op isEqualToString:@"cleanupMain"] &&
+        ![op isEqualToString:@"mainGate"])
+        return g_luaWrongUiAbort ? ANT_TASK_PARTIAL : ANT_TASK_DANGER;
     if ([op isEqualToString:@"log"]) {
         ant_log_line("[SCRIPT] %s %s", [cx->itemId UTF8String],
             [ant_interp_str(cx, [step objectForKey:@"msg"] ?: @"")
@@ -6401,13 +6538,21 @@ static int ant_interp_one(AntInterp *cx, NSDictionary *step) {
         return ant_lua_main_gate([cx->itemId UTF8String])
             ? ANT_TASK_OK : ant_task_code_for_fail();
     }
+    if ([op isEqualToString:@"worldGate"]) {
+        return ant_lua_world_gate([cx->itemId UTF8String])
+            ? ANT_TASK_OK : ant_task_code_for_fail();
+    }
+    if ([op isEqualToString:@"cleanupMain"]) {
+        return ant_lua_cleanup_to_main([cx->itemId UTF8String])
+            ? ANT_TASK_OK : ant_task_code_for_fail();
+    }
     if ([op isEqualToString:@"back"]) {
         BOOL handled = NO;
         ant_lua_press_back(&handled);
         int ms = [step objectForKey:@"waitMs"]
             ? [[step objectForKey:@"waitMs"] intValue] : 350;
         if (ms > 0 && !ant_lua_wait_ms(ms)) return ANT_TASK_STOPPED;
-        return g_luaDangerAbort ? ANT_TASK_DANGER : ANT_TASK_OK;
+        return g_trueDangerAbort ? ANT_TASK_DANGER : ANT_TASK_OK;
     }
     if ([op isEqualToString:@"dismiss"]) {
         id kp = [step objectForKey:@"keepPanel"];
@@ -6536,6 +6681,8 @@ static int ant_interp_one(AntInterp *cx, NSDictionary *step) {
             return ANT_TASK_NOT_READY;
         NSString *expected = [[step objectForKey:@"main"] boolValue]
             ? @"__MAIN__"
+            : [[step objectForKey:@"world"] boolValue]
+            ? @"__WORLD__"
             : ant_interp_str(cx, [step objectForKey:@"expectPanel"]);
         NSString *success = [step objectForKey:@"success"];
         AntLuaResult r;
@@ -6726,6 +6873,8 @@ static int ant_run_item_guarded(NSString *itemId, int tid, int remaining,
     if (!g_luaRunnerReady) return ANT_TASK_NOT_READY;
     g_luaPressedInItem = NO;
     g_luaDangerAbort = NO;
+    g_trueDangerAbort = NO;
+    g_luaWrongUiAbort = NO;
     g_guardViolation = NO;
     int deadline = task ? [[task objectForKey:@"deadlineSec"] intValue]
                         : 0;
@@ -6805,15 +6954,30 @@ static int ant_run_item_guarded(NSString *itemId, int tid, int remaining,
                     : cap->otherFn());
         }
     }
+    // Finally: cleanup sau moi muc du ok/abort/wrong-ui/Dung, de
+    // scene ket (MineWarMapWin) khong chan moi muc sau. True danger
+    // van giu abort; wrong-ui don sach thi xoa abort.
+    {
+        char snap[1024];
+        BOOL mainClean = ant_lua_snapshot(snap, sizeof(snap)) &&
+                         ant_snapshot_is_main_clean(snap);
+        if (!mainClean || g_luaWrongUiAbort)
+            ant_lua_cleanup_to_main(
+                [[NSString stringWithFormat:@"finally-%@", itemId]
+                    UTF8String]);
+    }
     g_luaItemDeadline = 0;
     long long kc1 = ant_lua_crystal();
     g_guardWindow = NO;
     g_declaredShopPanels = nil;
     g_guardKcAllowance = 0;
-    if (g_luaDangerAbort) code = ANT_TASK_DANGER;
+    if (g_trueDangerAbort) code = ANT_TASK_DANGER;
+    else if (code == ANT_TASK_DANGER)
+        code = g_luaPressedInItem ? ANT_TASK_PARTIAL
+                                  : ANT_TASK_NOT_READY;
     ant_log_line("[LUA-UI] %s xong code=%d pressed=%d danger=%d "
                  "kim cuong %lld->%lld", [itemId UTF8String], code,
-                 g_luaPressedInItem, g_luaDangerAbort, kc0, kc1);
+                 g_luaPressedInItem, g_trueDangerAbort, kc0, kc1);
     BOOL kcDrop = kc1 >= 0 && kc1 < kc0 &&
         !(task && [itemId isEqualToString:@"daily_29"] &&
           kc0 - kc1 <= 200 && g_guardKcBaseline <= kc1);
