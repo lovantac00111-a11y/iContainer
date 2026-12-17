@@ -31,7 +31,6 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <os/lock.h>
-#include <stdatomic.h>
 
 #define NSSTR(s) [NSString stringWithUTF8String:(s)]
 
@@ -353,29 +352,49 @@ static int hook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
 }
 
 
-// ---- Lua bridge step 1 (read-only probe) ----
-// Tim Lua found lua_* symbols exported in the game image. Rebind
-// _lua_pcall like the socket functions; when the user taps Thu Lua, the
-// next game lua_pcall runs one read-only snippet on the game's own Lua
-// thread/state (type() checks only: no window, no command, no state
-// change), preserving the stack with gettop/settop.
+// ---- Lua bridge step 1 (read-only probe via IL2CPP) ----
+// IPA analysis (IPA_ANALYSIS.md): LuaJIT 2.1 + SLua are statically linked
+// into UnityFramework and export lua_*/il2cpp_* symbols, but the game
+// calls lua_* internally in the same image (no import), so rebinding
+// _lua_pcall cannot intercept game calls to capture lua_State. Instead
+// fetch the state through the IL2CPP API: SLua.LuaSvr.mainState ->
+// LuaState object -> field l_ (offset from il2cpp_field_get_offset,
+// never hardcoded) -> lua_State*, then call luaL_loadstring/lua_pcall
+// directly via dlsym. Snippet is read-only (type() checks only).
 typedef int (*AntLuaPcall)(void *L, int nargs, int nresults, int errfunc);
 typedef int (*AntLuaLoadString)(void *L, const char *str);
 typedef int (*AntLuaGetTop)(void *L);
 typedef void (*AntLuaSetTop)(void *L, int idx);
 typedef const char *(*AntLuaToLString)(void *L, int idx, size_t *len);
-static AntLuaPcall orig_lua_pcall = NULL;
+static AntLuaPcall fn_lua_pcall = NULL;
 static AntLuaLoadString fn_luaL_loadstring = NULL;
 static AntLuaGetTop fn_lua_gettop = NULL;
 static AntLuaSetTop fn_lua_settop = NULL;
 static AntLuaToLString fn_lua_tolstring = NULL;
-static atomic_int g_luaPending = 0;
-static atomic_int g_luaRunning = 0;
-static long g_luaPcallSeen = 0;
+
+typedef void *(*AntIl2cppDomainGet)(void);
+typedef const void **(*AntIl2cppGetAssemblies)(void *domain, size_t *size);
+typedef void *(*AntIl2cppAssemblyGetImage)(const void *assembly);
+typedef void *(*AntIl2cppClassFromName)(void *image, const char *ns,
+                                         const char *name);
+typedef void *(*AntIl2cppGetField)(void *klass, const char *name);
+typedef void (*AntIl2cppStaticGet)(void *field, void *out);
+typedef size_t (*AntIl2cppFieldOffset)(void *field);
+typedef void *(*AntIl2cppObjectGetClass)(void *obj);
+typedef void *(*AntIl2cppThreadAttach)(void *domain);
+static AntIl2cppDomainGet fn_il2cpp_domain_get = NULL;
+static AntIl2cppGetAssemblies fn_il2cpp_domain_get_assemblies = NULL;
+static AntIl2cppAssemblyGetImage fn_il2cpp_assembly_get_image = NULL;
+static AntIl2cppClassFromName fn_il2cpp_class_from_name = NULL;
+static AntIl2cppGetField fn_il2cpp_class_get_field_from_name = NULL;
+static AntIl2cppStaticGet fn_il2cpp_field_static_get_value = NULL;
+static AntIl2cppFieldOffset fn_il2cpp_field_get_offset = NULL;
+static AntIl2cppObjectGetClass fn_il2cpp_object_get_class = NULL;
+static AntIl2cppThreadAttach fn_il2cpp_thread_attach = NULL;
 
 static BOOL ant_lua_resolve(void) {
-    if (!orig_lua_pcall)
-        orig_lua_pcall = (AntLuaPcall)dlsym(RTLD_DEFAULT, "lua_pcall");
+    if (!fn_lua_pcall)
+        fn_lua_pcall = (AntLuaPcall)dlsym(RTLD_DEFAULT, "lua_pcall");
     if (!fn_luaL_loadstring)
         fn_luaL_loadstring = (AntLuaLoadString)dlsym(RTLD_DEFAULT, "luaL_loadstring");
     if (!fn_lua_gettop)
@@ -384,46 +403,116 @@ static BOOL ant_lua_resolve(void) {
         fn_lua_settop = (AntLuaSetTop)dlsym(RTLD_DEFAULT, "lua_settop");
     if (!fn_lua_tolstring)
         fn_lua_tolstring = (AntLuaToLString)dlsym(RTLD_DEFAULT, "lua_tolstring");
-    return orig_lua_pcall && fn_luaL_loadstring && fn_lua_gettop &&
-           fn_lua_settop && fn_lua_tolstring;
+    if (!fn_il2cpp_domain_get)
+        fn_il2cpp_domain_get = (AntIl2cppDomainGet)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+    if (!fn_il2cpp_domain_get_assemblies)
+        fn_il2cpp_domain_get_assemblies = (AntIl2cppGetAssemblies)dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
+    if (!fn_il2cpp_assembly_get_image)
+        fn_il2cpp_assembly_get_image = (AntIl2cppAssemblyGetImage)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
+    if (!fn_il2cpp_class_from_name)
+        fn_il2cpp_class_from_name = (AntIl2cppClassFromName)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
+    if (!fn_il2cpp_class_get_field_from_name)
+        fn_il2cpp_class_get_field_from_name = (AntIl2cppGetField)dlsym(RTLD_DEFAULT, "il2cpp_class_get_field_from_name");
+    if (!fn_il2cpp_field_static_get_value)
+        fn_il2cpp_field_static_get_value = (AntIl2cppStaticGet)dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
+    if (!fn_il2cpp_field_get_offset)
+        fn_il2cpp_field_get_offset = (AntIl2cppFieldOffset)dlsym(RTLD_DEFAULT, "il2cpp_field_get_offset");
+    if (!fn_il2cpp_object_get_class)
+        fn_il2cpp_object_get_class = (AntIl2cppObjectGetClass)dlsym(RTLD_DEFAULT, "il2cpp_object_get_class");
+    if (!fn_il2cpp_thread_attach)
+        fn_il2cpp_thread_attach = (AntIl2cppThreadAttach)dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
+    return fn_lua_pcall && fn_luaL_loadstring && fn_lua_gettop &&
+           fn_lua_settop && fn_lua_tolstring && fn_il2cpp_domain_get &&
+           fn_il2cpp_domain_get_assemblies && fn_il2cpp_assembly_get_image &&
+           fn_il2cpp_class_from_name && fn_il2cpp_class_get_field_from_name &&
+           fn_il2cpp_field_static_get_value && fn_il2cpp_field_get_offset;
 }
 
-static void ant_run_lua_probe(void *L) {
-    static const char *snippet =
-        "return tostring(_VERSION)"
-        "..\" Wins=\"..type(WinsManager)"
-        "..\"/\"..(type(WinsManager)==\"table\" and type(WinsManager.instance) or \"-\")"
-        "..\" GameLuaMain=\"..type(GameLuaMain)"
-        "..\" PlayerData=\"..type(PlayerData)";
+// Walk domain -> assemblies -> SLua.LuaSvr.mainState -> LuaState.l_.
+// Logs the exact step that fails; returns lua_State* or NULL.
+static void *ant_lua_fetch_state(void) {
+    void *domain = fn_il2cpp_domain_get();
+    if (!domain) { ant_log_line("[LUA] il2cpp_domain_get = NULL"); return NULL; }
+    if (fn_il2cpp_thread_attach) fn_il2cpp_thread_attach(domain);
+    size_t nAsm = 0;
+    const void **asms = fn_il2cpp_domain_get_assemblies(domain, &nAsm);
+    if (!asms || nAsm == 0) {
+        ant_log_line("[LUA] il2cpp_domain_get_assemblies rong (%zu)", nAsm);
+        return NULL;
+    }
+    void *luaSvr = NULL, *image = NULL;
+    for (size_t i = 0; i < nAsm && !luaSvr; i++) {
+        void *img = fn_il2cpp_assembly_get_image(asms[i]);
+        if (!img) continue;
+        luaSvr = fn_il2cpp_class_from_name(img, "SLua", "LuaSvr");
+        if (luaSvr) image = img;
+    }
+    if (!luaSvr) {
+        ant_log_line("[LUA] khong thay class SLua.LuaSvr trong %zu assembly", nAsm);
+        return NULL;
+    }
+    void *field = fn_il2cpp_class_get_field_from_name(luaSvr, "mainState");
+    if (!field) field = fn_il2cpp_class_get_field_from_name(luaSvr, "MainState");
+    if (!field) {
+        ant_log_line("[LUA] LuaSvr khong co field mainState/MainState");
+        return NULL;
+    }
+    void *stateObj = NULL;
+    fn_il2cpp_field_static_get_value(field, &stateObj);
+    if (!stateObj) {
+        ant_log_line("[LUA] LuaSvr.mainState = NULL (Lua chua khoi tao?)");
+        return NULL;
+    }
+    void *stateClass = fn_il2cpp_object_get_class
+        ? fn_il2cpp_object_get_class(stateObj) : NULL;
+    if (!stateClass)
+        stateClass = fn_il2cpp_class_from_name(image, "SLua", "LuaState");
+    if (!stateClass) {
+        ant_log_line("[LUA] khong lay duoc class cua LuaState object %p", stateObj);
+        return NULL;
+    }
+    void *lField = fn_il2cpp_class_get_field_from_name(stateClass, "l_");
+    if (!lField) {
+        ant_log_line("[LUA] LuaState khong co field l_");
+        return NULL;
+    }
+    size_t offset = fn_il2cpp_field_get_offset(lField);
+    void *L = *(void **)((char *)stateObj + offset);
+    ant_log_line("[LUA] il2cpp: %zu assembly, mainState obj=%p, l_ offset=%zu, L=%p",
+                 nAsm, stateObj, offset, L);
+    if (!L) ant_log_line("[LUA] LuaState.l_ = NULL");
+    return L;
+}
+
+static BOOL g_luaProbeRunning = NO;
+static void ant_run_lua_probe(void) {
+    if (g_luaProbeRunning) return;
     if (!ant_lua_resolve()) {
-        ant_log_line("[LUA] Thu Lua: thieu symbol lua_* (xem Tim Lua)");
+        ant_log_line("[LUA] Thu Lua: thieu symbol lua_*/il2cpp_* (xem Tim Lua)");
         return;
     }
-    int top = fn_lua_gettop(L);
-    int rc = fn_luaL_loadstring(L, snippet);
-    if (rc == 0) rc = orig_lua_pcall(L, 0, 1, 0);
-    const char *text = fn_lua_tolstring(L, -1, NULL);
-    if (rc == 0)
-        ant_log_line("[LUA] Thu Lua OK: %s", text ? text : "(khong co ket qua)");
-    else
-        ant_log_line("[LUA] Thu Lua loi rc=%d: %s", rc,
-                     text ? text : "(khong co thong bao)");
-    fn_lua_settop(L, top);
-}
-
-static int hook_lua_pcall(void *L, int nargs, int nresults, int errfunc) {
-    if (!orig_lua_pcall) return 1;
-    int r = orig_lua_pcall(L, nargs, nresults, errfunc);
-    g_luaPcallSeen++;
-    // Fast path above; only the tap-queued probe runs, once, after the
-    // game's own call returns, with the stack restored afterwards.
-    if (atomic_load(&g_luaPending) &&
-        atomic_exchange(&g_luaPending, 0) == 1 &&
-        atomic_exchange(&g_luaRunning, 1) == 0) {
-        ant_run_lua_probe(L);
-        atomic_store(&g_luaRunning, 0);
+    g_luaProbeRunning = YES;
+    ant_log_line("[LUA] Thu Lua tren main thread=%d", pthread_main_np());
+    void *L = ant_lua_fetch_state();
+    if (L) {
+        static const char *snippet =
+            "return tostring(_VERSION)"
+            "..\" Wins=\"..type(WinsManager)"
+            "..\"/\"..(type(WinsManager)==\"table\" and type(WinsManager.instance) or \"-\")"
+            "..\" GameLuaMain=\"..type(GameLuaMain)"
+            "..\" PlayerData=\"..type(PlayerData)";
+        int top = fn_lua_gettop(L);
+        int rc = fn_luaL_loadstring(L, snippet);
+        if (rc == 0) rc = fn_lua_pcall(L, 0, 1, 0);
+        const char *text = fn_lua_tolstring(L, -1, NULL);
+        if (rc == 0)
+            ant_log_line("[LUA] Thu Lua OK: %s", text ? text : "(khong co ket qua)");
+        else
+            ant_log_line("[LUA] Thu Lua loi rc=%d: %s", rc,
+                         text ? text : "(khong co thong bao)");
+        fn_lua_settop(L, top);
     }
-    return r;
+    g_luaProbeRunning = NO;
 }
 
 // ---- fishhook-style rebinding (no inline patching) ----
@@ -442,8 +531,8 @@ typedef struct {
     int count;          // pointers rewritten
 } AntRebind;
 
-static AntRebind g_rebinds[9];
-#define ANT_REBIND_COUNT 9
+static AntRebind g_rebinds[8];
+#define ANT_REBIND_COUNT 8
 static BOOL g_rebindCallbackRegistered = NO;
 
 static BOOL ant_image_is_guest(const char *path, const void *header) {
@@ -583,11 +672,6 @@ static void ant_install_hooks(void) {
     g_rebinds[5] = (AntRebind){"_read", (void *)hook_read, 0};
     g_rebinds[6] = (AntRebind){"_recvmsg", (void *)hook_recvmsg, 0};
     g_rebinds[7] = (AntRebind){"_connect", (void *)hook_connect, 0};
-    // Lua bridge: only rebind _lua_pcall when the real function resolved,
-    // so the hook can always call through to it.
-    ant_lua_resolve();
-    g_rebinds[8] = (AntRebind){orig_lua_pcall ? "_lua_pcall" : "_lua_pcall_absent",
-                               (void *)hook_lua_pcall, 0};
     ant_hook_step("dang rebind symbol pointer trong image game...");
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
@@ -609,12 +693,11 @@ static void ant_install_hooks(void) {
         _dyld_register_func_for_add_image(ant_rebind_new_image);
     }
     ant_hook_step("da gan (send:%d sendto:%d write:%d recv:%d "
-                  "recvfrom:%d read:%d recvmsg:%d connect:%d lua_pcall:%d)",
+                  "recvfrom:%d read:%d recvmsg:%d connect:%d)",
                   g_rebinds[0].count, g_rebinds[1].count,
                   g_rebinds[2].count, g_rebinds[3].count,
                   g_rebinds[4].count, g_rebinds[5].count,
-                  g_rebinds[6].count, g_rebinds[7].count,
-                  g_rebinds[8].count);
+                  g_rebinds[6].count, g_rebinds[7].count);
 }
 
 // ---- auto daily-task engine (socket injection into the game connection) ----
@@ -4797,36 +4880,14 @@ static void ant_delayed_init(void);
 }
 
 - (void)tryLua {
-    if (!g_hookInstalled) ant_install_hooks();
-    if (!ant_lua_resolve()) {
-        ant_auto_status("Thử Lua: thiếu symbol lua_*, bấm Tìm Lua xem log");
-        ant_log_line("[LUA] Thu Lua: thieu symbol lua_*");
-        [self refreshStatus];
-        return;
-    }
-    if (g_rebinds[8].count == 0) {
-        ant_auto_status("Thử Lua: chưa rebind được _lua_pcall trong image game");
-        ant_log_line("[LUA] Thu Lua: rebind _lua_pcall = 0");
-        [self refreshStatus];
-        return;
-    }
-    if (atomic_exchange(&g_luaPending, 1) == 1) {
-        ant_auto_status("Thử Lua: đang chờ game gọi lua_pcall...");
-        [self refreshStatus];
-        return;
-    }
-    ant_auto_status("Thử Lua: đã xếp hàng, chờ game gọi lua_pcall...");
-    ant_log_line("[LUA] Thu Lua: da xep hang snippet chi doc");
+    ant_auto_status("Thử Lua: lấy lua_State qua IL2CPP...");
     [self refreshStatus];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC),
-                   dispatch_get_main_queue(), ^{
-        if (atomic_exchange(&g_luaPending, 0) == 1) {
-            ant_auto_status("Thử Lua: 10s chưa bắt được lua_State (pcall đã thấy %ld)",
-                            g_luaPcallSeen);
-            ant_log_line("[LUA] Thu Lua: timeout 10s, lua_pcall da thay %ld",
-                         g_luaPcallSeen);
-            [self refreshStatus];
-        }
+    // Run on the main queue; the probe logs pthread_main_np() so the
+    // live log proves which thread executed the snippet.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ant_run_lua_probe();
+        ant_auto_status("Thử Lua xong, xem log [LUA] ở cuối panel");
+        [self refreshStatus];
     });
 }
 
